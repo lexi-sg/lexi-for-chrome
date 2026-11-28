@@ -35,6 +35,8 @@
   var MAX_EXACT_SCAN = 200;
   var SNIPPET_BEFORE = 80;
   var SNIPPET_AFTER = 160;
+  var PARA_TEXT_MAX = 1500;
+  var PARA_TEXT_BEFORE = 200;
 
   // ---------------------------------------------------------------------
   // Normalization (keeps a map from each normalized char to its raw index)
@@ -631,8 +633,10 @@
     return line;
   }
 
-  // A hit as the agent sees it: a short snippet around the match plus where
-  // it sits. `el` is the block element holding the match start (DOM only).
+  // A hit as the agent sees it: a short snippet around the match, the
+  // paragraph it sits in (up to PARA_TEXT_MAX chars, so a quote can be copied
+  // whole instead of pieced together), and where it sits. `el` is the block
+  // element holding the match start (DOM only).
   function describeHit(paras, hit) {
     var p = paras[hit.para];
     var text = hit.endPara !== hit.para ? p.text + ' ' + paras[hit.endPara].text : p.text;
@@ -641,11 +645,19 @@
     var to = Math.min(text.length, hit.start + Math.max(matchLen, 0) + SNIPPET_BEFORE);
     if (to - from > SNIPPET_BEFORE + SNIPPET_AFTER) to = from + SNIPPET_BEFORE + SNIPPET_AFTER;
     var snippet = (from > 0 ? '…' : '') + collapse(text.slice(from, to)) + (to < text.length ? '…' : '');
+    var pFrom = 0;
+    var pTo = text.length;
+    if (pTo > PARA_TEXT_MAX) {
+      pFrom = Math.max(0, Math.min(hit.start - PARA_TEXT_BEFORE, text.length - PARA_TEXT_MAX));
+      pTo = pFrom + PARA_TEXT_MAX;
+    }
+    var paraText = (pFrom > 0 ? '…' : '') + collapse(text.slice(pFrom, pTo)) + (pTo < text.length ? '…' : '');
     var endLabel = paras[hit.endPara].label;
     var label = p.label && endLabel && hit.endPara !== hit.para ? p.label + '-' + endLabel : p.label;
     var line = lineAt(p, hit.start);
     return {
       snippet: snippet,
+      text: paraText,
       para: label || null,
       page: pageAt(p, hit.start),
       heading: line.heading || null,
@@ -783,6 +795,7 @@
         var d = describeHit(paras, hit);
         return {
           snippet: d.snippet,
+          text: d.text,
           para: d.para,
           page: d.page,
           heading: d.heading,

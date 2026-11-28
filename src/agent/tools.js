@@ -159,7 +159,7 @@ export const TOOLS = [
   {
     name: 'find_text',
     description:
-      "Search the WHOLE page for a phrase or quote, including the parts read_page cuts from long pages. Matches exactly first, then across two neighbouring paragraphs, then approximately (>= 90% similar); never guesses. Each result gives a short snippet, the nearest heading, the numbered paragraph and page marker in effect (when the page has them, e.g. a judgment's para numbers), and a ref you can scroll to. Use it to locate text, check that something is on the page, or cite where a quote sits. It does not see inside embedded frames or PDF viewers.",
+      "Search the WHOLE page for a phrase or quote, including the parts read_page cuts from long pages. Matches exactly first, then across two neighbouring paragraphs, then approximately (>= 90% similar); never guesses. Each result gives a short snippet, the whole paragraph it sits in as `text` (up to 1,500 characters; an ellipsis marks where it is cut — copy quotes from `text`, never from memory or another part of the page), the nearest heading, the numbered paragraph and page marker in effect (when the page has them, e.g. a judgment's para numbers), and a ref you can scroll to. Use it to locate text, check that something is on the page, or cite where a quote sits. It does not see inside embedded frames or PDF viewers.",
     input_schema: {
       type: 'object',
       properties: {

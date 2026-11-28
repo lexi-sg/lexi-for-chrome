@@ -547,6 +547,11 @@ test.describe('agent tools — real extension, loopback fixtures, mock model', (
     expect(found.result.results[0]).toMatchObject({ para: TARGET_PARA, page: TARGET_PAGE, heading: 'JUDGMENT' });
     expect(found.result.results[0].snippet).toContain('essential facet of fairness');
     expect(found.result.results[0].snippet.length).toBeLessThan(300);
+    // The whole paragraph comes too, cut to a window around the match when long.
+    const paraText = found.result.results[0].text;
+    expect(paraText).toContain('before an adverse order is passed is an essential facet of fairness in every proceeding');
+    expect(paraText).toMatch(/In paragraph 127 the [^.]+ were examined at stage 1\./);
+    expect(paraText.length).toBeLessThanOrEqual(1502);
 
     // The ref scrolls the paragraph into view.
     const ref = found.result.results[0].ref;
