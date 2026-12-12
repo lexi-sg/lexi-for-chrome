@@ -24,7 +24,10 @@ import {
   CONNECT_NONCE_KEY,
   SESSION_PATH,
   REVOKE_PATH,
+  RUN_SCOPES_KEY,
+  LEXI_CHANNEL_CONFIG,
 } from '../config.js';
+import { normalizeAllowedHosts } from '../agent/host-scope.js';
 import { refreshChannelConfig, getActiveConfig, ensureActiveConfig } from './channel-config.js';
 import * as permissionManager from './permission-manager.js';
 import {
@@ -37,6 +40,8 @@ import {
   wasEverAttached,
 } from './cdp-driver.js';
 import { execute as executeTool } from './action-executor.js';
+import { createBridge } from './bridge-client.js';
+import { answerAsk } from './bridge-ask.js';
 
 // Read-only observability of the CDP attach state, for the acting-bar UI and
 // the e2e harness (which asserts the trusted-input path really attached and
@@ -55,6 +60,7 @@ self.__lexiCdp = { isAttached, wasEverAttached };
 const CONTENT_SCRIPT_FILES = [
   'src/content/extract-text.js',
   'src/content/dom-index.js',
+  'src/content/find-text.js',
   'src/content/overlay.js',
   'src/content/content-script.js',
 ];
@@ -161,8 +167,83 @@ async function extractPage(input, tabId) {
   if (mode === 'interactive' || mode === 'both') {
     const idx = await sendToContentScript(tabId, { type: MSG.CS_INDEX });
     result.elements = (idx && idx.elements) || [];
+    result.signals = (idx && idx.signals) || null;
+    // Interactive-only reads still report where the tab is, so the agent
+    // loop notices navigations and leaving a run's allowed sites.
+    if (!result.url && idx) {
+      result.url = idx.url;
+      result.title = idx.title;
+    }
   }
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Run scope — the host allowlist of the agent run on each tab (see
+// src/agent/host-scope.js). Cached in memory for this SW lifetime and kept in
+// chrome.storage.session so a SW restart mid-run still enforces it.
+// ---------------------------------------------------------------------------
+
+// tabId -> {allowedHosts}
+const runScopes = new Map();
+
+async function readStoredScopes() {
+  const data = await chrome.storage.session.get(RUN_SCOPES_KEY).catch(() => ({}));
+  return (data && data[RUN_SCOPES_KEY]) || {};
+}
+
+async function setRunScope(tabId, allowedHosts) {
+  const hosts = normalizeAllowedHosts(allowedHosts);
+  if (hosts.length) runScopes.set(tabId, { allowedHosts: hosts });
+  else runScopes.delete(tabId);
+  const stored = await readStoredScopes();
+  if (hosts.length) stored[tabId] = { allowedHosts: hosts };
+  else delete stored[tabId];
+  await chrome.storage.session.set({ [RUN_SCOPES_KEY]: stored }).catch(() => {});
+}
+
+async function getRunScope(tabId) {
+  if (tabId === undefined || tabId === null) return null;
+  if (runScopes.has(tabId)) return runScopes.get(tabId);
+  const stored = await readStoredScopes();
+  const scope = stored[tabId] || null;
+  if (scope) runScopes.set(tabId, scope);
+  return scope;
+}
+
+/** Is the element a call acts on a search box or button, or a plain link?
+ * No ref = the focused element (press_key). */
+async function elementFacts(tabId, ref) {
+  try {
+    const info = await sendToContentScript(tabId, { type: MSG.CS_FIELD_INFO, ref: ref || null });
+    return {
+      isSearch: !!(info && info.isSearch),
+      isLink: !!(info && info.isLink),
+      nothingFocused: !!(info && info.nothingFocused),
+    };
+  } catch {
+    return { isSearch: false, isLink: false, nothingFocused: false };
+  }
+}
+
+// The classes where the target element decides whether a call only browses.
+const ELEMENT_CHECKED_CLASSES = new Set(['CLICK', 'TYPE', 'SUBMIT', 'KEY', 'KEY_PRESS']);
+
+/** The SW-derived facts permissionManager.check needs beyond origin + class. */
+async function policyContext(tabId, toolName, input, actionClass) {
+  const scope = await getRunScope(tabId);
+  const ref = input && input.ref;
+  // Only a key press acts on the focused element; anything else needs its ref.
+  const checkElement = ELEMENT_CHECKED_CLASSES.has(actionClass) && (ref || toolName === 'press_key');
+  const facts = checkElement ? await elementFacts(tabId, ref) : {};
+  return {
+    allowedHosts: scope ? scope.allowedHosts : [],
+    targetUrl: toolName === 'navigate' && input ? input.url : null,
+    isBack: toolName === 'go_back',
+    isSearch: !!facts.isSearch,
+    isLink: !!facts.isLink,
+    nothingFocused: !!facts.nothingFocused,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -358,12 +439,40 @@ async function handleExternalConnect(message, sender) {
 // EXEC_TOOL
 // ---------------------------------------------------------------------------
 
-async function execTool(message, tabId) {
-  const { toolUseId, input } = message;
+// The tools whose risk depends on the element they act on (a button labelled
+// "Pay now" makes a click a PAY).
+const NAMED_TARGET_TOOLS = new Set(['click', 'type_text', 'select_option']);
+
+/** A remote call's input with the element's accessible name read from the
+ * page itself, never taken from the caller. */
+async function withPageElementName(tabId, tool, input) {
+  if (!NAMED_TARGET_TOOLS.has(tool) || !input || !input.ref) return input;
+  try {
+    const info = await sendToContentScript(tabId, { type: MSG.CS_FIELD_INFO, ref: input.ref });
+    return { ...input, elementName: (info && info.name) || '' };
+  } catch {
+    return { ...input, elementName: '' };
+  }
+}
+
+/**
+ * Run one tool call on a tab behind the policy gate. Returns
+ * {toolUseId, ok, result, error, code}; code is 'blocked' |
+ * 'needs_confirmation' | 'declined' | 'tool_failed' when ok is false.
+ *
+ * remote: the call comes from the browser bridge (Lexi's server-side chat),
+ * not the side panel. Stored per-site grants are ignored, and anything short
+ * of 'allow' runs only if `confirm({actionClass, tool, input, origin})` (the
+ * bridge asking the user in Chrome) resolves true; with no `confirm`, it is
+ * refused.
+ */
+async function execTool(message, tabId, { remote = false, confirm = null } = {}) {
+  const { toolUseId } = message;
   // The tool name arrives under different keys depending on the caller:
   // agent-loop.js sends `name`, sidepanel.js's chat-mode loop sends
   // `toolName`, and the original SW contract used `tool`. Accept all three.
   const tool = message.tool ?? message.name ?? message.toolName;
+  const input = remote ? await withPageElementName(tabId, tool, message.input) : message.input;
 
   // Defense-in-depth: the panel gates confirmations client-side, but the SW is
   // the real execution boundary. Re-derive the policy here from the LIVE tab
@@ -372,11 +481,47 @@ async function execTool(message, tabId) {
   // agent-loop.js forwards on the input for exactly this re-check.
   const origin = await getTabOrigin(tabId).catch(() => null);
   const actionClass = permissionManager.classifyAction(tool, input);
-  const policy = await permissionManager.check(origin, actionClass, 'manual', toolUseId);
+  const context = await policyContext(tabId, tool, input, actionClass);
+  if (remote) context.ignoreGrants = true;
+  const policy = await permissionManager.check(origin, actionClass, 'manual', toolUseId, context);
 
   // Hard denylist / browser-internal scheme: never execute.
   if (policy.decision === 'block') {
-    return { toolUseId, ok: false, result: null, error: policy.reason };
+    return { toolUseId, ok: false, result: null, error: policy.reason, code: 'blocked' };
+  }
+
+  // A remote call is confirmed here, by the user in Chrome, for this call only.
+  let confirmed = false;
+  if (remote && policy.decision !== 'allow') {
+    if (!confirm) {
+      return {
+        toolUseId,
+        ok: false,
+        result: null,
+        error: `"${actionClass}" needs the user's confirmation, which Lexi chat can't ask for — not executing.`,
+        code: 'needs_confirmation',
+      };
+    }
+    confirmed = (await confirm({ actionClass, tool, input, origin }).catch(() => false)) === true;
+    if (!confirmed) {
+      return {
+        toolUseId,
+        ok: false,
+        result: null,
+        error: `The user did not allow "${actionClass}" here — not executing.`,
+        code: 'declined',
+      };
+    }
+    // The page may have moved on while the user was deciding.
+    if ((await getTabOrigin(tabId).catch(() => null)) !== origin) {
+      return {
+        toolUseId,
+        ok: false,
+        result: null,
+        error: 'The page changed while the user was deciding — not executing. Read it again.',
+        code: 'tool_failed',
+      };
+    }
   }
 
   // A RISKY_CLASSES action MUST carry an explicit human grant (once/always),
@@ -384,25 +529,26 @@ async function execTool(message, tabId) {
   // If we can't see that grant (policy is still 'confirm'), refuse rather than
   // trusting the panel-side gate alone — so a buggy or compromised panel-side
   // classification can't slip an unconfirmed pay/delete/submit through.
-  if (RISKY_CLASSES.includes(actionClass) && policy.decision !== 'allow') {
+  if (RISKY_CLASSES.includes(actionClass) && policy.decision !== 'allow' && !confirmed) {
     return {
       toolUseId,
       ok: false,
       result: null,
       error: `"${actionClass}" requires explicit confirmation, which was not on record — not executing.`,
+      code: 'needs_confirmation',
     };
   }
 
-  if (origin && toolUseId) {
+  if (origin && toolUseId && !remote) {
     // Best-effort cleanup of any once-grant this call was consuming.
     await permissionManager.consumeOnceGrant(origin, actionClass, toolUseId).catch(() => {});
   }
 
   try {
     const { ok, result, error } = await executeTool(tool, input, tabId);
-    return { toolUseId, ok: !!ok, result: result ?? null, error: error || null };
+    return { toolUseId, ok: !!ok, result: result ?? null, error: error || null, code: ok ? null : 'tool_failed' };
   } catch (err) {
-    return { toolUseId, ok: false, result: null, error: (err && err.message) || String(err) };
+    return { toolUseId, ok: false, result: null, error: (err && err.message) || String(err), code: 'tool_failed' };
   }
 }
 
@@ -436,11 +582,34 @@ async function announceControlMode(tabId) {
 }
 
 // ---------------------------------------------------------------------------
+// Browser bridge — Lexi's server-side chat driving a tab in this browser, on
+// the sites the user lets it use (bridge-client.js, docs/browser-bridge.md).
+// ---------------------------------------------------------------------------
+
+const bridge = createBridge({
+  execTool,
+  setRunScope,
+  startControl: async (tabId) => {
+    await sendToContentScript(tabId, { type: MSG.CS_OVERLAY, show: true }).catch(() => {});
+    await announceControlMode(tabId);
+  },
+  endControl: async (tabId) => {
+    await setRunScope(tabId, []).catch(() => {});
+    await detach(tabId).catch(() => {});
+    await sendToContentScript(tabId, { type: MSG.CS_OVERLAY, show: false }).catch(() => {});
+  },
+  onAuthExpired: async () => {
+    await clearAccountKeys();
+    broadcast({ type: MSG.AUTH_CHANGED, expired: true });
+  },
+});
+
+// ---------------------------------------------------------------------------
 // Central message handler — shared by the Port channel (side panel) and the
 // one-off chrome.runtime.onMessage channel (options page).
 // ---------------------------------------------------------------------------
 
-async function handleMessage(message, senderTabIdHint) {
+async function handleMessage(message, senderTabIdHint, { fromPort = false } = {}) {
   if (!message || !message.type) return null;
   const tabId = message.tabId !== undefined ? message.tabId : senderTabIdHint;
 
@@ -471,7 +640,8 @@ async function handleMessage(message, senderTabIdHint) {
       // observation, leaving its lastKnownUrl null).
       const liveOrigin = await getTabOrigin(tabId).catch(() => null);
       const effectiveOrigin = liveOrigin || origin;
-      const decision = await permissionManager.check(effectiveOrigin, actionClass, approvalMode, toolUseId);
+      const context = await policyContext(tabId, message.name, message.input, actionClass);
+      const decision = await permissionManager.check(effectiveOrigin, actionClass, approvalMode, toolUseId, context);
       return { type: MSG.SITE_POLICY_RESULT, toolUseId, ...decision };
     }
 
@@ -550,6 +720,11 @@ async function handleMessage(message, senderTabIdHint) {
       // signal alongside the panel bar and Chrome's debugger infobar). The
       // overlay is torn down on AGENT_STOP / onDetach below.
       if (tabId !== undefined && tabId !== null) {
+        // The run's host allowlist. Only the side panel's Port may set it
+        // (content scripts can reach onMessage too); every AGENT_START
+        // replaces the previous run's scope, so an unscoped run never
+        // inherits one.
+        if (fromPort) await setRunScope(tabId, message.allowedHosts);
         sendToContentScript(tabId, { type: MSG.CS_OVERLAY, show: true }).catch(() => {});
         // Attach the debugger up-front, the way Claude for Chrome does (attach
         // at task start, not lazily on the first click), so Chrome's debugging
@@ -565,6 +740,7 @@ async function handleMessage(message, senderTabIdHint) {
 
     case MSG.AGENT_STOP: {
       if (tabId !== undefined && tabId !== null) {
+        await setRunScope(tabId, []).catch(() => {});
         await detach(tabId).catch(() => {});
         await sendToContentScript(tabId, { type: MSG.CS_OVERLAY, show: false }).catch(() => {});
       } else {
@@ -575,6 +751,9 @@ async function handleMessage(message, senderTabIdHint) {
 
     case MSG.PORT_HELLO:
       return null;
+
+    case MSG.GET_BRIDGE_STATUS:
+      return bridge.status();
 
     default:
       return null;
@@ -632,7 +811,7 @@ chrome.runtime.onConnect.addListener((port) => {
     }
 
     const tabId = message && message.tabId !== undefined ? message.tabId : entry.tabId;
-    handleMessage(message, tabId)
+    handleMessage(message, tabId, { fromPort: true })
       .then((response) => {
         if (response) {
           // agent-loop.js correlates every request/reply by a `requestId` it
@@ -661,6 +840,7 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onDisconnect.addListener(() => {
     ports.delete(portId);
     if (entry.tabId !== undefined && entry.tabId !== null) {
+      setRunScope(entry.tabId, []).catch(() => {});
       detach(entry.tabId).catch(() => {});
     }
   });
@@ -673,6 +853,11 @@ chrome.runtime.onConnect.addListener((port) => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!sender || sender.id !== chrome.runtime.id) return false;
+  if (message && message.type === MSG.BRIDGE_ASK_ANSWER) {
+    // Needs the sender (only the ask page in its own window may answer).
+    sendResponse({ ok: answerAsk(message.id, message.answer, sender) });
+    return false;
+  }
   const tabId = sender.tab && sender.tab.id;
   handleMessage(message, tabId)
     .then((response) => sendResponse(response))
@@ -717,6 +902,7 @@ function onDebuggerDetach(source, reason) {
   forgetDetached(tabId);
   broadcast({ type: MSG.AGENT_STOP, tabId, reason: reason || 'debugger_detached' }, tabId);
   sendToContentScript(tabId, { type: MSG.CS_OVERLAY, show: false }).catch(() => {});
+  bridge.onTabStopped(tabId).catch(() => {});
 }
 
 function registerDebuggerDetachListener() {
@@ -780,7 +966,30 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     return;
   }
   if (alarm.name !== KEEPALIVE_ALARM) return;
+  // Also revives the bridge socket after Chrome stopped an idle worker.
+  bridge.sync().catch(() => {});
 });
+
+// The bridge follows sign-in, its switch, the user's sites, the host access
+// it needs and the backend channel.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (
+    changes[STORAGE_KEYS.EXTENSION_TOKEN] ||
+    changes[STORAGE_KEYS.AUTH_MODE] ||
+    changes[STORAGE_KEYS.BRIDGE_ENABLED] ||
+    changes[STORAGE_KEYS.BRIDGE_SITES] ||
+    changes[LEXI_CHANNEL_CONFIG]
+  ) {
+    bridge.sync({ now: true }).catch(() => {});
+  }
+});
+if (chrome.permissions) {
+  for (const event of [chrome.permissions.onAdded, chrome.permissions.onRemoved]) {
+    if (event) event.addListener(() => bridge.sync({ now: true }).catch(() => {}));
+  }
+}
+bridge.sync().catch(() => {});
 
 // Note: we deliberately do NOT declare/use the "webNavigation" permission to
 // proactively invalidate the injected-tabs cache on SPA/full navigations —
@@ -792,4 +1001,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   injectedTabs.delete(tabId);
   detach(tabId).catch(() => {});
+  setRunScope(tabId, []).catch(() => {});
+  bridge.onTabRemoved(tabId).catch(() => {});
 });
