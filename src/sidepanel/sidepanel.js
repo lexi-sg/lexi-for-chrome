@@ -36,7 +36,7 @@ import {
   scrubOutbound,
 } from '../prompts/system-prompts.js';
 import { QUICK_ACTIONS, SECONDARY } from '../prompts/quick-action-templates.js';
-import { isAgentEnabled } from '../background/permission-manager.js';
+import { isAgentEnabled, grantSite } from '../background/permission-manager.js';
 import { createRenderer } from './chat-render.js';
 import { createAgentActivity } from './agent-activity.js';
 import { streamProductChat } from './product-chat-client.js';
@@ -328,11 +328,6 @@ function requestSession() {
 function requestSignOut() {
   port?.postMessage({ type: MSG.SIGN_OUT });
   return waitForPortMessage(MSG.AUTH_CHANGED, { timeoutMs: 10000 }).catch(() => null);
-}
-
-function requestAgentPermission(origin) {
-  port?.postMessage({ type: MSG.REQUEST_AGENT_PERMISSION, origin });
-  return waitForPortMessage(MSG.AGENT_PERMISSION_RESULT);
 }
 
 /**
@@ -982,7 +977,16 @@ async function refreshAgentEnableRow() {
 
 el.agentEnableBtn.addEventListener('click', async () => {
   const origin = originOf(currentTab.url);
-  const { granted } = await requestAgentPermission(origin);
+  let granted = false;
+  try {
+    granted = await chrome.permissions.request({
+      permissions: ['debugger'],
+      origins: [`${new URL(origin).origin}/*`],
+    });
+  } catch (err) {
+    console.warn('[lexi] agent permission request failed', err);
+  }
+  if (granted) await grantSite(origin, { agentEnabled: true });
   if (granted) {
     el.agentEnableRow.hidden = true;
     // Back to the task the user was writing (or had tried to send).
