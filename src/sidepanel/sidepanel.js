@@ -654,6 +654,8 @@ function renderContextChip() {
   }
 }
 
+el.contextFavicon.addEventListener('error', () => el.contextFavicon.removeAttribute('src'));
+
 el.contextToggle.addEventListener('click', () => {
   includePageContext = !includePageContext;
   el.contextToggle.setAttribute('aria-pressed', String(includePageContext));
@@ -685,6 +687,7 @@ function renderQuickActions() {
     chip.addEventListener('click', () => runQuickAction(action));
     el.quickActions.appendChild(chip);
   }
+  updateQuickActionsFade();
 
   el.secondaryMenu.innerHTML = '';
   for (const action of SECONDARY || []) {
@@ -699,6 +702,14 @@ function renderQuickActions() {
     el.secondaryMenu.appendChild(btn);
   }
 }
+
+function updateQuickActionsFade() {
+  const row = el.quickActions;
+  row.classList.toggle('has-more', row.scrollLeft + row.clientWidth < row.scrollWidth - 1);
+}
+
+el.quickActions.addEventListener('scroll', updateQuickActionsFade, { passive: true });
+new ResizeObserver(updateQuickActionsFade).observe(el.quickActions);
 
 el.quickActionsMore.addEventListener('click', () => {
   const willShow = el.secondaryMenu.hidden;

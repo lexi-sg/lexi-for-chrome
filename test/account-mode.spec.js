@@ -440,7 +440,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     expect(text).not.toMatch(/^>/m);
   });
 
-  test('a narrow panel: no empty favicon box, a one-line placeholder; settings keep labels beside their values', async () => {
+  test('a narrow panel: no empty favicon box, a one-line placeholder, a chip fade that lifts at the end; settings keep labels beside their values', async () => {
     const narrow = await context.newPage();
     await narrow.setViewportSize({ width: 320, height: 720 });
     await narrow.goto(panel.url(), { waitUntil: 'load' });
@@ -449,6 +449,15 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await expect(narrow.locator('#context-favicon')).toBeHidden();
     const input = await narrow.locator('#prompt-input').evaluate((n) => ({ sh: n.scrollHeight, ch: n.clientHeight }));
     expect(input.sh).toBeLessThanOrEqual(input.ch);
+    const chips = narrow.locator('#quick-actions');
+    await expect(chips).toHaveClass(/has-more/);
+    await chips.evaluate((n) => { n.scrollLeft = n.scrollWidth; });
+    await expect(chips).not.toHaveClass(/has-more/);
+    await chips.evaluate((n) => { n.scrollLeft = 0; });
+    await expect(chips).toHaveClass(/has-more/);
+    await narrow.locator('#context-favicon').evaluate((n) => { n.src = `${location.origin}/missing-favicon.png`; });
+    await expect(narrow.locator('#context-favicon')).not.toHaveAttribute('src');
+    await expect(narrow.locator('#context-favicon')).toBeHidden();
     await narrow.close();
 
     const settings = await context.newPage();
@@ -466,6 +475,14 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     const legend = await box('#approval-mode-group legend');
     const radio = await box('#approval-manual');
     expect(Math.abs(radio.x - legend.x)).toBeLessThan(2);
+    await settings.setViewportSize({ width: 320, height: 800 });
+    await settings.locator('#nano-download-btn').evaluate((n) => { n.hidden = false; });
+    const nanoLabel = await box('label[for="nano-tier-toggle"]');
+    const nanoNote = await box('#nano-tier-note');
+    const download = await box('#nano-download-btn');
+    expect(nanoNote.width).toBeGreaterThan(200);
+    expect(download.y).toBeGreaterThanOrEqual(nanoNote.y + nanoNote.height);
+    expect(nanoLabel.height).toBeLessThan(40);
     await settings.close();
   });
 
