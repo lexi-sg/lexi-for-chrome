@@ -294,6 +294,10 @@ body {
   flex: 0 0 auto;
 }
 
+#context-favicon:not([src]) {
+  display: none;
+}
+
 #context-title {
   flex: 1 1 auto;
   min-width: 0;
@@ -787,6 +791,8 @@ body {
   gap: 6px;
   overflow-x: auto;
   scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
 }
 
 #quick-actions::-webkit-scrollbar {
@@ -936,10 +942,14 @@ body {
   line-height: 1.5;
   letter-spacing: 0.035px;
   padding: 4px 0;
+  scrollbar-width: thin;
 }
 
 #prompt-input::placeholder {
   color: var(--lexi-placeholder);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 #send-btn {

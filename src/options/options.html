@@ -39,17 +39,16 @@
   .page {
     width: 100%;
     max-width: 560px;
-    padding: 32px 20px 48px;
+    padding: 24px 16px 32px;
     display: flex;
     flex-direction: column;
-    gap: 20px;
+    gap: 16px;
   }
 
   .topbar {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    margin-bottom: 4px;
   }
 
   .brand {
@@ -72,14 +71,14 @@
   .card-col {
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 12px;
   }
 
   .card {
     background: var(--lexi-surface);
     border: 1px solid var(--lexi-border);
     border-radius: calc(var(--lexi-r) + 2px);
-    padding: 20px 22px;
+    padding: 16px 18px;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -101,7 +100,22 @@
   .card h3 {
     font-size: 13px;
     font-weight: 600;
-    margin: 0 0 2px;
+    margin: 0;
+  }
+
+  .card p {
+    margin: 0;
+  }
+
+  #account-signed-out,
+  #account-signed-in {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  #account-signed-out .btn {
+    align-self: flex-start;
   }
 
   .muted {
@@ -200,6 +214,13 @@
     gap: 12px;
   }
 
+  .field-row > div:first-child {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
   .field-row select {
     flex: 0 0 auto;
     min-width: 220px;
@@ -217,21 +238,26 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
   }
 
   .field-group legend {
     font-weight: 600;
     font-size: 13px;
     padding: 0;
-    margin-bottom: 2px;
+    margin-bottom: 4px;
+  }
+
+  #approval-mode-group {
+    gap: 2px;
   }
 
   .radio-row {
     display: flex;
     align-items: flex-start;
     gap: 10px;
-    padding: 8px 10px;
+    margin: 0 -10px;
+    padding: 6px 10px;
     border-radius: var(--lexi-r-sm);
     border: 1px solid transparent;
     cursor: pointer;
@@ -242,7 +268,7 @@
   }
 
   .radio-row input[type='radio'] {
-    margin-top: 3px;
+    margin: 3px 0 0;
     accent-color: var(--lexi-accent);
   }
 
@@ -261,17 +287,19 @@
     height: 1px;
     background: var(--lexi-border);
     border: none;
-    margin: 2px 0;
+    margin: 0;
   }
 
-  #nano-tier-row {
-    align-items: center;
+  #nano-tier-row,
+  #bridge-group .field-row {
+    align-items: flex-start;
   }
 
-  #nano-tier-row .field-row-actions {
+  .field-row-actions {
     display: flex;
     align-items: center;
     gap: 10px;
+    padding-top: 1px;
   }
 
   input[type='checkbox'] {
@@ -308,7 +336,6 @@
   }
 
   .disclosure-card p {
-    margin: 0 0 4px;
     font-size: 13px;
   }
 
@@ -335,12 +362,15 @@
   }
 
   @media (max-width: 420px) {
-    .field-row {
-      flex-direction: column;
-      align-items: flex-start;
+    .page {
+      padding: 16px 12px 24px;
     }
-    .field-row select {
-      width: 100%;
+    .card {
+      padding: 14px;
+    }
+    .field-row:has(> select) {
+      flex-direction: column;
+      align-items: stretch;
     }
   }
 </style>

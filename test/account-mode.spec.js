@@ -440,6 +440,35 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     expect(text).not.toMatch(/^>/m);
   });
 
+  test('a narrow panel: no empty favicon box, a one-line placeholder; settings keep labels beside their values', async () => {
+    const narrow = await context.newPage();
+    await narrow.setViewportSize({ width: 320, height: 720 });
+    await narrow.goto(panel.url(), { waitUntil: 'load' });
+    await expect(narrow.locator('#account-chip')).toBeVisible({ timeout: 10_000 });
+    await expect(narrow.locator('#context-title')).toHaveText(/Lexi Test Fixtures/);
+    await expect(narrow.locator('#context-favicon')).toBeHidden();
+    const input = await narrow.locator('#prompt-input').evaluate((n) => ({ sh: n.scrollHeight, ch: n.clientHeight }));
+    expect(input.sh).toBeLessThanOrEqual(input.ch);
+    await narrow.close();
+
+    const settings = await context.newPage();
+    await settings.setViewportSize({ width: 400, height: 800 });
+    await settings.goto(`chrome-extension://${extensionId}/src/options/options.html`, { waitUntil: 'load' });
+    await expect(settings.locator('#account-signed-in')).toBeVisible({ timeout: 10_000 });
+    const box = (sel) => settings.locator(sel).boundingBox();
+    const plan = await box('#account-tier-text');
+    const planLabel = await box('#account-signed-in .field-row .muted >> nth=0');
+    expect(Math.abs(plan.y - planLabel.y)).toBeLessThan(4);
+    const toggle = await box('#bridge-enabled');
+    const toggleLabel = await box('label[for="bridge-enabled"]');
+    expect(toggle.x).toBeGreaterThan(toggleLabel.x + toggleLabel.width);
+    expect(Math.abs(toggle.y - toggleLabel.y)).toBeLessThan(12);
+    const legend = await box('#approval-mode-group legend');
+    const radio = await box('#approval-manual');
+    expect(Math.abs(radio.x - legend.x)).toBeLessThan(2);
+    await settings.close();
+  });
+
   test('the panel follows the active tab, holds it during an answer, and a pinned panel stays put', async () => {
     const sw = context.serviceWorkers()[0];
     const tabs = (fn, arg) => sw.evaluate(fn, arg);
