@@ -105,6 +105,13 @@ export const PORT_NAME = 'lexi-sidepanel';
 // ---------------------------------------------------------------------------
 export const AGENT_MODE_AVAILABLE = true;
 
+// A signed-in user's Agent Mode task runs on Lexi chat (POST /llm/chat), whose
+// server-side agent drives a tab in this browser through the browser bridge
+// (src/background/bridge-client.js). false keeps the panel's own agent loop
+// (src/agent/agent-loop.js) for signed-in users too; a user on their own
+// Anthropic key always gets that loop.
+export const AGENT_VIA_CHAT = true;
+
 // ---------------------------------------------------------------------------
 // Backend channel — which Lexi backend (+ connect-page origin) this build
 // talks to. RUNTIME-RESOLVED, not baked: on startup (and periodically) the

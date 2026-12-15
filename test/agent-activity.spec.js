@@ -120,7 +120,9 @@ function listen(server) {
 }
 
 // Identical product code; the production channel points at the mock and the
-// runtime-config fetch is disabled so nothing reaches the real backend.
+// runtime-config fetch is disabled so nothing reaches the real backend. This
+// suite covers the panel's own agent loop, so AGENT_VIA_CHAT is off (a
+// signed-in user's task otherwise goes to Lexi chat: test/bridge.spec.js).
 function buildTestExtensionCopy(mockOrigin) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexi-agent-activity-ext-'));
   for (const entry of ['manifest.json', 'icons', 'src']) {
@@ -136,8 +138,13 @@ function buildTestExtensionCopy(mockOrigin) {
   const before = fs.readFileSync(configPath, 'utf8');
   const after = before
     .replace(/api_base:\s*'https:\/\/api\.getlexi\.io'/, `api_base: '${mockOrigin}'`)
-    .replace(/export const RUNTIME_CONFIG_URL = '[^']*';/, `export const RUNTIME_CONFIG_URL = '${mockOrigin}/__none__';`);
-  if (!after.includes(`api_base: '${mockOrigin}'`) || !after.includes('/__none__')) {
+    .replace(/export const RUNTIME_CONFIG_URL = '[^']*';/, `export const RUNTIME_CONFIG_URL = '${mockOrigin}/__none__';`)
+    .replace('export const AGENT_VIA_CHAT = true;', 'export const AGENT_VIA_CHAT = false;');
+  if (
+    !after.includes(`api_base: '${mockOrigin}'`) ||
+    !after.includes('/__none__') ||
+    !after.includes('AGENT_VIA_CHAT = false;')
+  ) {
     throw new Error('buildTestExtensionCopy: config.js shape changed');
   }
   fs.writeFileSync(configPath, after);

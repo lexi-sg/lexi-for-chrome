@@ -130,20 +130,24 @@ See [PRIVACY.md](./PRIVACY.md) for the full plain-language policy. In short:
 ## Architecture sketch
 
 Three always-available runtime contexts plus a just-in-time CDP (Chrome
-DevTools Protocol) layer, all vanilla ES modules — zero build step. Chat and
-Agent Mode deliberately use **two different transports** to the backend:
+DevTools Protocol) layer, all vanilla ES modules — zero build step. For a
+signed-in user both modes run on Lexi chat:
 
 - **Chat mode** → `product-chat-client.js` streams the real product
   pipeline (`POST /llm/chat`, the same GP v2 orchestrator, tools, and
   conversation store the web app uses) with the panel's Lexi session
   token as a Bearer credential.
-- **Agent Mode** → `anthropic-client.js` talks to a dedicated Lexi
-  endpoint (`POST /api/extension/messages`) shaped like the Anthropic
-  Messages API, so the client-side CDP loop's tool-use/thinking SSE
-  parsing stays unchanged. The backend runs each step on its shared LLM
-  service — the same Anthropic → OpenAI → Gemini fallback chain standard
-  chat uses — and replays the reply in Anthropic's SSE shape whichever
-  provider answered. Same Bearer token, different endpoint.
+- **Agent Mode** → the task goes to the same `POST /llm/chat`. Lexi's
+  server-side agent does it in a background tab of this browser, in the
+  "Lexi" tab group, through the browser bridge
+  ([docs/browser-bridge.md](./docs/browser-bridge.md)). It needs "Let Lexi
+  use this browser" (the panel offers it; the same switch is in Options),
+  and Chrome asks the user before a new site and before anything that
+  changes a page. Stop also cancels the turn on the server.
+- **Agent Mode on your own Anthropic key** (or with `AGENT_VIA_CHAT` off in
+  `src/config.js`) → the panel's own loop: `anthropic-client.js` and
+  `agent-loop.js` act on the tab you are looking at, with the per-site
+  "Enable agent actions on this site" grant described below.
 
 ```
 ┌─────────────────────────────┐        Port "lexi-sidepanel"        ┌───────────────────────────────┐
@@ -265,8 +269,9 @@ uploads, downloads or deletes anything, Chrome pops up a small Lexi window
 asking the user (`src/background/bridge-ask.js`, `src/bridge/ask.html`); no
 answer is a no. Chat's commands run through the same `execTool` gate as Agent
 Mode, in a background tab in a green "Lexi" tab group, scoped to the sites
-the user allowed. Stored per-site grants don't carry over, and the side
-panel's Agent Mode is unaffected. Closing the tab ends the session.
+the user allowed. Stored per-site grants don't carry over. A signed-in
+user's Agent Mode task in the side panel runs the same way. Closing the tab
+ends the session.
 Protocol and backend routing: [docs/browser-bridge.md](./docs/browser-bridge.md).
 
 Agent Mode tools (`src/agent/tools.js`): `read_page`, `screenshot`, `click`,

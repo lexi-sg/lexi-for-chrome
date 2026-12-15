@@ -18,6 +18,9 @@ import {
   LIMITS,
   STORAGE_KEYS,
   AGENT_MODE_AVAILABLE,
+  AGENT_VIA_CHAT,
+  BRIDGE_HOST_ACCESS,
+  CHAT_PATH,
   LEXI_CHANNEL_CONFIG,
 } from '../config.js';
 import {
@@ -39,7 +42,7 @@ import { QUICK_ACTIONS, SECONDARY } from '../prompts/quick-action-templates.js';
 import { isAgentEnabled, grantSite } from '../background/permission-manager.js';
 import { createRenderer } from './chat-render.js';
 import { createAgentActivity } from './agent-activity.js';
-import { streamProductChat } from './product-chat-client.js';
+import { streamProductChat, questionCardText } from './product-chat-client.js';
 
 // ---------------------------------------------------------------------------
 // DOM handles
@@ -994,16 +997,78 @@ function agentEnableBlocker(tab) {
   return '';
 }
 
+/** A signed-in user's agent task runs on Lexi chat, which drives a tab in
+ * this browser through the browser bridge. */
+function agentOnChat() {
+  return AGENT_VIA_CHAT && settings.authMode === 'account' && !!settings.extensionToken;
+}
+
+/** Whether the user lets Lexi chat use this browser: the switch is on and
+ * Chrome still grants the host access it asked for. */
+async function browserUseAllowed() {
+  const data = await chrome.storage.local.get(STORAGE_KEYS.BRIDGE_ENABLED);
+  if (!data[STORAGE_KEYS.BRIDGE_ENABLED]) return false;
+  return chrome.permissions.contains(BRIDGE_HOST_ACCESS).catch(() => false);
+}
+
+const BROWSER_CONNECT_WAIT_MS = 10000;
+
+/** Waits for the bridge to be connected to Lexi (it connects when the switch
+ * goes on, and again after Chrome stopped an idle worker). Resolves '' once
+ * connected, else why not. */
+async function browserConnected() {
+  const deadline = Date.now() + BROWSER_CONNECT_WAIT_MS;
+  let status = null;
+  for (;;) {
+    status = await chrome.runtime.sendMessage({ type: MSG.GET_BRIDGE_STATUS }).catch(() => null);
+    if (status && status.connected) return '';
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  return (status && status.error) || 'Could not reach Lexi.';
+}
+
+const ENABLE_ROW_SITE = {
+  text: 'Agent actions are off on this site.',
+  button: 'Enable agent actions on this site',
+};
+const ENABLE_ROW_BROWSER = {
+  text: 'Lexi does agent tasks in a tab of its own in this browser. Chrome asks you before it uses a new site or changes anything.',
+  button: 'Let Lexi use this browser',
+};
+
 async function refreshAgentEnableRow() {
+  if (agentOnChat()) {
+    el.agentEnableText.textContent = ENABLE_ROW_BROWSER.text;
+    el.agentEnableBtn.textContent = ENABLE_ROW_BROWSER.button;
+    el.agentEnableBtn.hidden = false;
+    el.agentEnableRow.hidden = await browserUseAllowed();
+    return;
+  }
+  el.agentEnableBtn.textContent = ENABLE_ROW_SITE.button;
   if (!currentTab) return;
   const blocker = agentEnableBlocker(currentTab);
   const enabled = !blocker && (await isAgentEnabled(originOf(currentTab.url)));
-  el.agentEnableText.textContent = blocker || 'Agent actions are off on this site.';
+  el.agentEnableText.textContent = blocker || ENABLE_ROW_SITE.text;
   el.agentEnableBtn.hidden = !!blocker;
   el.agentEnableRow.hidden = enabled;
 }
 
 el.agentEnableBtn.addEventListener('click', async () => {
+  if (agentOnChat()) {
+    // Ask first, while the click's user gesture is still live. A remote run
+    // has no click to grant activeTab, so it needs host access to all sites;
+    // which sites Lexi may actually use is still asked site by site.
+    const granted = await chrome.permissions.request(BRIDGE_HOST_ACCESS).catch(() => false);
+    if (!granted) {
+      renderer.appendSystemNote('Lexi can’t do agent tasks yet: Chrome’s permission request was declined.');
+      return;
+    }
+    await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_ENABLED]: true });
+    el.agentEnableRow.hidden = true;
+    el.promptInput.focus();
+    return;
+  }
   if (agentEnableBlocker(currentTab)) {
     refreshAgentEnableRow();
     return;
@@ -1367,6 +1432,7 @@ async function runProductChat(userMessage, opts = {}) {
         blockMeta.set(evt.blockIndex, { kind: evt.kind, toolId: evt.toolId });
         if (evt.kind === 'tool') handle.openTool(evt.toolId, evt.name, evt.status);
         else if (evt.kind === 'artifact') handle.openArtifact(evt.title, artifactDeepLink(evt));
+        else if (evt.kind === 'question') handle.pushDelta(questionCardText(evt));
         break;
       case 'block_delta':
         if (evt.kind === 'text') handle.pushDelta(evt.delta);
@@ -1427,12 +1493,16 @@ async function runProductChat(userMessage, opts = {}) {
     handle.finalize();
     // A Stop that lands between reads ends the stream quietly rather than
     // with an AbortError; say so either way.
-    if (chatAbortController.signal.aborted) renderer.appendSystemNote('Stopped.');
+    if (chatAbortController.signal.aborted) {
+      if (opts.agent) cancelProductTurn();
+      renderer.appendSystemNote('Stopped.');
+    }
   } catch (err) {
     handle.finalize();
     if (err && err.name === 'AuthError') {
       handleRefusedRequest('Lexi’s chat service turned this message down.');
     } else if (err && err.name === 'AbortError') {
+      if (opts.agent) cancelProductTurn();
       renderer.appendSystemNote('Stopped.');
     } else {
       renderer.appendSystemNote(describeError(err));
@@ -1444,6 +1514,16 @@ async function runProductChat(userMessage, opts = {}) {
     showChatStop(false);
     applyTabSwitchAfterRun();
   }
+}
+
+/** Tells Lexi to stop the turn. Closing the stream alone leaves the server's
+ * agent working in the browser tab; this ends it. Best effort. */
+function cancelProductTurn() {
+  if (!productConversationId) return;
+  fetch(`${channelConfig.api_base}${CHAT_PATH}/${productConversationId}/cancel`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${settings.extensionToken}` },
+  }).catch(() => {});
 }
 
 /** Best-effort Open-in-Lexi deep link for a streamed artifact card. */
@@ -1466,9 +1546,46 @@ function agentAuthDescriptor() {
   return { mode: 'byok', apiKey: settings.apiKey };
 }
 
+/** The task as Lexi chat gets it: the user's words, then where to do it. The
+ * open page's address goes along only while the user shares the page. */
+function agentTaskMessage(task) {
+  const url = includePageContext && currentTab && /^https?:\/\//.test(currentTab.url || '') ? currentTab.url : '';
+  return `${task}\n\nDo this in my browser${url ? `, starting from the page I have open: ${url}` : ''}.`;
+}
+
+/** Agent Mode for a signed-in user: the task goes to Lexi chat, whose agent
+ * works in a tab of this browser through the bridge. */
+async function handleAgentSendOnChat(task) {
+  if (chatRunActive) {
+    restoreDraft(task);
+    return;
+  }
+  if (!(await browserUseAllowed())) {
+    // Nothing was sent: keep the task in the box and point at the switch.
+    restoreDraft(task);
+    await refreshAgentEnableRow();
+    el.agentEnableBtn.focus();
+    return;
+  }
+  el.sendBtn.disabled = true;
+  const problem = await browserConnected();
+  el.sendBtn.disabled = sessionExpired;
+  if (problem) {
+    restoreDraft(task);
+    renderer.appendSystemNote(`Lexi couldn’t connect to this browser: ${problem} Try again in a moment.`);
+    return;
+  }
+  renderer.appendUser(task);
+  await runProductChat(agentTaskMessage(task), { agent: true });
+}
+
 async function handleAgentSend(task) {
   if (!ensureReadyToSend()) {
     restoreDraft(task);
+    return;
+  }
+  if (agentOnChat()) {
+    await handleAgentSendOnChat(task);
     return;
   }
   const origin = originOf(currentTab.url);
