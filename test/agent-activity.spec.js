@@ -72,6 +72,12 @@ function startMockModel() {
       const step = script[Math.min(calls.length - 1, script.length - 1)];
       if (step.delayMs) await new Promise((r) => setTimeout(r, step.delayMs));
       if (res.destroyed) return; // the run was stopped while the model "thought"
+      if (step.error) {
+        // The backend's own error shape: FastAPI {detail: {code, message}}.
+        res.writeHead(step.error.status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ detail: step.error.detail }));
+        return;
+      }
       const input = { ...step.tool.input };
       if (input.ref && !/^e\d+$/.test(input.ref)) {
         const escaped = input.ref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -436,6 +442,34 @@ test.describe('agent activity timeline', () => {
     }
   });
 
+  // The backend 503s agent steps while it has Anthropic switched off. The
+  // panel used to print "Unknown Anthropic API error" three times (it read
+  // only Anthropic's error shape and retried); now it says why, once.
+  test('a backend that cannot run the model says why, once, and the run stops', async () => {
+    mock.calls.length = 0;
+    mock.script = [
+      {
+        error: {
+          status: 503,
+          detail: { code: 'PROVIDER_UNAVAILABLE', message: 'Anthropic models are temporarily unavailable.' },
+        },
+      },
+    ];
+    try {
+      await panel.locator('#prompt-input').fill('Read this page and summarise it.');
+      await panel.locator('#send-btn').click();
+      await expect(panel.locator('#messages')).toContainText(
+        'Agent mode is unavailable right now: Anthropic models are temporarily unavailable.',
+        { timeout: 15_000 },
+      );
+      await expect(panel.locator('#messages')).not.toContainText('Unknown Anthropic API error');
+      await expect(panel.locator('#acting-bar')).toBeHidden({ timeout: 10_000 });
+      expect(mock.calls).toHaveLength(1);
+    } finally {
+      mock.script = SCRIPT;
+    }
+  });
+
   test('a task sent where agent actions are off stays in the box, next to the switch', async () => {
     // Agent actions switched off for the fixture site.
     await panel.evaluate(() => chrome.storage.local.set({ lexi_site_grants: {} }));
@@ -473,5 +507,35 @@ test.describe('agent activity timeline', () => {
     expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
     expect(grants[origin].agentEnabled).toBe(true);
     expect(await panel.evaluate(() => typeof chrome.debugger)).toBe('object');
+  });
+
+  // Chrome hides a tab's url until Lexi has access to it. The button used to
+  // stay up and pile "only work on web pages" notes into the chat on every
+  // click; the row now says why and drops the button.
+  test('a tab Lexi cannot see explains itself in the row instead of offering a dead button', async () => {
+    const other = await context.newPage();
+    await other.goto('chrome://version');
+    const tabId = await panel.evaluate(
+      () => new Promise((resolve) => chrome.tabs.query({}, (tabs) => resolve(Math.max(...tabs.map((t) => t.id))))),
+    );
+    expect(await panel.evaluate((id) => chrome.tabs.get(id).then((t) => t.url || ''), tabId)).toBe('');
+    const extensionId = new URL(panel.url()).host;
+    const blind = await context.newPage();
+    await blind.goto(`chrome-extension://${extensionId}/src/sidepanel/sidepanel.html?testTabId=${tabId}`, {
+      waitUntil: 'load',
+    });
+    await blind.locator('#mode-agent-btn').click();
+
+    await expect(blind.locator('#agent-enable-row')).toBeVisible();
+    await expect(blind.locator('#agent-enable-text')).toContainText('Lexi can’t see this tab yet');
+    await expect(blind.locator('#agent-enable-btn')).toBeHidden();
+
+    const task = 'Open the judgment.';
+    await blind.locator('#prompt-input').fill(task);
+    await blind.locator('#send-btn').click();
+    await expect(blind.locator('#prompt-input')).toHaveValue(task);
+    await expect(blind.locator('.lexi-injection-flag')).toHaveCount(0);
+    await blind.close();
+    await other.close();
   });
 });

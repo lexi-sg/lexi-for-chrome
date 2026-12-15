@@ -8,7 +8,15 @@
 // ES module.
 
 import { MSG, LIMITS, DEFAULT_MODEL, FIND_MODEL } from '../config.js';
-import { streamMessage, imageBlock, AuthError, ForbiddenError, RateLimitError, OverloadedError } from './anthropic-client.js';
+import {
+  streamMessage,
+  imageBlock,
+  AuthError,
+  ForbiddenError,
+  RateLimitError,
+  OverloadedError,
+  UnavailableError,
+} from './anthropic-client.js';
 import { TOOLS, toolActionClass } from './tools.js';
 import { buildAgentSystem, wrapUntrusted, sanitize, scrubOutbound } from '../prompts/system-prompts.js';
 import { normalizeAllowedHosts, httpHostOf, isAllowedHost } from './host-scope.js';
@@ -597,7 +605,7 @@ export function createAgentRun({ port, tabId, task, model, approvalMode, auth, a
       run.stopped = true;
       return { finished: true, answer: '' };
     }
-    if (err instanceof ForbiddenError) {
+    if (err instanceof ForbiddenError || err instanceof UnavailableError) {
       // Fatal — the account/key lacks access to this model. Never retry.
       emit({ type: 'status', status: 'error', error: serializeError(err) });
       run.stopped = true;
