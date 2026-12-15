@@ -19,7 +19,6 @@ import {
   ANTHROPIC_VERSION,
   STORAGE_KEYS,
   RISKY_CLASSES,
-  AGENT_MODE_AVAILABLE,
   CONNECT_ORIGINS,
   CONNECT_NONCE_KEY,
   SESSION_PATH,
@@ -43,9 +42,8 @@ import { execute as executeTool } from './action-executor.js';
 import { createBridge } from './bridge-client.js';
 import { answerAsk } from './bridge-ask.js';
 
-// Read-only observability of the CDP attach state, for the acting-bar UI and
-// the e2e harness (which asserts the trusted-input path really attached and
-// then detached). Exposing two pure state-readers on the SW global is safe:
+// Read-only observability of the CDP attach state, for the test harness
+// (which asserts the trusted-input path really attached and then detached). Exposing two pure state-readers on the SW global is safe:
 // the service-worker global is not reachable from any web page, and neither
 // function mutates anything.
 self.__lexiCdp = { isAttached, wasEverAttached };
@@ -137,8 +135,8 @@ function broadcast(message, filterTabId) {
 
 // ---------------------------------------------------------------------------
 // Screenshot capture — delegates to action-executor's screenshot tool so the
-// panel's CAPTURE_SCREENSHOT (perception) path and the agent's screenshot
-// TOOL path share one implementation: same overlay hide/show, same
+// panel's CAPTURE_SCREENSHOT (perception) path and the screenshot TOOL path
+// share one implementation: same overlay hide/show, same
 // non-active-tab handling, same downscale policy.
 // ---------------------------------------------------------------------------
 
@@ -168,8 +166,8 @@ async function extractPage(input, tabId) {
     const idx = await sendToContentScript(tabId, { type: MSG.CS_INDEX });
     result.elements = (idx && idx.elements) || [];
     result.signals = (idx && idx.signals) || null;
-    // Interactive-only reads still report where the tab is, so the agent
-    // loop notices navigations and leaving a run's allowed sites.
+    // Interactive-only reads still report where the tab is, so the caller
+    // notices navigations and leaving a run's allowed sites.
     if (!result.url && idx) {
       result.url = idx.url;
       result.title = idx.title;
@@ -179,7 +177,7 @@ async function extractPage(input, tabId) {
 }
 
 // ---------------------------------------------------------------------------
-// Run scope — the host allowlist of the agent run on each tab (see
+// Run scope — the host allowlist of the run on each tab (see
 // src/agent/host-scope.js). Cached in memory for this SW lifetime and kept in
 // chrome.storage.session so a SW restart mid-run still enforces it.
 // ---------------------------------------------------------------------------
@@ -281,7 +279,6 @@ async function getSettings() {
   const data = await chrome.storage.local.get([
     STORAGE_KEYS.API_KEY,
     STORAGE_KEYS.MODEL,
-    STORAGE_KEYS.APPROVAL_MODE,
     STORAGE_KEYS.PROVIDER,
     STORAGE_KEYS.AUTH_MODE,
     STORAGE_KEYS.EXTENSION_TOKEN,
@@ -300,7 +297,6 @@ async function getSettings() {
   return {
     apiKey,
     model: data[STORAGE_KEYS.MODEL] || null,
-    approvalMode: data[STORAGE_KEYS.APPROVAL_MODE] || 'manual',
     provider: data[STORAGE_KEYS.PROVIDER] || null,
     authMode,
     extensionToken: token,
@@ -469,16 +465,14 @@ async function withPageElementName(tabId, tool, input) {
 async function execTool(message, tabId, { remote = false, confirm = null } = {}) {
   const { toolUseId } = message;
   // The tool name arrives under different keys depending on the caller:
-  // agent-loop.js sends `name`, sidepanel.js's chat-mode loop sends
-  // `toolName`, and the original SW contract used `tool`. Accept all three.
+  // sidepanel.js's own-key chat sends `toolName`, the bridge sends `tool`,
+  // and `name` is the Anthropic tool_use field. Accept all three.
   const tool = message.tool ?? message.name ?? message.toolName;
   const input = remote ? await withPageElementName(tabId, tool, message.input) : message.input;
 
-  // Defense-in-depth: the panel gates confirmations client-side, but the SW is
-  // the real execution boundary. Re-derive the policy here from the LIVE tab
-  // origin (never a client-supplied value) and the SW's own classification of
-  // the call — including the target element's accessible name, which
-  // agent-loop.js forwards on the input for exactly this re-check.
+  // The SW is the execution boundary. Derive the policy here from the LIVE
+  // tab origin (never a caller-supplied value) and the SW's own classification
+  // of the call, including the target element's accessible name.
   const origin = await getTabOrigin(tabId).catch(() => null);
   const actionClass = permissionManager.classifyAction(tool, input);
   const context = await policyContext(tabId, tool, input, actionClass);
@@ -524,11 +518,9 @@ async function execTool(message, tabId, { remote = false, confirm = null } = {})
     }
   }
 
-  // A RISKY_CLASSES action MUST carry an explicit human grant (once/always),
-  // which the panel persists on CONFIRM_RESPONSE before dispatching EXEC_TOOL.
-  // If we can't see that grant (policy is still 'confirm'), refuse rather than
-  // trusting the panel-side gate alone — so a buggy or compromised panel-side
-  // classification can't slip an unconfirmed pay/delete/submit through.
+  // A RISKY_CLASSES action MUST carry the user's say-so: a stored grant, or
+  // this call's confirmation in Chrome. Without one (policy is still
+  // 'confirm'), refuse, so an unconfirmed pay/delete/submit never runs.
   if (RISKY_CLASSES.includes(actionClass) && policy.decision !== 'allow' && !confirmed) {
     return {
       toolUseId,
@@ -553,32 +545,22 @@ async function execTool(message, tabId, { remote = false, confirm = null } = {})
 }
 
 // ---------------------------------------------------------------------------
-// Control-mode announcement — attach the debugger up-front for an agent run and
-// tell the panel whether we're driving the tab with TRUSTED CDP input events
-// or the synthetic-event compatibility fallback.
+// Control mode — attach the debugger up-front for a run, where the user has
+// turned that on for the site, so the tab is driven with TRUSTED CDP input
+// events. Everywhere else actions use the synthetic-event fallback.
 // ---------------------------------------------------------------------------
 
-async function announceControlMode(tabId) {
-  let cdp = false;
+async function attachForRun(tabId) {
   try {
-    if (isCdpAvailable()) {
-      const origin = await getTabOrigin(tabId).catch(() => null);
-      const enabled = origin ? await permissionManager.isAgentEnabled(origin) : false;
-      if (enabled) {
-        await attach(tabId);
-        cdp = isAttached(tabId);
-      }
-    }
+    if (!isCdpAvailable()) return;
+    const origin = await getTabOrigin(tabId).catch(() => null);
+    const enabled = origin ? await permissionManager.isAgentEnabled(origin) : false;
+    if (enabled) await attach(tabId);
   } catch (_e) {
     // DebuggerBusyError (DevTools open), permission denied, or a closed tab:
-    // fall back to synthetic events. The forgetDetached/attachedTabs bookkeeping
-    // in cdp-driver already left our state clean on a failed attach.
-    cdp = false;
+    // stay on synthetic events. cdp-driver left its state clean on a failed
+    // attach.
   }
-  broadcast(
-    { type: MSG.AGENT_ACTING, tabId, cdp, control: cdp ? 'trusted' : 'fallback' },
-    tabId,
-  );
 }
 
 // ---------------------------------------------------------------------------
@@ -591,7 +573,7 @@ const bridge = createBridge({
   setRunScope,
   startControl: async (tabId) => {
     await sendToContentScript(tabId, { type: MSG.CS_OVERLAY, show: true }).catch(() => {});
-    await announceControlMode(tabId);
+    await attachForRun(tabId);
   },
   endControl: async (tabId) => {
     await setRunScope(tabId, []).catch(() => {});
@@ -645,50 +627,6 @@ async function handleMessage(message, senderTabIdHint, { fromPort = false } = {}
       return { type: MSG.SITE_POLICY_RESULT, toolUseId, ...decision };
     }
 
-    case MSG.CONFIRM_RESPONSE: {
-      const { origin, actionClass, approved, toolUseId } = message;
-      // "Always allow" arrives as `alwaysAllow` (SW contract), `always`
-      // (agent-loop.js), or `remember` (sidepanel.js) — honor any of them.
-      const alwaysAllow = message.alwaysAllow ?? message.always ?? message.remember;
-      // Key the grant on the LIVE tab origin so it matches the origin EXEC_TOOL
-      // re-derives when it enforces the confirm (both go through getTabOrigin).
-      const liveOrigin = await getTabOrigin(tabId).catch(() => null);
-      const grantOrigin = liveOrigin || origin;
-      if (approved && grantOrigin && actionClass) {
-        await permissionManager.grantSite(grantOrigin, {
-          classes: [actionClass],
-          duration: alwaysAllow ? 'always' : 'once',
-          toolUseId,
-        });
-      }
-      return { type: MSG.CONFIRM_RESPONSE, acked: true };
-    }
-
-    case MSG.REQUEST_AGENT_PERMISSION: {
-      // Chat-only lite build: Agent Mode does not exist and the manifest
-      // declares no optional debugger/tabs/<all_urls> permissions, so never
-      // attempt to request them (chrome.permissions.request would reject an
-      // undeclared permission anyway). Report "not granted" and stop.
-      if (!AGENT_MODE_AVAILABLE) {
-        return { type: MSG.AGENT_PERMISSION_RESULT, granted: false };
-      }
-      const { origin } = message;
-      let granted = false;
-      try {
-        const originPattern = `${new URL(origin).origin}/*`;
-        // Site only: "debugger" is granted at install (Chrome will not take
-        // it as an optional permission; see the agent-enable click in
-        // sidepanel.js).
-        granted = await chrome.permissions.request({ origins: [originPattern] });
-      } catch (err) {
-        granted = false;
-      }
-      if (granted) {
-        await permissionManager.grantSite(origin, { agentEnabled: true });
-      }
-      return { type: MSG.AGENT_PERMISSION_RESULT, granted };
-    }
-
     case MSG.KEY_VALIDATE: {
       const result = await validateKey(message.apiKey);
       return { type: MSG.KEY_VALIDATE_RESULT, ...result };
@@ -715,10 +653,8 @@ async function handleMessage(message, senderTabIdHint, { fromPort = false } = {}
     }
 
     case MSG.AGENT_START: {
-      // Fire-and-forget from agent-loop.js when a run begins. Paint the page's
-      // own red "Lexi is acting" border/pill (the third redundant acting
-      // signal alongside the panel bar and Chrome's debugger infobar). The
-      // overlay is torn down on AGENT_STOP / onDetach below.
+      // A run begins on a tab: paint the page's own "Lexi is acting"
+      // border/pill. The overlay is torn down on AGENT_STOP / onDetach below.
       if (tabId !== undefined && tabId !== null) {
         // The run's host allowlist. Only the side panel's Port may set it
         // (content scripts can reach onMessage too); every AGENT_START
@@ -726,14 +662,10 @@ async function handleMessage(message, senderTabIdHint, { fromPort = false } = {}
         // inherits one.
         if (fromPort) await setRunScope(tabId, message.allowedHosts);
         sendToContentScript(tabId, { type: MSG.CS_OVERLAY, show: true }).catch(() => {});
-        // Attach the debugger up-front, the way Claude for Chrome does (attach
-        // at task start, not lazily on the first click), so Chrome's debugging
-        // infobar and the panel's "controlling tab (trusted input)" state
-        // appear immediately and any attach failure (DevTools already open,
-        // permission not granted) surfaces before the first action rather than
-        // mid-run. Best-effort + fire-and-forget: on any failure we simply stay
-        // on the synthetic-event fallback and tell the panel so.
-        void announceControlMode(tabId);
+        // Attach the debugger at run start, not lazily on the first click, so
+        // Chrome's debugging infobar appears at once. Best-effort: on any
+        // failure the run stays on the synthetic-event fallback.
+        void attachForRun(tabId);
       }
       return null;
     }
@@ -753,6 +685,9 @@ async function handleMessage(message, senderTabIdHint, { fromPort = false } = {}
       return null;
 
     case MSG.GET_BRIDGE_STATUS:
+      // `wake`: the panel is about to send, so a bridge waiting out a
+      // reconnect delay tries again now (status() itself changes nothing).
+      if (message.wake) bridge.sync({ now: true }).catch(() => {});
       return bridge.status();
 
     default:
@@ -773,7 +708,6 @@ const REPLY_TYPES = {
   [MSG.CAPTURE_SCREENSHOT]: MSG.SCREENSHOT_RESULT,
   [MSG.EXEC_TOOL]: MSG.TOOL_RESULT,
   [MSG.CHECK_SITE_POLICY]: MSG.SITE_POLICY_RESULT,
-  [MSG.REQUEST_AGENT_PERMISSION]: MSG.AGENT_PERMISSION_RESULT,
   [MSG.KEY_VALIDATE]: MSG.KEY_VALIDATE_RESULT,
   [MSG.GET_SETTINGS]: MSG.SETTINGS,
   [MSG.GET_SESSION]: MSG.SESSION,
@@ -814,10 +748,8 @@ chrome.runtime.onConnect.addListener((port) => {
     handleMessage(message, tabId, { fromPort: true })
       .then((response) => {
         if (response) {
-          // agent-loop.js correlates every request/reply by a `requestId` it
-          // stamps on the outgoing message; echo it verbatim so its
-          // portRequest() promise resolves instead of timing out. Panel
-          // (sidepanel.js) chat-mode requests carry no requestId and ignore it.
+          // A caller may stamp a `requestId` on a request to match it with
+          // its reply; echo it verbatim. sidepanel.js sends none.
           if (message && message.requestId !== undefined) {
             response.requestId = message.requestId;
           }
@@ -892,7 +824,7 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
 // permissions.onAdded re-runs the registration.
 // ---------------------------------------------------------------------------
 
-function onDebuggerDetach(source, reason) {
+function onDebuggerDetach(source) {
   const tabId = source && source.tabId;
   if (tabId === undefined || tabId === null) return;
   // Chrome detached the session out from under us (infobar Cancel, DevTools
@@ -900,7 +832,6 @@ function onDebuggerDetach(source, reason) {
   // this path, so we must sync its tracked-attached set here or a later attach
   // would wrongly no-op. See cdp-driver.forgetDetached contract.
   forgetDetached(tabId);
-  broadcast({ type: MSG.AGENT_STOP, tabId, reason: reason || 'debugger_detached' }, tabId);
   sendToContentScript(tabId, { type: MSG.CS_OVERLAY, show: false }).catch(() => {});
   bridge.onTabStopped(tabId).catch(() => {});
 }
@@ -924,7 +855,7 @@ if (!registerDebuggerDetachListener() && chrome.permissions && chrome.permission
 // ---------------------------------------------------------------------------
 // Install / startup — panel-open-on-click, session storage access level, and
 // the 30s keepalive alarm that (alongside the open Port and any active
-// debugger attach) keeps this SW alive through a multi-step agent run.
+// debugger attach) keeps this SW alive through a multi-step run.
 // ---------------------------------------------------------------------------
 
 const KEEPALIVE_ALARM = 'keepalive';
@@ -957,7 +888,7 @@ chrome.runtime.onInstalled.addListener(setup);
 chrome.runtime.onStartup.addListener(setup);
 
 // Alarm tick. KEEPALIVE is a no-op whose only job is to give Chrome a recurring
-// event so it does not tear the SW down mid multi-step agent run (state lives
+// event so it does not tear the SW down mid multi-step run (state lives
 // in chrome.storage / the ports Map). CHANNEL_REFRESH re-polls the control
 // plane so a channel flip propagates to a long-lived SW.
 chrome.alarms.onAlarm.addListener((alarm) => {

@@ -248,41 +248,6 @@
     margin-bottom: 4px;
   }
 
-  #approval-mode-group {
-    gap: 2px;
-  }
-
-  .radio-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    margin: 0 -10px;
-    padding: 6px 10px;
-    border-radius: var(--lexi-r-sm);
-    border: 1px solid transparent;
-    cursor: pointer;
-  }
-
-  .radio-row:hover {
-    background: var(--lexi-hover);
-  }
-
-  .radio-row input[type='radio'] {
-    margin: 3px 0 0;
-    accent-color: var(--lexi-accent);
-  }
-
-  .radio-row > div {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .radio-title {
-    font-weight: 600;
-    font-size: 13px;
-  }
-
   .divider {
     height: 1px;
     background: var(--lexi-border);
@@ -432,49 +397,6 @@
          chrome.storage.local, but it has ZERO visible UI.
          ================================================================== -->
     <section id="settings" class="card">
-      <fieldset class="field-group" id="approval-mode-group">
-        <legend>Agent approval mode</legend>
-
-        <label class="radio-row">
-          <input type="radio" name="approval-mode" id="approval-manual" value="manual" checked />
-          <div>
-            <span class="radio-title">Manual Approve (default)</span>
-            <span class="muted small"
-              >Every mutating action shows a confirmation card before it
-              runs.</span
-            >
-          </div>
-        </label>
-
-        <label class="radio-row">
-          <input type="radio" name="approval-mode" id="approval-auto" value="auto" />
-          <div>
-            <span class="radio-title">Auto Approve</span>
-            <span class="muted small"
-              >Low-risk actions run automatically. Submitting a form,
-              navigating to a new domain, paying, sending a message,
-              uploading, downloading, and deleting always pause for your
-              approval.</span
-            >
-          </div>
-        </label>
-
-        <label class="radio-row">
-          <input type="radio" name="approval-mode" id="approval-trusted" value="trusted" />
-          <div>
-            <span class="radio-title">Trusted</span>
-            <span class="muted small warn-text"
-              >Power-user mode &mdash; every non-blocked action runs without
-              asking. Only enable this if you fully trust the task you're
-              giving Lexi; risky actions (submit, pay, navigate, send,
-              upload, download, delete) still always pause.</span
-            >
-          </div>
-        </label>
-      </fieldset>
-
-      <hr class="divider" />
-
       <div class="field-row" id="nano-tier-row">
         <div>
           <label for="nano-tier-toggle">Basic on-device model (Gemini Nano)</label>
@@ -490,16 +412,15 @@
 
       <hr class="divider" />
 
-      <div class="field-group" id="site-grants-group">
-        <h3>Agent-enabled sites</h3>
+      <div class="field-group" id="site-grants-group" hidden>
+        <h3>Sites where Lexi uses Chrome's debugger</h3>
         <p class="muted small">
-          Agent mode is off everywhere by default. Sites you've explicitly
-          enabled agent actions on appear here.
+          You turned on agent actions on these sites in an earlier version of
+          Lexi. On them, Lexi clicks and types through Chrome's debugger, and
+          Chrome shows its debugging banner while it does. Remove a site to
+          stop that.
         </p>
         <ul id="site-grants-list" class="site-grants-list"></ul>
-        <p id="site-grants-empty" class="muted small">
-          No sites have agent actions enabled yet.
-        </p>
       </div>
 
       <hr class="divider" />
@@ -542,14 +463,6 @@
         are sent to Lexi's backend, applied to your account limits, and
         forwarded to the model provider. Only per-request usage-metering rows
         are logged; your content is never sold or used for training.
-      </p>
-      <p>
-        Agent Mode (letting Lexi click and type on your behalf) is off by
-        default and must be enabled per-site. When enabled, Chrome shows
-        its own "this extension is debugging this browser" banner for as
-        long as it's active, and Lexi always asks before anything risky
-        &mdash; submitting a form, navigating to a new site, paying,
-        sending a message, uploading, downloading, or deleting.
       </p>
       <p>
         If you switch on <strong>Let Lexi chat use this browser</strong>,

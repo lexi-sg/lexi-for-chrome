@@ -374,7 +374,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     expect(/auto-renew|indemnif|arbitration/i.test(parsedBody.metadata.page_context.text)).toBe(true);
   });
 
-  test('streamed v2 block-SSE frames render the answer, and follow-up chips appear', async () => {
+  test('streamed v2 block-SSE frames render the answer, and no follow-up questions are suggested', async () => {
     const messages = panel.locator('#messages');
     await expect
       .poll(async () => (await messages.textContent()) || '', {
@@ -383,12 +383,11 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
       })
       .toEqual(expect.stringContaining('auto-renewal'));
 
-    const chips = panel.locator('.lexi-follow-up-chip');
-    await expect
-      .poll(() => chips.count(), { timeout: 10_000, message: 'no .lexi-follow-up-chip rendered' })
-      .toBeGreaterThan(0);
-    const chipTexts = (await chips.allTextContents()).join(' | ');
-    expect(FOLLOW_UPS.some((q) => chipTexts.includes(q))).toBe(true);
+    // The backend still sends its follow-up questions after the answer; the
+    // panel shows none of them.
+    await expect(panel.locator('#send-btn')).toBeVisible({ timeout: 10_000 });
+    await panel.waitForTimeout(1000);
+    for (const q of FOLLOW_UPS) await expect(messages).not.toContainText(q);
   });
 
   test('while an answer streams, Send becomes Stop; Stop ends it and brings Send back', async () => {
@@ -400,8 +399,6 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await expect(panel.locator('#chat-stop-btn')).toBeVisible();
     await expect(panel.locator('#chat-stop-btn')).toHaveText('Stop');
     await expect(panel.locator('#send-btn')).toBeHidden();
-    // Chat has no acting bar: its Stop lives in the composer.
-    await expect(panel.locator('#acting-bar')).toBeHidden();
 
     await panel.locator('#chat-stop-btn').click();
     await expect(panel.locator('#messages .lexi-injection-flag').last()).toHaveText('Stopped.', { timeout: 10_000 });
@@ -472,9 +469,6 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     const toggleLabel = await box('label[for="bridge-enabled"]');
     expect(toggle.x).toBeGreaterThan(toggleLabel.x + toggleLabel.width);
     expect(Math.abs(toggle.y - toggleLabel.y)).toBeLessThan(12);
-    const legend = await box('#approval-mode-group legend');
-    const radio = await box('#approval-manual');
-    expect(Math.abs(radio.x - legend.x)).toBeLessThan(2);
     await settings.setViewportSize({ width: 320, height: 800 });
     await settings.locator('#nano-download-btn').evaluate((n) => { n.hidden = false; });
     const nanoLabel = await box('label[for="nano-tier-toggle"]');

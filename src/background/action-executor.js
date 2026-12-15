@@ -394,7 +394,7 @@ async function execGoBack(tabId) {
 
 async function execNavigate(input, tabId) {
   // Compare the LIVE origin against the origin captured when the tool call was
-  // queued (passed down as input.originAtQueue by agent-loop.js), so the
+  // queued (input.originAtQueue, when the caller passes it), so the
   // TOCTOU window actually spans the classify → confirm → dispatch gap. Reading
   // currentOrigin twice back-to-back here would be a no-op — there is no
   // intervening async work for a navigation to race with.
@@ -413,8 +413,8 @@ async function execNavigate(input, tabId) {
 }
 
 async function execClick(input, tabId) {
-  // Queue-time origin (from when agent-loop.js first classified the call, ahead
-  // of the confirm wait) so the re-check below spans the whole time-of-check to
+  // Queue-time origin (input.originAtQueue, when the caller passes it) so the
+  // re-check below spans the whole time-of-check to
   // time-of-use window, including ensureAttached's real attach round trip.
   const originBefore = input.originAtQueue || (await currentOrigin(tabId));
   let refInfo = await resolveRef(tabId, input.ref);
@@ -561,13 +561,11 @@ async function execPressKey(input, tabId) {
 }
 
 /**
- * Execute a single agent tool call. Returns {ok, result?, error?}.
+ * Execute a single tool call. Returns {ok, result?, error?}.
  *
- * toolName is one of the names in tools.js's TOOLS (read_page, screenshot,
- * click, type_text, select_option, press_key, scroll, navigate, go_back,
- * find_text, wait_for, find_element).
- * ask_user and finish never reach here -- they terminate/park the loop
- * entirely client-side in agent-loop.js.
+ * toolName is one of read_page, screenshot, click, type_text, select_option,
+ * press_key, scroll, navigate, go_back, find_text, wait_for. Own-key chat's
+ * ask_user and finish never reach here: the panel handles them itself.
  */
 export async function execute(toolName, input, tabId) {
   try {
@@ -594,15 +592,6 @@ export async function execute(toolName, input, tabId) {
         return await execFindText(input, tabId);
       case 'wait_for':
         return await execWaitFor(input, tabId);
-      case 'find_element':
-        // find_element is resolved client-side by agent-loop.js: it needs a
-        // nested Anthropic (Haiku) call over the read_page index text the
-        // panel already holds, so it never crosses into EXEC_TOOL. Guarded
-        // here defensively in case a caller dispatches it anyway.
-        return {
-          ok: false,
-          error: 'find_element is resolved in agent-loop.js via a nested model call and should not be sent as EXEC_TOOL.',
-        };
       default:
         return { ok: false, error: `Unknown tool: ${toolName}` };
     }

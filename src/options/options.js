@@ -1,8 +1,8 @@
 // src/options/options.js
 //
 // Controller for the login-only settings page (src/options/options.html).
-// Reads/writes chrome.storage.local DIRECTLY for the account, approval-mode,
-// on-device-model, and per-site-grant settings. There is NO API-key UI and NO
+// Reads/writes chrome.storage.local DIRECTLY for the account, on-device-model,
+// browser-use and per-site-grant settings. There is NO API-key UI and NO
 // raw model picker: the Lexi server owns model/tier selection (product-chat
 // sends no model). The BYOK escape hatch (the hermetic e2e seam) still works
 // when a key is seeded into chrome.storage.local, but has ZERO visible UI.
@@ -39,13 +39,10 @@ const accountTierText = $('account-tier-text');
 const accountUsageText = $('account-usage-text');
 const accountManageLink = $('account-manage-link');
 
-const approvalRadios = () =>
-  Array.from(document.querySelectorAll('input[name="approval-mode"]'));
 const nanoToggle = $('nano-tier-toggle');
 const nanoNote = $('nano-tier-note');
 const nanoDownloadBtn = $('nano-download-btn');
 const siteGrantsList = $('site-grants-list');
-const siteGrantsEmpty = $('site-grants-empty');
 const bridgeEnabledToggle = $('bridge-enabled');
 const bridgeSitesList = $('bridge-sites-list');
 const bridgeStatus = $('bridge-status');
@@ -75,31 +72,26 @@ async function init() {
 }
 
 /**
- * Chat-only lite build: hide the agent-only settings (approval mode + the
- * agent-enabled-sites list), since Agent Mode does not exist in this build.
- * No-op in the full build, so the full options page is unchanged.
+ * Chat-only lite build: hide the settings for Lexi acting in the browser,
+ * which this build cannot do. No-op in the full build.
  */
 function applyBuildFlags() {
   if (AGENT_MODE_AVAILABLE) return;
-  hideSectionWithDivider(document.getElementById('approval-mode-group'));
   hideSectionWithDivider(document.getElementById('site-grants-group'));
   hideSectionWithDivider(document.getElementById('bridge-group'));
 }
 
-function hideSectionWithDivider(node) {
+function hideSectionWithDivider(node, hidden = true) {
   if (!node) return;
   const prev = node.previousElementSibling;
-  if (prev && prev.classList.contains('divider')) prev.hidden = true;
-  node.hidden = true;
+  if (prev && prev.classList.contains('divider')) prev.hidden = hidden;
+  node.hidden = hidden;
 }
 
 function wireEvents() {
   accountSigninBtn?.addEventListener('click', onAccountSignInClick);
   accountSignoutBtn?.addEventListener('click', onAccountSignOutClick);
   refreshManageAccountLink();
-  approvalRadios().forEach((radio) =>
-    radio.addEventListener('change', onApprovalModeChange)
-  );
   nanoToggle.addEventListener('change', onNanoToggleChange);
   nanoDownloadBtn.addEventListener('click', onNanoDownloadClick);
 
@@ -145,12 +137,6 @@ function refreshManageAccountLink() {
 // ---------------------------------------------------------------------------
 async function loadSettings() {
   const stored = await chrome.storage.local.get(ALL_STORAGE_KEYS);
-
-  const approvalMode = stored[STORAGE_KEYS.APPROVAL_MODE] || 'manual';
-  const matchingRadio = approvalRadios().find((r) => r.value === approvalMode);
-  if (matchingRadio) {
-    matchingRadio.checked = true;
-  }
 
   renderSiteGrants(stored[STORAGE_KEYS.SITE_GRANTS] || {});
 }
@@ -205,18 +191,6 @@ async function onAccountSignOutClick() {
     // Best-effort — the SW clears the keys and broadcasts AUTH_CHANGED.
   }
   await refreshAccount();
-}
-
-// ---------------------------------------------------------------------------
-// Approval mode
-// ---------------------------------------------------------------------------
-async function onApprovalModeChange(event) {
-  const radio = event.currentTarget;
-  if (!radio.checked) return;
-  await chrome.storage.local.set({
-    [STORAGE_KEYS.APPROVAL_MODE]: radio.value,
-  });
-  await broadcastSettings();
 }
 
 // ---------------------------------------------------------------------------
@@ -292,7 +266,11 @@ async function onNanoDownloadClick() {
 function renderSiteGrants(grants) {
   const origins = Object.keys(grants || {});
   siteGrantsList.innerHTML = '';
-  siteGrantsEmpty.hidden = origins.length > 0;
+  // Nothing turns a site on any more, so the section shows only while a site
+  // from an earlier version is still listed.
+  if (AGENT_MODE_AVAILABLE) {
+    hideSectionWithDivider(document.getElementById('site-grants-group'), origins.length === 0);
+  }
 
   for (const origin of origins) {
     const li = document.createElement('li');
@@ -304,7 +282,7 @@ function renderSiteGrants(grants) {
     const revokeBtn = document.createElement('button');
     revokeBtn.type = 'button';
     revokeBtn.className = 'btn btn-muted btn-small';
-    revokeBtn.textContent = 'Revoke';
+    revokeBtn.textContent = 'Remove';
     revokeBtn.addEventListener('click', () => revokeGrant(origin, revokeBtn));
 
     li.appendChild(label);
@@ -353,7 +331,7 @@ async function revokeGrant(origin, triggerBtn) {
   }
 
   // 'debugger' is granted at install and cannot be removed at runtime; with no
-  // site grant left, the agent can no longer attach it anywhere.
+  // site left here, Lexi no longer attaches it anywhere.
 
   renderSiteGrants(remainingGrants);
   await broadcastSettings();
@@ -444,8 +422,8 @@ async function onBridgeEnabledToggle() {
         return;
       }
     }
-    // Switching off keeps the host access: Agent Mode's own site grants may
-    // rest on it, and the bridge stays off while the switch is.
+    // Switching off keeps the host access: the bridge stays off while the
+    // switch is.
     await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_ENABLED]: bridgeEnabledToggle.checked });
   } finally {
     bridgeEnabledToggle.disabled = false;
@@ -493,7 +471,6 @@ async function broadcastSettings() {
   const stored = await chrome.storage.local.get(ALL_STORAGE_KEYS);
   const settings = {
     model: stored[STORAGE_KEYS.MODEL] || DEFAULT_MODEL,
-    approvalMode: stored[STORAGE_KEYS.APPROVAL_MODE] || 'manual',
     provider: stored[STORAGE_KEYS.PROVIDER] || 'anthropic',
     hasApiKey: Boolean(stored[STORAGE_KEYS.API_KEY]),
     siteGrants: stored[STORAGE_KEYS.SITE_GRANTS] || {},

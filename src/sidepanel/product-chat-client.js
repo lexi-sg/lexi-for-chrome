@@ -218,8 +218,8 @@ function processLines(lines, eventType, st, onEvent) {
 // Event map — product SSE -> normalized events the panel/renderer consume.
 // Seq-gated events (content_delta, block_start/delta/stop) are dropped when
 // their seq <= the last applied one, so an idempotent reconnect replay is safe.
-// Ephemeral events (tool_progress/build_tally/segment_title, follow_up) carry
-// no seq and are never gated.
+// Ephemeral events (tool_progress/build_tally/segment_title) carry no seq and
+// are never gated. follow_up_questions is ignored: the panel suggests none.
 // ---------------------------------------------------------------------------
 
 function seqGate(st, data) {
@@ -303,10 +303,6 @@ function dispatch(type, data, st, onEvent) {
     case 'thinking_delta':
     case 'self_thinking_delta':
       onEvent({ type: 'thinking', delta: data.delta ?? data.text ?? data.content ?? '' });
-      break;
-
-    case 'follow_up_questions':
-      onEvent({ type: 'follow_ups', questions: data.follow_up_questions || [] });
       break;
 
     case 'stream_complete':

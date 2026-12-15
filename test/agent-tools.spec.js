@@ -1,10 +1,10 @@
 // test/agent-tools.spec.js
 //
-// Hermetic tests for the general Agent Mode capabilities: find_text (whole-page
-// search with paragraph/page context), wait_for, select_option, a run's host
-// allowlist (scope), and the sign-in / CAPTCHA hand-over. No ANTHROPIC_API_KEY,
-// no live network: the fixture pages and a scripted Anthropic-shaped model are
-// served from loopback, and the agent loop runs against that mock.
+// Hermetic tests for the service worker's tool executor and policy gate, which
+// the browser bridge runs on: find_text (whole-page search with paragraph/page
+// context), wait_for, select_option, a run's host allowlist (scope), and the
+// sign-in / CAPTCHA page signals. No ANTHROPIC_API_KEY, no live network: the
+// fixture pages are served from loopback.
 //
 // Run: LEXI_AGENT_TOOLS=1 npx playwright test
 // (opt-in behind LEXI_AGENT_TOOLS, like the other non-default suites — see
@@ -367,61 +367,13 @@ function startFixtureServer() {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Scripted Anthropic-shaped model (POST /api/extension/messages)
-// ---------------------------------------------------------------------------
-
-function startMockModel(script) {
-  const calls = [];
-  const server = http.createServer((req, res) => {
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204, {
-        'access-control-allow-origin': '*',
-        'access-control-allow-headers': '*',
-        'access-control-allow-methods': 'POST',
-      });
-      res.end();
-      return;
-    }
-    if (req.method !== 'POST' || req.url !== '/api/extension/messages') {
-      res.writeHead(404);
-      res.end('not found');
-      return;
-    }
-    let body = '';
-    req.on('data', (c) => (body += c));
-    req.on('end', () => {
-      calls.push(JSON.parse(body));
-      const step = script[Math.min(calls.length - 1, script.length - 1)];
-      res.writeHead(200, {
-        'content-type': 'text/event-stream',
-        'cache-control': 'no-cache',
-        'access-control-allow-origin': '*',
-      });
-      const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`);
-      send('message_start', { message: { id: `msg_${calls.length}`, usage: { input_tokens: 10, output_tokens: 0 } } });
-      send('content_block_start', {
-        index: 0,
-        content_block: { type: 'tool_use', id: `toolu_${calls.length}`, name: step.name, input: {} },
-      });
-      send('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(step.input) } });
-      send('content_block_stop', { index: 0 });
-      send('message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } });
-      send('message_stop', {});
-      res.end();
-    });
-  });
-  return { server, calls };
-}
-
 function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
 
 // Test-only extension copy: identical product code; <all_urls> host access so
-// content scripts inject into the loopback fixtures without a user gesture,
-// and the mock model's origin allowed by the extension CSP.
-function buildTestExtensionCopy(mockOrigin) {
+// content scripts inject into the loopback fixtures without a user gesture.
+function buildTestExtensionCopy() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexi-agent-tools-ext-'));
   for (const entry of ['manifest.json', 'icons', 'src']) {
     fs.cpSync(path.join(REPO_ROOT, entry), path.join(dir, entry), { recursive: true });
@@ -429,7 +381,6 @@ function buildTestExtensionCopy(mockOrigin) {
   const manifestPath = path.join(dir, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   manifest.host_permissions = [...(manifest.host_permissions || []), '<all_urls>'];
-  manifest.content_security_policy.extension_pages += ` ${mockOrigin}`;
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
   return dir;
 }
@@ -438,7 +389,7 @@ function buildTestExtensionCopy(mockOrigin) {
 // Browser suite
 // ---------------------------------------------------------------------------
 
-test.describe('agent tools — real extension, loopback fixtures, mock model', () => {
+test.describe('agent tools — real extension, loopback fixtures', () => {
   test.describe.configure({ mode: 'serial' });
 
   let context;
@@ -448,8 +399,6 @@ test.describe('agent tools — real extension, loopback fixtures, mock model', (
   let tabId;
   let fixtureServer;
   let fixturePort;
-  let mock;
-  let mockOrigin;
   let userDataDir;
   let extDir;
 
@@ -459,13 +408,7 @@ test.describe('agent tools — real extension, loopback fixtures, mock model', (
   test.beforeAll(async () => {
     fixtureServer = startFixtureServer();
     fixturePort = await listen(fixtureServer);
-    mock = startMockModel([
-      { name: 'find_text', input: { query: TARGET_QUOTE } },
-      { name: 'finish', input: { answer: `Paragraph ${TARGET_PARA}, page ${TARGET_PAGE}.` } },
-    ]);
-    mockOrigin = `http://127.0.0.1:${await listen(mock.server)}`;
-
-    extDir = buildTestExtensionCopy(mockOrigin);
+    extDir = buildTestExtensionCopy();
     userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexi-agent-tools-'));
     context = await chromium.launchPersistentContext(userDataDir, {
       headless: false,
@@ -487,7 +430,7 @@ test.describe('agent tools — real extension, loopback fixtures, mock model', (
     await panel.goto(`chrome-extension://${extensionId}/src/sidepanel/sidepanel.html?testTabId=${tabId}`, {
       waitUntil: 'load',
     });
-    // A Port of our own, shaped exactly like agent-loop.js's portRequest().
+    // A Port of our own: each request carries a requestId the SW echoes back.
     await panel.evaluate(() => {
       const port = chrome.runtime.connect({ name: 'lexi-sidepanel' });
       const waiting = new Map();
@@ -510,9 +453,7 @@ test.describe('agent tools — real extension, loopback fixtures, mock model', (
 
   test.afterAll(async () => {
     if (context) await context.close();
-    for (const server of [fixtureServer, mock && mock.server]) {
-      if (server) await new Promise((resolve) => server.close(resolve));
-    }
+    if (fixtureServer) await new Promise((resolve) => fixtureServer.close(resolve));
     for (const dir of [userDataDir, extDir]) {
       if (dir) fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -592,10 +533,16 @@ test.describe('agent tools — real extension, loopback fixtures, mock model', (
 
   test('without the debugger, Enter still submits a form and reaches keyCode handlers; a transparent select is usable', async () => {
     await gotoTab(allowedUrl('/form'));
-    // Enter in a field outside a search is a SUBMIT: approve it the way the
-    // panel does, then execute under the same tool-use id.
+    // Enter in a field outside a search is a SUBMIT: put the user's approval
+    // of this one call on record, then execute under the same tool-use id.
     const approvedSubmit = async (toolUseId, input) => {
-      await sw$({ type: 'CONFIRM_RESPONSE', tabId, toolUseId, approved: true, actionClass: 'SUBMIT' });
+      await panel.evaluate(
+        async ({ origin, id }) => {
+          const { grantSite } = await import('/src/background/permission-manager.js');
+          await grantSite(origin, { classes: ['SUBMIT'], duration: 'once', toolUseId: id });
+        },
+        { origin: new URL(allowedUrl('/')).origin, id: toolUseId },
+      );
       return sw$({ type: 'EXEC_TOOL', tabId, toolUseId, name: 'type_text', input });
     };
     const legacy = await refByName('Legacy lookup');
@@ -729,22 +676,12 @@ test.describe('agent tools — real extension, loopback fixtures, mock model', (
     await page.focus('#remarks');
     expect((await policy('KEY_PRESS', 'press_key', { keys: 'Backspace' })).decision).toBe('confirm');
 
-    // A paging key only scrolls; both classifiers agree.
+    // A paging key only scrolls.
     const classes = await panel.evaluate(async () => {
-      const { toolActionClass } = await import('/src/agent/tools.js');
       const { classifyAction } = await import('/src/background/permission-manager.js');
-      return ['PageDown', 'End', 'ctrl+a', 'Enter', 'Tab'].map((keys) => [
-        toolActionClass('press_key', { keys }),
-        classifyAction('press_key', { keys }),
-      ]);
+      return ['PageDown', 'End', 'ctrl+a', 'Enter', 'Tab'].map((keys) => classifyAction('press_key', { keys }));
     });
-    expect(classes).toEqual([
-      ['SCROLL', 'SCROLL'],
-      ['SCROLL', 'SCROLL'],
-      ['SELECT_TEXT', 'SELECT_TEXT'],
-      ['SUBMIT', 'SUBMIT'],
-      ['KEY_PRESS', 'KEY'],
-    ]);
+    expect(classes).toEqual(['SCROLL', 'SCROLL', 'SELECT_TEXT', 'SUBMIT', 'KEY']);
     expect((await policy('SELECT_TEXT', 'press_key', { keys: 'ctrl+a' })).decision).toBe('allow');
 
     // Plain links are browsing; links that act still ask.
@@ -811,63 +748,6 @@ test.describe('agent tools — real extension, loopback fixtures, mock model', (
     await expect(page.locator('#otp')).toHaveValue('');
   });
 
-  test('agent loop: hands a sign-in wall to the user, then finds the quote and finishes', async () => {
-    test.setTimeout(90_000);
-    await gotoTab(allowedUrl('/login'));
-    await panel.evaluate(
-      async ({ tabId: id, baseUrl }) => {
-        const { createAgentRun } = await import('/src/agent/agent-loop.js');
-        window.__events = [];
-        window.__run = createAgentRun({
-          port: window.__port,
-          tabId: id,
-          task: 'Find which paragraph of the judgment holds the quote about the right to be heard.',
-          approvalMode: 'manual',
-          allowedHosts: ['127.0.0.1'],
-          auth: { mode: 'account', token: 'lexiext_test_token', baseUrl },
-          onEvent: (e) => window.__events.push(e),
-        });
-        window.__run.start();
-      },
-      { tabId, baseUrl: mockOrigin },
-    );
-
-    // The loop stops for the user before ever calling the model.
-    const handover = await expect
-      .poll(() => panel.evaluate(() => window.__events.find((e) => e.type === 'ask_user') || null), { timeout: 15_000 })
-      .not.toBeNull()
-      .then(() => panel.evaluate(() => window.__events.find((e) => e.type === 'ask_user')));
-    expect(handover.handover).toBe(true);
-    expect(handover.question).toMatch(/sign in on 127\.0\.0\.1/);
-    expect(mock.calls).toHaveLength(0);
-
-    // The user "signs in" (lands on the judgment) and replies.
-    await gotoTab(allowedUrl('/judgment'));
-    await panel.evaluate((id) => window.__run.provideAnswer(id, 'Signed in, carry on.'), handover.toolUseId);
-
-    await expect
-      .poll(() => panel.evaluate(() => window.__events.find((e) => e.type === 'status' && e.status === 'done') || null), {
-        timeout: 60_000,
-      })
-      .not.toBeNull();
-    const events = await panel.evaluate(() => window.__events);
-    expect(events.filter((e) => e.type === 'confirm')).toEqual([]); // find_text needed no prompt in scope
-    expect(events.find((e) => e.status === 'done').answer).toContain(`Paragraph ${TARGET_PARA}`);
-
-    expect(mock.calls).toHaveLength(2);
-    const first = JSON.stringify(mock.calls[0].messages);
-    expect(first).toContain('The user was asked to take over and replied');
-    expect(first).toContain('Signed in, carry on.');
-    expect(first).toContain('Allowed sites for this task: 127.0.0.1');
-    expect(mock.calls[0].tools.map((t) => t.name)).toEqual(
-      expect.arrayContaining(['find_text', 'wait_for', 'select_option']),
-    );
-    const toolResult = mock.calls[1].messages.at(-1).content.find((b) => b.type === 'tool_result');
-    expect(toolResult.is_error).toBe(false);
-    expect(toolResult.content).toContain('<untrusted_page_content>');
-    expect(toolResult.content).toContain(`"para":"${TARGET_PARA}"`);
-    expect(toolResult.content).toContain(`"page":"${TARGET_PAGE}"`);
-  });
 });
 
 // Trusted input (chrome.debugger granted and Agent Mode enabled on the site):
@@ -886,7 +766,7 @@ test.describe('agent tools — trusted typing', () => {
   test.beforeAll(async () => {
     fixtureServer = startFixtureServer();
     fixtureOrigin = `http://127.0.0.1:${await listen(fixtureServer)}`;
-    extDir = buildTestExtensionCopy('http://127.0.0.1:9');
+    extDir = buildTestExtensionCopy();
     const manifestPath = path.join(extDir, 'manifest.json');
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     manifest.permissions = [...new Set([...(manifest.permissions || []), 'debugger'])];

@@ -9,10 +9,10 @@ citation, page and paragraph. A cloud browser can't do this: it doesn't have
 the user's subscription logins, and firm subscriptions are often tied to the
 office's IP.
 
-A signed-in user's Agent Mode task in the side panel runs the same way: the
-panel sends it to Lexi chat (`POST /llm/chat`) with the open page's address,
-and offers the switch below when it is off. The panel's own agent loop, with
-its per-site settings, remains for a user on their own Anthropic key.
+A task typed in the side panel runs the same way: the panel sends the user's
+words to Lexi chat (`POST /llm/chat`) with the open page as context, Lexi
+decides whether the task needs the browser, and the panel offers the switch
+below when it is off. The extension has no agent loop of its own.
 
 ```
 web chat → POST /api/chat (Deep Agents turn, any worker)
@@ -54,7 +54,7 @@ web chat → POST /api/chat (Deep Agents turn, any worker)
   Everything outside them is asked about again, navigation included.
 - **Never.** Lexi's denylist (payment, checkout and credential pages) is
   refused outright, as are password and payment fields. Stored "always
-  allow" grants from Agent Mode do not apply to remote sessions.
+  allow" grants from earlier versions do not apply to remote sessions.
 - **Visible.** The tab sits in a green "Lexi" tab group with the red acting
   border. Closing the tab ends the session; the server is told.
 
@@ -99,7 +99,9 @@ refuses anything that needs a confirmation.
 | `command` | `id`, `session`, `op`, `args` |
 
 `id` is unique per command; `session` is chosen by the server and groups the
-commands of one browsing task (one tab).
+commands on one tab. Lexi chat keeps a tab's `session` for the whole
+conversation, so a later message goes on in the same tab; it ends when chat
+closes it, the user closes the tab, or it goes unused for 5 minutes (below).
 
 ### Commands
 

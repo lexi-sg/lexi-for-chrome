@@ -41,9 +41,10 @@ model tiers, the same tools, the same conversation store. A thread you start
 in the panel is a thread you can keep going from app.getlexi.io, and vice
 versa.
 
-An optional, **off-by-default** Agent Mode lets Lexi click/type/fill forms
-on a specific site you explicitly enable it on — see
-[Agent Mode & permissions](#agent-mode--permissions) below.
+There is one mode. Ask about the page, or tell Lexi to do something in your
+browser (open a tab, search a site, read a judgment): once you switch on
+**Let Lexi use this browser**, the same chat agent does it in a tab of its
+own — see [Lexi acting in the browser](#lexi-acting-in-the-browser) below.
 
 ---
 
@@ -99,9 +100,6 @@ extensions" (useful if you signed in on a machine you no longer control).
 A revoked or expired session shows an inline "sign in again" banner and
 disables the composer — it never silently falls back to anything else.
 
-**Agent Mode's model access** follows the same account/plan tier: broader
-models unlock on paid plans, same as chat.
-
 > Note for contributors: a hidden, dev-only "bring your own key" mode is
 > retained purely as a deterministic seam for the Playwright e2e suite (see
 > [Testing](#testing-the-playwright-e2e-suite)). It is never surfaced in the
@@ -114,16 +112,17 @@ models unlock on paid plans, same as chat.
 See [PRIVACY.md](./PRIVACY.md) for the full plain-language policy. In short:
 
 - **Sign in once, session lives on your device.** Your Lexi session token,
-  model/approval-mode preferences, and per-site Agent Mode grants live only
-  in `chrome.storage.local` on your device.
+  preferences and the sites you let Lexi use live only in
+  `chrome.storage.local` on your device.
 - **Grounded through your own Lexi account.** Page content you ask about
   goes to Lexi's backend under your signed-in account — the same pipeline
   the web app uses — never sold, never used to train models.
 - **Your conversations sync, nothing else does.** Chats you start here join
   your normal Lexi chat history. There is no separate analytics or tracking
   layer beyond the usage metering your plan already has.
-- **Agent Mode is opt-in, per-site, and reversible.** It is off by default
-  everywhere and never touches password or payment fields.
+- **Lexi acting in your browser is opt-in and reversible.** It is off until
+  you switch it on, Chrome asks you before a new site and before anything
+  that changes a page, and it never touches password or payment fields.
 
 ---
 
@@ -131,23 +130,23 @@ See [PRIVACY.md](./PRIVACY.md) for the full plain-language policy. In short:
 
 Three always-available runtime contexts plus a just-in-time CDP (Chrome
 DevTools Protocol) layer, all vanilla ES modules — zero build step. For a
-signed-in user both modes run on Lexi chat:
+signed-in user everything runs on Lexi chat; the extension has no agent of its
+own:
 
-- **Chat mode** → `product-chat-client.js` streams the real product
-  pipeline (`POST /llm/chat`, the same GP v2 orchestrator, tools, and
-  conversation store the web app uses) with the panel's Lexi session
-  token as a Bearer credential.
-- **Agent Mode** → the task goes to the same `POST /llm/chat`. Lexi's
-  server-side agent does it in a background tab of this browser, in the
+- **Chat** → `product-chat-client.js` streams the real product pipeline
+  (`POST /llm/chat`, the same GP v2 orchestrator, tools, and conversation
+  store the web app uses) with the panel's Lexi session token as a Bearer
+  credential, and the open page as context.
+- **Acting in the browser** → the same chat agent, on the server, decides
+  when a task needs the browser and does it in a background tab, in the
   "Lexi" tab group, through the browser bridge
   ([docs/browser-bridge.md](./docs/browser-bridge.md)). It needs "Let Lexi
   use this browser" (the panel offers it; the same switch is in Options),
   and Chrome asks the user before a new site and before anything that
   changes a page. Stop also cancels the turn on the server.
-- **Agent Mode on your own Anthropic key** (or with `AGENT_VIA_CHAT` off in
-  `src/config.js`) → the panel's own loop: `anthropic-client.js` and
-  `agent-loop.js` act on the tab you are looking at, with the per-site
-  "Enable agent actions on this site" grant described below.
+- **Own Anthropic key** (a UI-less escape hatch, used by the e2e suite) →
+  `anthropic-client.js` answers from the page with read-only tools. It
+  cannot click or type.
 
 ```
 ┌─────────────────────────────┐        Port "lexi-sidepanel"        ┌───────────────────────────────┐
@@ -156,13 +155,13 @@ signed-in user both modes run on Lexi chat:
 │   src/agent/*                │  CAPTURE_SCREENSHOT / SCREENSHOT_    │   - port registry + heartbeat   │
 │   src/prompts/*              │    RESULT                            │   - CDP session (chrome.debugger)│
 │                              │  EXEC_TOOL / TOOL_RESULT             │   - screenshot capture           │
-│  - chat UI + streaming render│  CONFIRM_REQUIRED / CONFIRM_RESPONSE │   - content-script relay         │
-│  - product-chat-client (chat)│  CHECK_SITE_POLICY /                │   - permission-manager           │
-│  - Anthropic-shaped client    │    SITE_POLICY_RESULT               │   - alarms keepalive (30s)       │
-│    (agent mode)               │  REQUEST_AGENT_PERMISSION /          │   - sign-in handoff              │
-│  - agent OBSERVE→PLAN→ACT loop│    AGENT_PERMISSION_RESULT           │     (onMessageExternal)          │
-│  - runs the LLM call directly │  GET_SETTINGS / SETTINGS             │                                  │
-│    (no SW teardown risk)      │  SIGN_IN_START / GET_SESSION / …     │                                  │
+│  - chat UI + streaming render│  GET_BRIDGE_STATUS                   │   - content-script relay         │
+│  - product-chat-client (chat)│  CHECK_SITE_POLICY /                │   - permission-manager + bridge  │
+│  - Anthropic client (own-key  │    SITE_POLICY_RESULT               │   - alarms keepalive (30s)       │
+│    chat, read-only tools)     │                                      │   - sign-in handoff              │
+│  - offer: let Lexi use this   │                                      │     (onMessageExternal)          │
+│    browser                    │  GET_SETTINGS / SETTINGS             │                                  │
+│  - streams the chat answer    │  SIGN_IN_START / GET_SESSION / …     │                                  │
 └─────────────────────────────┘                                      └───────────────┬─────────────────┘
                                                                       tabs.sendMessage │  chrome.debugger
                                                                                        ▼                  ▼
@@ -175,9 +174,9 @@ signed-in user both modes run on Lexi chat:
                                                                        │    (Readability-lite)    │  │  type/key events  │
                                                                        │  - dom-index.js          │  │  at CDP-reported  │
                                                                        │    (set-of-marks index)  │  │  bbox coords      │
-                                                                       │  - overlay.js (numbered  │  │  (PRIMARY action  │
-                                                                       │    boxes + acting bar)   │  │   path in Agent   │
-                                                                       │  - content-script.js     │  │   Mode; content-  │
+                                                                       │  - overlay.js (numbered  │  │  (only on a site  │
+                                                                       │    boxes + acting pill)  │  │   it was turned   │
+                                                                       │  - content-script.js     │  │   on for; content-│
                                                                        │    (message router +     │  │   script synthetic│
                                                                        │    synthetic-action       │  │   events are the  │
                                                                        │    FALLBACK)             │  │   FALLBACK)       │
@@ -188,72 +187,53 @@ signed-in user both modes run on Lexi chat:
 (`PORT_NAME = "lexi-sidepanel"`); the SW talks to content scripts via
 `chrome.tabs.sendMessage` (`CS_*` messages); the SW also handles the sign-in
 handoff via `chrome.runtime.onMessageExternal` from Lexi's own connect page.
-Agent Mode actions are primarily dispatched as trusted CDP input events via
-`chrome.debugger`, with content-script synthetic DOM events
-(`CS_SYNTHETIC_ACTION`) as the fallback when the debugger isn't attached or
-is busy. The LLM call itself is made **from the side panel**, never the
-service worker — side panels have no 30-second teardown ceiling, so the
-streaming fetch (product chat or the Agent Mode relay) lives where it's
-safe to run long.
+Actions on a page are content-script synthetic DOM events
+(`CS_SYNTHETIC_ACTION`), or trusted CDP input events via `chrome.debugger`
+on a site where that was turned on (see below). The chat request itself is
+made **from the side panel**, never the service worker — side panels have no
+30-second teardown ceiling, so the streaming fetch lives where it's safe to
+run long.
 
 The complete, authoritative message-type contract (every `MSG.*` constant
 above) lives in [`src/config.js`](./src/config.js) — that file is the single
 source of truth other modules are built against.
 
-### Agent Mode & permissions
+### Lexi acting in the browser
 
-Agent Mode (click/type/scroll/navigate on your behalf) is **off by default
-everywhere**. To use it on a site, you explicitly click "Enable agent
-actions on this site", which asks Chrome for that site and stores a
-per-origin grant. The `debugger` permission is declared at install, because
-Chrome does not allow it as an optional permission. When a task starts,
-Lexi attaches a `chrome.debugger` (CDP) session to that one tab — the same
-mechanism Claude for Chrome uses — and drives every click, keystroke, and
-scroll as **real, trusted native input events** (`isTrusted === true`;
-live-verified by the e2e suite's CDP scenario). If the debugger can't
-attach (e.g. DevTools is already open on that tab), Lexi degrades to a
-synthetic-DOM-event compatibility fallback and says so in the acting bar.
-While active:
+Lexi does nothing in the browser until the user switches on **Let Lexi use
+this browser**. From then on its chat agent works in a tab of its own, and
+every command passes the service worker's `execTool` gate:
 
-- A red "Lexi is acting — `<intent>`" bar with a **Stop** button sits above
-  the composer for the whole run, including while the model works out its
-  next step ("Thinking…"), with a control-mode badge ("Controlling tab" =
-  trusted CDP input; "Compatibility mode" = synthetic fallback);
-  `overlay.js` paints a pulsing red border on the page itself, and Chrome's
-  own unsuppressable "started debugging this browser" infobar is present —
-  three redundant signals that something is happening.
 - Anything in `RISKY_CLASSES` (`SUBMIT`, `NAVIGATE_NEW_DOMAIN`, `PAY`,
-  `SEND_MESSAGE`, `UPLOAD`, `DOWNLOAD`, `DELETE`) always pauses for your
-  explicit confirmation, regardless of approval mode — except a site's own
-  search (below).
-- Reading and browsing never ask, in any mode: read, find, screenshot,
-  scroll, wait, a site's own search (typing the query and running it, when
-  the form holds nothing but search boxes), following a plain link (by click
-  or Enter), an Enter with nothing focused, another page of the same site,
-  and going back. So a read-only task runs without a prompt. Manual Approve
-  confirms every other action that can change a page.
-- Typing into password or payment fields, account creation, financial
-  transactions, and permanent deletion are **hard-blocked** in every mode —
-  the model is instructed to call `ask_user` instead.
-- A static denylist (`DENYLIST` in `src/config.js`) hard-blocks Agent Mode
+  `SEND_MESSAGE`, `UPLOAD`, `DOWNLOAD`, `DELETE`) is asked about in Chrome
+  first, every time — except a site's own search (below).
+- Reading and browsing never ask: read, find, screenshot, scroll, wait, a
+  site's own search (typing the query and running it, when the form holds
+  nothing but search boxes), following a plain link (by click or Enter), an
+  Enter with nothing focused, another page of the same site, and going back.
+  So a read-only task runs without a prompt.
+- Typing into password, one-time-code, CAPTCHA or payment fields is
+  **hard-blocked**.
+- A static denylist (`DENYLIST` in `src/config.js`) hard-blocks acting
   entirely on financial/banking/checkout, adult, and known
   credential/2FA/identity-provider hosts.
-- Closing the side panel, clicking Stop, or cancelling Chrome's own
-  debugger infobar are all equivalent — they immediately stop the loop and
-  detach the CDP session.
-- **Sign-in walls and CAPTCHAs are the user's.** When a page shows a
-  blocking sign-in form, a "session expired" notice, or a CAPTCHA
-  (`dom-index.js` `detectSignals`), the loop pauses before the model acts and
-  asks the user to clear it, once per page. One-time-code and CAPTCHA answer
-  fields are treated like password fields: the agent can't type into them.
-- **Run scope (host allowlist).** Whoever starts a run can pass
-  `allowedHosts` to `createAgentRun` (a task type, the web app). The service
-  worker then blocks every action outside those sites, including navigation
-  to them. On the allowed sites it runs click, type, select and search (Enter
-  in a search box) without a prompt, in any approval mode. Pay, delete,
-  upload, download, send and any other submit still confirm. Only the side
-  panel's Port can set a scope (`AGENT_START`). It lives in
-  `chrome.storage.session` and is cleared on `AGENT_STOP`.
+- **Sign-in walls and CAPTCHAs are the user's.** `dom-index.js`
+  `detectSignals` flags a blocking sign-in form, a "session expired" notice
+  or a CAPTCHA on every page read, and Lexi stops and tells the user to
+  clear it.
+- **Run scope (host allowlist).** A run is scoped to the sites the user
+  allowed. The service worker blocks every action outside them, including
+  navigation to them. The scope lives in `chrome.storage.session` and is
+  cleared when the run ends.
+- `overlay.js` paints a pulsing red border on the page while Lexi works in
+  it.
+
+**The debugger.** `debugger` is declared at install, because Chrome does not
+allow it as an optional permission. Lexi attaches it (trusted `isTrusted`
+input, with Chrome's "started debugging this browser" infobar) only on a site
+where the user turned on agent actions in an earlier version; Options lists
+those sites and can remove them. Nothing turns a new site on, so everywhere
+else actions are synthetic DOM events.
 
 ### Lexi chat in this browser (browser bridge)
 
@@ -267,17 +247,17 @@ and it's on, the service worker keeps a WebSocket open to Lexi
 the user's "use without asking" list, and before it submits, pays, sends,
 uploads, downloads or deletes anything, Chrome pops up a small Lexi window
 asking the user (`src/background/bridge-ask.js`, `src/bridge/ask.html`); no
-answer is a no. Chat's commands run through the same `execTool` gate as Agent
-Mode, in a background tab in a green "Lexi" tab group, scoped to the sites
-the user allowed. Stored per-site grants don't carry over. A signed-in
-user's Agent Mode task in the side panel runs the same way. Closing the tab
-ends the session.
+answer is a no. Chat's commands run through the `execTool` gate above, in a
+background tab in a green "Lexi" tab group, scoped to the sites the user
+allowed. Stored per-site grants don't apply. A task typed in the side panel
+runs the same way as one typed on app.getlexi.io. Closing the tab ends the
+session.
 Protocol and backend routing: [docs/browser-bridge.md](./docs/browser-bridge.md).
 
-Agent Mode tools (`src/agent/tools.js`): `read_page`, `screenshot`, `click`,
-`type_text`, `select_option` (native `<select>` dropdowns, by label or value),
-`press_key`, `scroll`, `navigate` / `go_back` (both wait for the page to
-load), `find_element`, `find_text`, `wait_for`, `ask_user` and `finish`.
+The tools the service worker runs (`src/background/action-executor.js`):
+`read_page`, `screenshot`, `click`, `type_text`, `select_option` (native
+`<select>` dropdowns, by label or value), `press_key`, `scroll`, `navigate` /
+`go_back` (both wait for the page to load), `find_text` and `wait_for`.
 `find_text` (`src/content/find-text.js`) searches the page's *whole* rendered
 text, which `read_page` truncates on long pages. It tries an exact match,
 then a span across two paragraphs, then a fuzzy match at >= 0.90, and never
@@ -297,17 +277,17 @@ version of the same disclosures.
 | `sidePanel` | Hosts the entire UI — a side panel page. |
 | `activeTab` | Temporary, user-gesture-scoped read access to only the tab you're actively viewing — no persistent all-sites access. Keeps the base install in the CWS fast-review lane. |
 | `scripting` | Injects the read-only text/element extraction content scripts into the active tab on user action only — never in the background. |
-| `storage` | Your Lexi session token, model/approval-mode preferences, and per-site Agent Mode grants — `chrome.storage.local` only, never `sync`. |
-| `alarms` | A 30s keepalive ping so the service worker survives a multi-step agent task. No background network activity. |
+| `storage` | Your Lexi session token, preferences, and the sites you let Lexi use — `chrome.storage.local` only, never `sync`. |
+| `alarms` | A 30s keepalive ping so the service worker survives a multi-step task. No background network activity. |
 | `host_permissions: https://api.getlexi.io/*` | Sends the page content you asked about (plus your session token) to Lexi's own backend, which runs the same pipeline as the web app to generate your answer. |
-| `debugger` | Declared at install (Chrome does not allow it as optional). Attached only to a tab on a site where you enabled Agent Mode, for trusted CDP click/type/scroll. Off by default, per-site, revocable. |
+| `debugger` | Declared at install (Chrome does not allow it as optional). Attached only to a tab on a site where you turned on agent actions in an earlier version, for trusted CDP click/type/scroll. Off everywhere else; Options lists those sites and can remove them. |
 
 ### Optional permissions (requested just-in-time)
 
 | Permission | Why |
 |---|---|
 | `tabs` | Only requested for "Compare with the other tab" — reads the title/URL of your other open tab. |
-| `host_permissions: <all_urls>` (optional) | Only requested when you enable agent actions on a site whose flow spans multiple pages beyond `activeTab` scope. |
+| `host_permissions: <all_urls>` (optional) | Only requested when you switch on "Let Lexi use this browser": Lexi works in a tab you did not click on, so `activeTab` does not cover it. Which sites it may use is still asked site by site. |
 
 ---
 
@@ -323,12 +303,12 @@ something.
 | `service-worker` | `src/background/service-worker.js`, `permission-manager.js` | Port registry, message router, site-policy gate, sign-in handoff (`onMessageExternal`). |
 | `cdp-tools` | `src/background/cdp-driver.js`, `action-executor.js` | Chrome DevTools Protocol driver + tool→CDP/fallback mapping with TOCTOU origin re-checks. |
 | `bridge` | `src/background/bridge-client.js`, `bridge-ask.js`, `src/bridge/ask.html`, `docs/browser-bridge.md` | The browser bridge: Lexi's server-side chat driving a tab in the user's Chrome over a WebSocket, asking the user in Chrome before a new site or a risky action. |
-| `agent-core` | `src/agent/anthropic-client.js`, `agent-loop.js`, `tools.js`, `host-scope.js` | Agent Mode's relay client, the OBSERVE→PLAN→ACT loop, tool schemas, and a run's host allowlist helpers (shared with the SW). |
-| `product-chat` | `src/sidepanel/product-chat-client.js` | Chat mode's transport — streams the real `/llm/chat` product pipeline and drives `chat-render.js`. |
+| `own-key-chat` | `src/agent/anthropic-client.js`, `tools.js`, `host-scope.js` | Own-key chat's Anthropic client and read-only tool schemas, and a run's host allowlist helpers (shared with the SW). |
+| `product-chat` | `src/sidepanel/product-chat-client.js` | Lexi chat's transport — streams the real `/llm/chat` product pipeline and drives `chat-render.js`. |
 | `providers-nano` | `src/agent/gemini-nano.js` | Optional keyless on-device (Chrome built-in Prompt API) tier. |
 | `content-perception` | `src/content/content-script.js`, `extract-text.js`, `dom-index.js`, `find-text.js`, `overlay.js` | Classic (non-module) content scripts injected in dependency order: `extract-text.js` → `dom-index.js` → `find-text.js` → `overlay.js` → `content-script.js`. |
 | `sidepanel-ui` | `src/sidepanel/sidepanel.html`, `.css`, `.js`, `chat-render.js` | The panel UI, its controller, and the streaming-safe renderer. |
-| `prompts` | `src/prompts/system-prompts.js`, `quick-action-templates.js` | Agent-mode system prompt and the 6 flagship quick-action templates (chat mode's prompt lives server-side now). |
+| `prompts` | `src/prompts/system-prompts.js`, `quick-action-templates.js` | Own-key chat's system prompt and the 6 flagship quick-action templates (Lexi chat's prompts live on the server). |
 | `options-onboarding` | `src/options/options.html`, `options.js` | Account sign-in state, usage meter, settings, per-site grant management. |
 | `docs` | `README.md`, `STORE_LISTING.md`, `PRIVACY.md` | This file, the CWS listing copy, and the privacy policy. |
 | `test-harness` | `test/e2e.spec.js`, `test/lite.spec.js`, `test/test-fixtures.html` | The Playwright end-to-end suite. |
@@ -385,22 +365,19 @@ ANTHROPIC_API_KEY=sk-ant-...  npx playwright test
   run. If `ANTHROPIC_API_KEY` is unset, those scenarios skip with a clear
   message rather than failing noisily (no key is bundled or required to load
   the extension itself).
-- Three scenarios are covered end-to-end against
+- Two scenarios are covered end-to-end against
   `test/test-fixtures.html`: (A) Q&A / flag-risk on a lease excerpt with
   seeded HIGH-severity clauses, including a hidden prompt-injection string
   to verify the injection guard; (B) Screenshot & ask, asserting an
-  `image` content block reaches the model; (C) an agentic click/type task
-  on a mock e-filing form, asserting Agent Mode fills a field, respects the
-  SUBMIT confirmation gate, and refuses to type into a password field.
+  `image` content block reaches the model.
 - Full scenario detail and pass criteria live in the header comment of
   `test/e2e.spec.js` and in `SPEC.json`'s `test_plan`.
-- `LEXI_AGENT_TOOLS=1 npx playwright test` runs the hermetic Agent Mode tool
-  suite (`test/agent-tools.spec.js`), which needs no API key. It covers the
+- `LEXI_AGENT_TOOLS=1 npx playwright test` runs the hermetic tool-executor
+  and policy suite (`test/agent-tools.spec.js`), which needs no API key. It covers the
   `find_text` matcher under node, then the real extension against loopback
   fixture pages: a long judgment, a cascading-dropdown form, a sign-in page
   and a CAPTCHA page. It also covers `wait_for`, `select_option`, run-scope
-  enforcement, page signals, and a full agent-loop run against a scripted
-  mock model (sign-in hand-over → `find_text` → `finish`).
+  enforcement, page signals and trusted typing.
 - `LEXI_BRIDGE=1 npx playwright test` runs the hermetic browser-bridge suite
   (`test/bridge.spec.js`): a mock Lexi backend (ticket endpoint + bridge
   WebSocket) drives the real extension through open → search → `find_text` →
@@ -442,9 +419,9 @@ alone, used as a mask for the teal accent mark in the empty chat.
 |---|---|
 | ![Side panel Q&A on a lease](docs/screenshots/panel-chat.png) | ![Risk cards with severity](docs/screenshots/quick-actions.png) |
 
-| Agent-mode confirmation | Sign in with Lexi |
-|---|---|
-| ![Agent-mode confirmation card](docs/screenshots/agent-confirm.png) | ![Sign in with Lexi onboarding](docs/screenshots/options-onboarding.png) |
+| Sign in with Lexi |
+|---|
+| ![Sign in with Lexi onboarding](docs/screenshots/options-onboarding.png) |
 
 ---
 

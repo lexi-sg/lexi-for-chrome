@@ -173,7 +173,12 @@ function startMockLexi() {
       return;
     }
     if (req.method === 'POST' && req.url === '/api/extension/bridge/ticket') {
-      state.ticketCalls.push({ authorization: req.headers.authorization });
+      state.ticketCalls.push({ authorization: req.headers.authorization, at: Date.now() });
+      if (state.refuseTickets) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end('{"detail":"Unavailable"}');
+        return;
+      }
       if (req.headers.authorization !== `Bearer ${FAKE_TOKEN}`) {
         res.writeHead(401, { 'content-type': 'application/json' });
         res.end('{"detail":"Invalid or expired token"}');
@@ -577,13 +582,15 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await panel.goto(`chrome-extension://${extensionId}/src/sidepanel/sidepanel.html?testTabId=${tabId}`, {
       waitUntil: 'load',
     });
-    await panel.locator('#mode-agent-btn').click();
+    await expect(panel.locator('#account-chip')).toBeVisible({ timeout: 10000 });
     return { page, panel };
   }
 
-  test('Agent Mode, signed in: the task goes to Lexi chat with the open page, and the answer streams back', async () => {
+  test('the panel has one mode: a task goes to Lexi chat as typed, with the open page, and the answer streams back', async () => {
     const { page, panel } = await openPanel();
-    await expect(panel.locator('#agent-enable-row')).toBeHidden();
+    await expect(panel.locator('#mode-toggle')).toHaveCount(0);
+    await expect(panel.locator('#browser-enable-row')).toBeHidden();
+    await expect(panel.locator('#prompt-input')).toHaveAttribute('placeholder', /tell Lexi what to do in your browser/);
     const task = 'Find the SCC citation of State of Example v. Rao.';
     await panel.locator('#prompt-input').fill(task);
     await panel.locator('#send-btn').click();
@@ -592,18 +599,15 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect(mock.state.chats).toHaveLength(1);
     const [sent] = mock.state.chats;
     expect(sent.authorization).toBe(`Bearer ${FAKE_TOKEN}`);
-    expect(sent.body.user_message).toBe(
-      `${task}\n\nDo this in my browser, starting from the page I have open: ${SCC}/.`,
-    );
+    // Lexi decides for itself whether the task needs the browser.
+    expect(sent.body.user_message).toBe(task);
     expect(sent.body.metadata.page_context.url).toBe(`${SCC}/`);
-    // The user sees their own words, not the note for Lexi.
     await expect(panel.locator('#messages')).toContainText(task);
-    await expect(panel.locator('#messages')).not.toContainText('Do this in my browser');
     await panel.close();
     await page.close();
   });
 
-  test('Agent Mode, signed in: a question Lexi stops to ask is shown, and the reply goes to the same chat', async () => {
+  test('a question Lexi stops to ask is shown, and the reply goes to the same chat', async () => {
     const { page, panel } = await openPanel();
     await panel.locator('#prompt-input').fill('ASK_TASK find Rao.');
     await panel.locator('#send-btn').click();
@@ -625,7 +629,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await page.close();
   });
 
-  test('Agent Mode, signed in: Stop ends the turn on the server too', async () => {
+  test('Stop ends the turn on the server too', async () => {
     const { page, panel } = await openPanel();
     await panel.locator('#prompt-input').fill('SLOW_TASK look this up.');
     await panel.locator('#send-btn').click();
@@ -639,32 +643,91 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await page.close();
   });
 
+  test('while a message waits for the browser a second one stays in the box, and a lost connection is said', async () => {
+    const { page, panel } = await openPanel();
+    const messages = panel.locator('#messages');
+    const box = panel.locator('#prompt-input');
+    const before = mock.state.chats.length;
+    // Lexi drops the connection and refuses to take it back.
+    mock.state.refuseTickets = true;
+    mock.state.socket.close(1011, 'server restart');
+    await expect.poll(() => mock.state.socket).toBeNull();
+
+    await box.fill('What does this page say?');
+    await box.press('Enter');
+    await expect(panel.locator('#send-btn')).toBeDisabled();
+    await box.fill('And the next one?');
+    await box.press('Enter');
+    await expect(messages).toContainText('This answer can’t use your browser: Lexi refused the connection (HTTP 503).', {
+      timeout: 10000,
+    });
+    await expect(messages).toContainText(CHAT_ANSWER, { timeout: 20000 });
+    expect(mock.state.chats.length).toBe(before + 1);
+    await expect(box).toHaveValue('And the next one?');
+    await expect(messages).not.toContainText('And the next one?');
+    await expect(panel.locator('#send-btn')).toBeEnabled();
+    await panel.close();
+    await page.close();
+  });
+
+  test('a message wakes a bridge waiting to reconnect, so the turn has the browser', async () => {
+    const { page, panel } = await openPanel();
+    // Failed tickets push the next try out past the panel's wait: a try that
+    // just failed 5 s after the one before means the next is 10 s away.
+    const justBackedOff = () => {
+      const calls = mock.state.ticketCalls;
+      const [prev, last] = calls.slice(-2);
+      return !!prev && last.at - prev.at >= 4500 && Date.now() - last.at < 1000;
+    };
+    await expect.poll(justBackedOff, { timeout: 45000, intervals: [200] }).toBe(true);
+    mock.state.refuseTickets = false;
+    const hellos = mock.state.frames.filter((f) => f.type === 'hello').length;
+
+    const before = mock.state.chats.length;
+    await panel.locator('#prompt-input').fill('What does this page say?');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#messages')).toContainText(CHAT_ANSWER, { timeout: 20000 });
+    expect(mock.state.frames.filter((f) => f.type === 'hello').length).toBe(hellos + 1);
+    expect(mock.state.chats.length).toBe(before + 1);
+    await expect(panel.locator('#messages')).not.toContainText('can’t use your browser');
+    await panel.close();
+    await page.close();
+  });
+
   test('switching it off closes the connection', async () => {
+    const closes = mock.state.closes.length;
     await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
-    await expect.poll(() => mock.state.closes.length, { timeout: 10000 }).toBe(1);
-    expect(mock.state.closes[0]).toBe(1000);
+    await expect.poll(() => mock.state.closes.length, { timeout: 10000 }).toBe(closes + 1);
+    expect(mock.state.closes[closes]).toBe(1000);
     expect(mock.state.socket).toBeNull();
   });
 
-  test('Agent Mode with the browser switched off keeps the task and offers the switch; nothing is sent', async () => {
+  test('with the browser switched off the panel offers it and still sends; "Not now" puts the offer away', async () => {
     const { page, panel } = await openPanel();
-    await expect(panel.locator('#agent-enable-row')).toBeVisible();
-    await expect(panel.locator('#agent-enable-btn')).toHaveText('Let Lexi use this browser');
-    const task = 'Open the judgment.';
+    const offer = panel.locator('#browser-enable-row');
+    await expect(offer).toBeVisible();
+    await expect(panel.locator('#browser-enable-btn')).toHaveText('Let Lexi use this browser');
     const before = mock.state.chats.length;
-    await panel.locator('#prompt-input').fill(task);
+    await panel.locator('#prompt-input').fill('What does this page say?');
     await panel.locator('#send-btn').click();
-    await expect(panel.locator('#prompt-input')).toHaveValue(task);
-    await expect(panel.locator('#agent-enable-btn')).toBeFocused();
-    expect(mock.state.chats.length).toBe(before);
+    await expect(panel.locator('#messages')).toContainText(CHAT_ANSWER, { timeout: 20000 });
+    expect(mock.state.chats.length).toBe(before + 1);
 
     // The switch: Chrome already grants the host access here, so the click
     // turns the bridge on and it connects again.
-    await panel.locator('#agent-enable-btn').click();
-    await expect(panel.locator('#agent-enable-row')).toBeHidden();
+    await panel.locator('#browser-enable-btn').click();
+    await expect(offer).toBeHidden();
     await expect.poll(() => !!mock.state.socket, { timeout: 15000 }).toBe(true);
+    // Switched off again (as in Lexi's settings), the offer comes back.
     await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
     await expect.poll(() => mock.state.socket, { timeout: 10000 }).toBeNull();
+    await expect(offer).toBeVisible();
+
+    await panel.locator('#browser-enable-later').click();
+    await expect(offer).toBeHidden();
+    await panel.reload({ waitUntil: 'load' });
+    await expect(panel.locator('#account-chip')).toBeVisible({ timeout: 10000 });
+    await expect(offer).toBeHidden();
     await panel.close();
     await page.close();
   });

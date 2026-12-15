@@ -75,35 +75,13 @@
     <!-- ================== MESSAGES LOG ================== -->
     <main id="messages" role="log" aria-live="polite" aria-label="Conversation"></main>
 
-    <!-- Confirmation card template — cloned into #messages when a risky
-         agent action needs explicit human approval. -->
-    <template id="confirm-card-template">
-      <div class="lexi-confirm-card" role="alertdialog" aria-label="Confirm action">
-        <p class="lexi-confirm-heading">Lexi wants to:</p>
-        <p id="confirm-desc" class="lexi-confirm-desc"></p>
-        <label class="lexi-confirm-remember">
-          <input type="checkbox" id="confirm-remember" />
-          <span>Always allow this action on this site</span>
-        </label>
-        <div class="lexi-confirm-actions">
-          <button id="confirm-deny" type="button" class="lexi-btn lexi-btn-muted">Deny</button>
-          <button id="confirm-approve" type="button" class="lexi-btn lexi-btn-accent">Approve</button>
-        </div>
-      </div>
-    </template>
-
-    <!-- ================== ACTING BAR ================== -->
-    <div id="acting-bar" hidden>
-      <span id="acting-dot" aria-hidden="true"></span>
-      <span id="acting-intent">Lexi is acting</span>
-      <span id="acting-control" hidden></span>
-      <button id="stop-btn" type="button">Stop</button>
-    </div>
-
-    <!-- =============== AGENT ENABLE PROMPT =============== -->
-    <div id="agent-enable-row" hidden>
-      <span id="agent-enable-text">Agent actions are off on this site.</span>
-      <button id="agent-enable-btn" type="button">Enable agent actions on this site</button>
+    <!-- ============ OFFER: LET LEXI USE THIS BROWSER ============ -->
+    <div id="browser-enable-row" hidden>
+      <span id="browser-enable-text">Want Lexi to open tabs, search and click for you? It works in a tab of its own, and Chrome asks you before it uses a new site or changes anything.</span>
+      <span id="browser-enable-actions">
+        <button id="browser-enable-later" type="button">Not now</button>
+        <button id="browser-enable-btn" type="button">Let Lexi use this browser</button>
+      </span>
     </div>
 
     <!-- ================ QUICK ACTIONS ROW ================ -->
@@ -118,11 +96,6 @@
 
     <!-- =================== COMPOSER ===================== -->
     <form id="composer" autocomplete="off">
-      <div id="mode-toggle" role="tablist" aria-label="Chat or Agent mode">
-        <button type="button" id="mode-chat-btn" role="tab" aria-selected="true" data-mode="chat">Chat</button>
-        <button type="button" id="mode-agent-btn" role="tab" aria-selected="false" data-mode="agent">Agent</button>
-      </div>
-
       <div id="composer-input-row">
         <textarea
           id="prompt-input"
