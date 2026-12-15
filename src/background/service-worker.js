@@ -676,10 +676,10 @@ async function handleMessage(message, senderTabIdHint, { fromPort = false } = {}
       let granted = false;
       try {
         const originPattern = `${new URL(origin).origin}/*`;
-        granted = await chrome.permissions.request({
-          permissions: ['debugger'],
-          origins: [originPattern],
-        });
+        // Site only: "debugger" is granted at install (Chrome will not take
+        // it as an optional permission; see the agent-enable click in
+        // sidepanel.js).
+        granted = await chrome.permissions.request({ origins: [originPattern] });
       } catch (err) {
         granted = false;
       }
@@ -884,12 +884,12 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
 // chrome.debugger.onDetach — Chrome's own infobar "Cancel", DevTools takeover,
 // or a crashed/closed target all land here. Treat it as an implicit stop.
 //
-// "debugger" is an OPTIONAL permission: chrome.debugger is undefined until the
-// user grants agent mode, so this registration MUST be guarded — touching
-// chrome.debugger.onDetach unconditionally would throw at module evaluation
-// and kill the entire service worker (no ports, no messaging, nothing) on
-// every fresh install. If the permission arrives later (REQUEST_AGENT_
-// PERMISSION), permissions.onAdded re-runs the registration.
+// The full build declares "debugger" at install, but the chat-only lite build
+// does not, and there chrome.debugger is undefined. So this registration MUST
+// be guarded — touching chrome.debugger.onDetach unconditionally would throw
+// at module evaluation and kill the entire service worker (no ports, no
+// messaging, nothing). If the permission is ever added later,
+// permissions.onAdded re-runs the registration.
 // ---------------------------------------------------------------------------
 
 function onDebuggerDetach(source, reason) {

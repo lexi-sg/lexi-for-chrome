@@ -14,15 +14,16 @@ We ship the same product in two build tracks. Submit them in this order:
    (built by `node scripts/build-lite.mjs`). This is the **chat-only** variant:
    sign in with your Lexi account and get the "see + answer" product (explain
    clauses, flag risky terms, dates, summaries, Screenshot & ask) with **Agent
-   Mode compiled out**. Its manifest declares **no `debugger`, `tabs`, or
-   `<all_urls>` optional permissions** at all, so it stays in the Chrome Web
+   Mode compiled out**. Its manifest declares **no `debugger` permission and no
+   `tabs` or `<all_urls>` optional permissions** at all, so it stays in the Chrome Web
    Store's **fast automated-review lane**. Get the core product live and in
    users' hands quickly.
 
 2. **Then submit the FULL build as a version update** —
    `dist/lexi-for-chrome-1.0.0.zip` (built by `scripts/package.sh`). This adds
-   the off-by-default, per-site **Agent Mode** and therefore re-declares the
-   `debugger` / `tabs` / `<all_urls>` **optional** permissions. Expect a
+   the off-by-default, per-site **Agent Mode** and therefore declares the
+   `debugger` permission at install (Chrome does not allow it as optional)
+   plus the `tabs` / `<all_urls>` **optional** permissions. Expect a
    **manual review** because of `debugger`; the per-permission justifications
    further down this file are written for exactly that review.
 
@@ -35,7 +36,7 @@ both. Which ZIP is which:
 | ZIP | Build command | Agent Mode | Optional permissions | Review lane |
 |---|---|---|---|---|
 | `dist/lexi-for-chrome-lite-1.0.0.zip` | `node scripts/build-lite.mjs` | compiled out | none | fast / automated |
-| `dist/lexi-for-chrome-1.0.0.zip` | `scripts/package.sh` | included (off by default) | `debugger`, `tabs`, `<all_urls>` | manual |
+| `dist/lexi-for-chrome-1.0.0.zip` | `scripts/package.sh` | included (off by default) | `tabs`, `<all_urls>` (+ `debugger` at install) | manual |
 
 ---
 
@@ -176,8 +177,8 @@ top.
 > Agent Mode (the ability for Lexi to click, type, or navigate on your
 > behalf) is **off by default on every site**. To use it, you must
 > explicitly click "Enable agent actions on this site" for that specific
-> site, which requests Chrome's `debugger` permission just for that
-> session. While active, Chrome's own unsuppressable "this extension is
+> site, which asks Chrome for access to that site. Lexi only attaches
+> Chrome's debugger to a tab on a site you enabled, and only for the task. While active, Chrome's own unsuppressable "this extension is
 > debugging this browser" banner stays visible for the entire duration —
 > this is deliberately embraced as the primary transparency signal — and
 > Lexi additionally shows its own red "Lexi is acting — `<intent>`" bar
@@ -256,16 +257,20 @@ justification fields.
 > runs the same product pipeline as the Lexi web app to generate the
 > answer and to relay Agent Mode's model calls.
 
-### Optional permissions (requested just-in-time, never at install)
+### `debugger` (declared at install; used only on sites the user enables)
 
 **`debugger`**
-> OPTIONAL, requested just-in-time only when the user explicitly enables
-> 'agent actions' on a specific site. Uses the Chrome DevTools Protocol to
+> Declared at install because Chrome does not allow `debugger` as an
+> optional permission. Lexi attaches it only to a tab on a site where the
+> user explicitly clicked "Enable agent actions on this site", and only
+> while a task they started is running. Uses the Chrome DevTools Protocol to
 > send trusted click/type/scroll events so Lexi can help complete tasks
 > like filling a court e-filing form. Chrome's visible debugging infobar
 > stays up the entire time as the transparency signal; the session is
 > detached immediately after each task. Off by default, per-site,
 > revocable.
+
+### Optional permissions (requested just-in-time, never at install)
 
 **`tabs`**
 > OPTIONAL, requested only for the 'Compare with the other tab' feature so
@@ -273,7 +278,7 @@ justification fields.
 > contract drafts.
 
 **Optional host permission `<all_urls>`**
-> OPTIONAL, requested together with `debugger` only when the user enables
+> OPTIONAL, requested for the site only when the user enables
 > agent actions on a site outside `activeTab` scope, so the agent can act
 > across a multi-page legal portal flow the user initiated. Also requested
 > when the user turns on "Let Lexi chat use this browser" (off by default),

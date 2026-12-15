@@ -452,4 +452,26 @@ test.describe('agent activity timeline', () => {
     await expect(panel.locator('.lexi-msg-user')).toHaveCount(users);
     expect(mock.calls).toHaveLength(0);
   });
+
+  // Regression: the click used to ask Chrome for "debugger" as an optional
+  // permission, which Chrome refuses, so nothing happened. The shipped
+  // manifest now declares debugger at install and the click asks only for the
+  // site (pre-granted here via <all_urls>, so Chrome answers without a bubble).
+  test('"Enable agent actions on this site" turns the site on, with the debugger available', async () => {
+    await panel.evaluate(() => chrome.storage.local.set({ lexi_site_grants: {} }));
+    await panel.locator('#mode-chat-btn').click();
+    await panel.locator('#mode-agent-btn').click();
+    await expect(panel.locator('#agent-enable-row')).toBeVisible();
+    const notes = await panel.locator('.lexi-injection-flag').count();
+
+    await panel.locator('#agent-enable-btn').click();
+
+    await expect(panel.locator('#agent-enable-row')).toBeHidden();
+    await expect(panel.locator('.lexi-injection-flag')).toHaveCount(notes);
+    const grants = await panel.evaluate(async () => (await chrome.storage.local.get('lexi_site_grants')).lexi_site_grants);
+    const [origin] = Object.keys(grants || {});
+    expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(grants[origin].agentEnabled).toBe(true);
+    expect(await panel.evaluate(() => typeof chrome.debugger)).toBe('object');
+  });
 });

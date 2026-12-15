@@ -102,8 +102,10 @@ the panel shows a sign-in screen.
 
 Agent Mode — the optional capability for Lexi to click, type, scroll, or
 navigate on your behalf — is disabled on every site until you explicitly
-turn it on for that specific site. Turning it on requests Chrome's optional
-`debugger` permission just for that action. Agent Mode's model access
+turn it on for that specific site. Turning it on asks Chrome for access to
+that site. Lexi has Chrome's `debugger` permission from install (Chrome does
+not allow it to be requested later), but only attaches it to a tab on a site
+you enabled, while a task you started is running. Agent Mode's model access
 follows your Lexi account's plan tier, the same as chat.
 
 While Agent Mode is running:
