@@ -62,6 +62,16 @@ export class OverloadedError extends ApiError {
   }
 }
 
+/** 503 — the service can't run this right now (e.g. Lexi's backend has the
+ * provider switched off: PROVIDER_UNAVAILABLE). Fatal for the run: retrying
+ * the same request gets the same answer. */
+export class UnavailableError extends ApiError {
+  constructor(message, opts) {
+    super(message, opts);
+    this.name = 'UnavailableError';
+  }
+}
+
 /**
  * The model produced tool_use input that could not be parsed as JSON.
  * Per spec: retry that one step once before giving up.
@@ -165,12 +175,24 @@ function thinkingBlockToContent(block) {
   return { type: 'thinking', thinking: block.thinking || '', signature: block.signature || '' };
 }
 
+/** Readable message for a non-2xx response. Anthropic answers
+ * {error:{message}}; Lexi's backend answers FastAPI's {detail} with either a
+ * string or {code, message}. HTTP/2 has no statusText, so the status code is
+ * the last resort — never an empty "unknown" error. */
 async function parseErrorBody(response) {
+  const fallback = response.statusText || `HTTP ${response.status}`;
   try {
     const json = await response.json();
-    return (json && json.error && json.error.message) || response.statusText || 'Unknown Anthropic API error';
+    if (json && json.error && json.error.message) return json.error.message;
+    const detail = json && json.detail;
+    if (typeof detail === 'string' && detail) return detail;
+    if (detail && typeof detail === 'object') {
+      if (detail.message) return detail.message;
+      if (detail.code) return `${detail.code} (HTTP ${response.status})`;
+    }
+    return fallback;
   } catch {
-    return response.statusText || 'Unknown Anthropic API error';
+    return fallback;
   }
 }
 
@@ -179,6 +201,7 @@ function errorForStatus(status, message, opts) {
   if (status === 403) return new ForbiddenError(message, opts);
   if (status === 429) return new RateLimitError(message, opts);
   if (status === 529) return new OverloadedError(message, opts);
+  if (status === 503) return new UnavailableError(message, opts);
   return new ApiError(message, opts);
 }
 

@@ -76,6 +76,7 @@ const el = {
   chatStopBtn: document.getElementById('chat-stop-btn'),
   agentEnableRow: document.getElementById('agent-enable-row'),
   agentEnableBtn: document.getElementById('agent-enable-btn'),
+  agentEnableText: document.getElementById('agent-enable-text'),
   quickActions: document.getElementById('quick-actions'),
   quickActionsMore: document.getElementById('quick-actions-more'),
   secondaryMenu: document.getElementById('secondary-actions-menu'),
@@ -979,19 +980,35 @@ function setMode(mode) {
   }
 }
 
+/** Why agent actions can't be offered on the current tab, or '' when the
+ * enable button can work. Chrome hides a tab's url until Lexi has access to
+ * it (a toolbar click on that tab, or a site Lexi was already given), so a
+ * tab the panel followed to can have no url at all. */
+function agentEnableBlocker(tab) {
+  if (!tab || !tab.url) {
+    return 'Lexi can’t see this tab yet. Click the Lexi icon in Chrome’s toolbar while on this tab, then come back here.';
+  }
+  if (!/^https?:\/\//.test(originOf(tab.url))) {
+    return 'Agent actions only work on web pages (http or https).';
+  }
+  return '';
+}
+
 async function refreshAgentEnableRow() {
   if (!currentTab) return;
-  const origin = originOf(currentTab.url);
-  const enabled = await isAgentEnabled(origin);
+  const blocker = agentEnableBlocker(currentTab);
+  const enabled = !blocker && (await isAgentEnabled(originOf(currentTab.url)));
+  el.agentEnableText.textContent = blocker || 'Agent actions are off on this site.';
+  el.agentEnableBtn.hidden = !!blocker;
   el.agentEnableRow.hidden = enabled;
 }
 
 el.agentEnableBtn.addEventListener('click', async () => {
-  const origin = currentTab ? originOf(currentTab.url) : '';
-  if (!/^https?:\/\//.test(origin)) {
-    renderer.appendSystemNote('Agent actions only work on web pages (http or https). Open the site and try again.');
+  if (agentEnableBlocker(currentTab)) {
+    refreshAgentEnableRow();
     return;
   }
+  const origin = originOf(currentTab.url);
   let granted = false;
   try {
     // Ask for the site only. "debugger" is granted at install: Chrome will
@@ -1267,6 +1284,7 @@ function describeAgentError(err) {
   if (type === 'ForbiddenError') return 'Your API key lacks access to this model. Try another model in Settings.';
   if (type === 'RateLimitError') return 'Rate limited by Anthropic — please wait a moment and try again.';
   if (type === 'OverloadedError') return 'Anthropic is currently overloaded — please try again shortly.';
+  if (type === 'UnavailableError') return `Agent mode is unavailable right now: ${err.message || 'the server can’t run it'}`;
   if (type === 'MaxFailuresReachedError' || type === 'MaxStepsReachedError' || type === 'RefusedByPolicy') {
     return err.message || 'Lexi stopped this task.';
   }
@@ -1458,8 +1476,9 @@ async function handleAgentSend(task) {
   if (!enabled) {
     // Nothing was sent: keep the task in the box and point at the switch.
     restoreDraft(task);
+    await refreshAgentEnableRow();
     el.agentEnableRow.hidden = false;
-    el.agentEnableBtn.focus();
+    if (!el.agentEnableBtn.hidden) el.agentEnableBtn.focus();
     return;
   }
 
