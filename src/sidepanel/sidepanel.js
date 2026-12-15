@@ -976,22 +976,36 @@ async function refreshAgentEnableRow() {
 }
 
 el.agentEnableBtn.addEventListener('click', async () => {
-  const origin = originOf(currentTab.url);
+  const origin = currentTab ? originOf(currentTab.url) : '';
+  if (!/^https?:\/\//.test(origin)) {
+    renderer.appendSystemNote('Agent actions only work on web pages (http or https). Open the site and try again.');
+    return;
+  }
   let granted = false;
   try {
+    // Ask for the site only. "debugger" is granted at install: Chrome will
+    // not take it as an optional permission (it drops it from
+    // optional_permissions at load, and asking for it here threw "Only
+    // permissions specified in the manifest may be requested", so the click
+    // did nothing). The per-site gate is this grant plus agentEnabled.
     granted = await chrome.permissions.request({
-      permissions: ['debugger'],
       origins: [`${new URL(origin).origin}/*`],
     });
   } catch (err) {
     console.warn('[lexi] agent permission request failed', err);
+    renderer.appendSystemNote(
+      `Chrome wouldn’t turn on agent actions here: ${(err && err.message) || String(err)}`,
+    );
+    return;
   }
-  if (granted) await grantSite(origin, { agentEnabled: true });
-  if (granted) {
-    el.agentEnableRow.hidden = true;
-    // Back to the task the user was writing (or had tried to send).
-    el.promptInput.focus();
+  if (!granted) {
+    renderer.appendSystemNote('Agent actions stay off on this site: Chrome’s permission request was declined.');
+    return;
   }
+  await grantSite(origin, { agentEnabled: true });
+  el.agentEnableRow.hidden = true;
+  // Back to the task the user was writing (or had tried to send).
+  el.promptInput.focus();
 });
 
 // ---------------------------------------------------------------------------

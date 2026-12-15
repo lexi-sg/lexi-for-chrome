@@ -5,8 +5,8 @@
 // The lite variant is the exact same product code as the full build, with two
 // deterministic differences applied to a staged copy:
 //
-//   1. Manifest: the optional_permissions ("debugger", "tabs") and
-//      optional_host_permissions ("<all_urls>") are removed entirely. The name,
+//   1. Manifest: the "debugger" permission, the optional_permissions ("tabs")
+//      and optional_host_permissions ("<all_urls>") are removed entirely. The name,
 //      description, and everything else are identical. With no debugger
 //      permission ever requestable, the lite build stays in the Chrome Web
 //      Store's fast automated-review lane.
@@ -29,7 +29,7 @@
 //   - The screenshot path that lite genuinely needs (execScreenshot →
 //     chrome.tabs.captureVisibleTab in action-executor.js) lives in the SAME
 //     module as the agent tool branches, so it can't be cleanly excised.
-//   - chrome.debugger is simply `undefined` without the (now-absent) optional
+//   - chrome.debugger is simply `undefined` without the (now-absent)
 //     "debugger" permission, so cdp-driver.isCdpAvailable() is false and none
 //     of the CDP code can run regardless. The flag + the absent permissions
 //     already make Agent Mode unreachable; keeping the files inert costs a few
@@ -76,8 +76,11 @@ const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 delete manifest.optional_permissions;
 delete manifest.optional_host_permissions;
 // tabGroups only labels the browser bridge's tabs, and the bridge is part of
-// Agent Mode.
-manifest.permissions = (manifest.permissions || []).filter((p) => p !== 'tabGroups');
+// Agent Mode. debugger (declared at install in the full build, because Chrome
+// will not take it as optional) exists only for Agent Mode's trusted input.
+manifest.permissions = (manifest.permissions || []).filter(
+  (p) => p !== 'tabGroups' && p !== 'debugger',
+);
 // Prod store build declares BOTH Lexi backend hosts: the runtime channel
 // switch means one published ZIP may talk to EITHER api.getlexi.io (prod) or
 // api-staging.getlexi.io (the CWS-review login window), flipped server-side, so
@@ -157,6 +160,9 @@ if (missing.length) {
 
 if ('optional_permissions' in staged || 'optional_host_permissions' in staged) {
   throw new Error('lite manifest still declares optional permissions — build is not lite.');
+}
+if ((staged.permissions || []).includes('debugger')) {
+  throw new Error('lite manifest still declares debugger — build is not lite.');
 }
 if (!fs.readFileSync(configPath, 'utf8').includes(FLAG_FALSE)) {
   throw new Error('lite config.js did not get AGENT_MODE_AVAILABLE = false.');

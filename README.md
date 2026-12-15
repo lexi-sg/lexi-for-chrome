@@ -200,8 +200,9 @@ source of truth other modules are built against.
 
 Agent Mode (click/type/scroll/navigate on your behalf) is **off by default
 everywhere**. To use it on a site, you explicitly click "Enable agent
-actions on this site", which requests the **optional** `debugger` permission
-just for that action and stores a per-origin grant. When a task starts,
+actions on this site", which asks Chrome for that site and stores a
+per-origin grant. The `debugger` permission is declared at install, because
+Chrome does not allow it as an optional permission. When a task starts,
 Lexi attaches a `chrome.debugger` (CDP) session to that one tab — the same
 mechanism Claude for Chrome uses — and drives every click, keystroke, and
 scroll as **real, trusted native input events** (`isTrusted === true`;
@@ -294,14 +295,14 @@ version of the same disclosures.
 | `storage` | Your Lexi session token, model/approval-mode preferences, and per-site Agent Mode grants — `chrome.storage.local` only, never `sync`. |
 | `alarms` | A 30s keepalive ping so the service worker survives a multi-step agent task. No background network activity. |
 | `host_permissions: https://api.getlexi.io/*` | Sends the page content you asked about (plus your session token) to Lexi's own backend, which runs the same pipeline as the web app to generate your answer. |
+| `debugger` | Declared at install (Chrome does not allow it as optional). Attached only to a tab on a site where you enabled Agent Mode, for trusted CDP click/type/scroll. Off by default, per-site, revocable. |
 
 ### Optional permissions (requested just-in-time)
 
 | Permission | Why |
 |---|---|
-| `debugger` | Only requested when you explicitly enable Agent Mode on a specific site — trusted CDP input events for click/type/scroll. Off by default, per-site, revocable. |
 | `tabs` | Only requested for "Compare with the other tab" — reads the title/URL of your other open tab. |
-| `host_permissions: <all_urls>` (optional) | Only requested together with `debugger` when you enable agent actions on a site whose flow spans multiple pages beyond `activeTab` scope. |
+| `host_permissions: <all_urls>` (optional) | Only requested when you enable agent actions on a site whose flow spans multiple pages beyond `activeTab` scope. |
 
 ---
 
@@ -345,11 +346,13 @@ node scripts/build-lite.mjs # LITE build  → dist/lexi-for-chrome-lite-1.0.0.zi
 ```
 
 - **`scripts/package.sh` — full build.** Chat + off-by-default, per-site Agent
-  Mode. Declares the optional `debugger` / `tabs` / `<all_urls>` permissions
-  (requested just-in-time), so CWS reviews it manually.
+  Mode. Declares `debugger` at install plus the optional `tabs` /
+  `<all_urls>` permissions (requested just-in-time), so CWS reviews it
+  manually.
 - **`node scripts/build-lite.mjs` — chat-only lite build.** Stages the source
   with `AGENT_MODE_AVAILABLE` rewritten to `false` (removing every agent-mode
-  entry point) and strips the optional permissions from the manifest. No
+  entry point) and strips `debugger` and the optional permissions from the
+  manifest. No
   `debugger` permission means the fast automated-review lane.
 
 Why two tracks: shipping the lite build first gets the core "see + answer"

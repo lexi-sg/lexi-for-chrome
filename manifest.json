@@ -35,14 +35,14 @@
     "scripting",
     "storage",
     "alarms",
-    "tabGroups"
+    "tabGroups",
+    "debugger"
   ],
   "host_permissions": [
     "https://api.getlexi.io/*",
     "https://api-staging.getlexi.io/*"
   ],
   "optional_permissions": [
-    "debugger",
     "tabs"
   ],
   "optional_host_permissions": [

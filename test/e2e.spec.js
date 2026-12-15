@@ -132,6 +132,10 @@ function buildTestExtensionCopy() {
   const manifestPath = path.join(dir, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   manifest.host_permissions = [...(manifest.host_permissions || []), '<all_urls>'];
+  // The shipped manifest declares "debugger" at install. Scenario C targets
+  // the synthetic-event fallback, which only runs without chrome.debugger, so
+  // this copy drops it.
+  manifest.permissions = (manifest.permissions || []).filter((p) => p !== 'debugger');
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
   return dir;
 }
@@ -149,8 +153,8 @@ function buildTestExtensionCopy() {
 // `permissions` (and "<all_urls>" into host_permissions), pre-granting exactly
 // what the product requests at runtime. Every byte of product CODE is identical
 // to the shipped build — only the access grant differs, only in this copy. The
-// static manifest test above still asserts the REAL manifest keeps debugger/
-// tabs OPTIONAL and out of the base permissions.
+// shipped manifest already declares "debugger" at install; this copy adds
+// "tabs" and "<all_urls>".
 function buildCdpTestExtensionCopy() {
   const os = require('node:os');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexi-cdp-ext-'));
@@ -268,13 +272,15 @@ test.describe('static checks (no browser, no API key required)', () => {
     // No static content_scripts block — all injection must be programmatic
     // under activeTab (spec.manifest requirement).
     expect(manifest.content_scripts).toBeUndefined();
-    // debugger + tabs MUST stay OPTIONAL (requested just-in-time when the user
-    // enables Agent Mode) — never in the base `permissions`. The CDP e2e
-    // scenario promotes them into `permissions` in a TEST-ONLY copy; the
-    // shipped manifest here must be untouched. This is the guard that a future
-    // change can't silently make the debugger permission mandatory at install.
-    expect(manifest.optional_permissions).toEqual(expect.arrayContaining(['debugger', 'tabs']));
-    expect(manifest.permissions).not.toContain('debugger');
+    // debugger is declared at INSTALL: Chrome will not take it as an optional
+    // permission (it drops it from optional_permissions at load, and
+    // chrome.permissions.request for it then throws). It must never sit in
+    // optional_permissions again, or "Enable agent actions" silently fails.
+    // The per-site gate is the origin grant plus agentEnabled.
+    expect(manifest.permissions).toContain('debugger');
+    expect(manifest.optional_permissions || []).not.toContain('debugger');
+    // tabs stays OPTIONAL (requested just-in-time).
+    expect(manifest.optional_permissions).toEqual(expect.arrayContaining(['tabs']));
     expect(manifest.permissions).not.toContain('tabs');
     expect(manifest.optional_host_permissions).toEqual(expect.arrayContaining(['<all_urls>']));
     expect(manifest.host_permissions).not.toContain('<all_urls>');

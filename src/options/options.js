@@ -343,7 +343,6 @@ async function revokeGrant(origin, triggerBtn) {
 
   const afterStored = await chrome.storage.local.get(STORAGE_KEYS.SITE_GRANTS);
   const remainingGrants = afterStored[STORAGE_KEYS.SITE_GRANTS] || {};
-  const remainingOrigins = Object.keys(remainingGrants);
 
   // Drop the host-permission grant for this specific origin...
   try {
@@ -353,15 +352,8 @@ async function revokeGrant(origin, triggerBtn) {
     // covered by activeTab) — nothing to clean up, non-fatal.
   }
 
-  // ...and if no site has agent actions enabled anymore, drop the optional
-  // 'debugger' permission entirely rather than leaving it dangling.
-  if (remainingOrigins.length === 0) {
-    try {
-      await chrome.permissions.remove({ permissions: ['debugger'] });
-    } catch (err) {
-      // Already absent — non-fatal.
-    }
-  }
+  // 'debugger' is granted at install and cannot be removed at runtime; with no
+  // site grant left, the agent can no longer attach it anywhere.
 
   renderSiteGrants(remainingGrants);
   await broadcastSettings();

@@ -140,7 +140,8 @@ test.describe('lite build — static checks (no browser, no API key required)', 
     const manifest = JSON.parse(fs.readFileSync(path.join(LITE_STAGE, 'manifest.json'), 'utf8'));
     // Chat-only surface stays: sidePanel/activeTab/scripting/storage/alarms +
     // BOTH Lexi backend hosts (the runtime channel switch). The
-    // debugger/tabs/<all_urls> optionals are gone.
+    // debugger permission and the tabs/<all_urls> optionals are gone.
+    expect(manifest.permissions).not.toContain('debugger');
     expect(manifest.optional_permissions).toBeUndefined();
     expect(manifest.optional_host_permissions).toBeUndefined();
     expect(manifest.permissions).toEqual(expect.arrayContaining(['sidePanel', 'activeTab', 'scripting', 'storage']));
