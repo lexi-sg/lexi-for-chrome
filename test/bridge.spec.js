@@ -39,6 +39,7 @@ const KANOON = 'https://indiankanoon.org';
 
 const FAKE_TOKEN = 'lexiext_test_bridge_000000000000000000000000';
 const SCC = 'https://www.scconline.com';
+const CHAT_ANSWER = 'The judgment is reported at (2019) 4 SCC 123.';
 const TARGET_QUOTE = 'no one shall be condemned unheard, and the order passed without notice cannot stand';
 
 // ---------------------------------------------------------------------------
@@ -113,8 +114,64 @@ async function startSiteServer() {
 // ---------------------------------------------------------------------------
 
 function startMockLexi() {
-  const state = { ticketCalls: [], tickets: new Set(), frames: [], closes: [], socket: null };
+  const state = { ticketCalls: [], tickets: new Set(), frames: [], closes: [], socket: null, chats: [], cancels: [] };
+  const sse = (res, event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url.startsWith('/api/extension/auth/session')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ account: { email: 'bridge@example.test', tier: 'paid' }, usage: null }));
+      return;
+    }
+    // Lexi chat: one streamed turn. A SLOW_TASK never finishes on its own.
+    if (req.method === 'POST' && req.url === '/llm/chat') {
+      let body = '';
+      req.on('data', (chunk) => (body += chunk));
+      req.on('end', () => {
+        const parsed = JSON.parse(body);
+        state.chats.push({ authorization: req.headers.authorization, body: parsed });
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+        sse(res, 'stream_start', { conversation_id: 77, public_uuid: 'conv-77' });
+        sse(res, 'agent_status', { message: 'Opening scconline.com in Chrome' });
+        sse(res, 'block_start', { seq: 1, block_index: 0, block: { type: 'text', purpose: 'answer' } });
+        if (/SLOW_TASK/.test(parsed.user_message)) return;
+        if (/ASK_TASK/.test(parsed.user_message)) {
+          // Lexi stops to ask: its question card, then the turn ends.
+          sse(res, 'block_stop', { seq: 2, block_index: 0, final: { status: 'done' } });
+          sse(res, 'block_start', {
+            seq: 3,
+            block_index: 1,
+            block: {
+              type: 'interaction_request',
+              title: 'Which court?',
+              context: 'Two judgments share this name.',
+              questions: [
+                {
+                  id: 'q1',
+                  prompt: 'Which one do you mean?',
+                  kind: 'single',
+                  options: [{ label: 'Supreme Court', description: '2019' }, { label: 'Madras High Court' }],
+                },
+              ],
+            },
+          });
+          sse(res, 'block_stop', { seq: 4, block_index: 1 });
+          sse(res, 'stream_complete', { seq: 5 });
+          res.end();
+          return;
+        }
+        sse(res, 'block_delta', { seq: 2, block_index: 0, delta: { kind: 'text', text: CHAT_ANSWER } });
+        sse(res, 'block_stop', { seq: 3, block_index: 0, final: { status: 'done' } });
+        sse(res, 'stream_complete', { seq: 4 });
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'POST' && /^\/llm\/chat\/[^/]+\/cancel$/.test(req.url)) {
+      state.cancels.push({ url: req.url, authorization: req.headers.authorization });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"status":"cancelled"}');
+      return;
+    }
     if (req.method === 'POST' && req.url === '/api/extension/bridge/ticket') {
       state.ticketCalls.push({ authorization: req.headers.authorization });
       if (req.headers.authorization !== `Bearer ${FAKE_TOKEN}`) {
@@ -509,11 +566,107 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect(after).toMatchObject({ ok: false, code: 'no_session' });
   });
 
+  // The side panel, opened as a tab on a page the user has open.
+  async function openPanel() {
+    const page = await context.newPage();
+    await page.goto(`${SCC}/`, { waitUntil: 'load' });
+    const tabId = await sw.evaluate(
+      () => new Promise((resolve) => chrome.tabs.query({ active: true, lastFocusedWindow: true }, (t) => resolve(t[0]?.id))),
+    );
+    const panel = await context.newPage();
+    await panel.goto(`chrome-extension://${extensionId}/src/sidepanel/sidepanel.html?testTabId=${tabId}`, {
+      waitUntil: 'load',
+    });
+    await panel.locator('#mode-agent-btn').click();
+    return { page, panel };
+  }
+
+  test('Agent Mode, signed in: the task goes to Lexi chat with the open page, and the answer streams back', async () => {
+    const { page, panel } = await openPanel();
+    await expect(panel.locator('#agent-enable-row')).toBeHidden();
+    const task = 'Find the SCC citation of State of Example v. Rao.';
+    await panel.locator('#prompt-input').fill(task);
+    await panel.locator('#send-btn').click();
+
+    await expect(panel.locator('#messages')).toContainText(CHAT_ANSWER, { timeout: 20000 });
+    expect(mock.state.chats).toHaveLength(1);
+    const [sent] = mock.state.chats;
+    expect(sent.authorization).toBe(`Bearer ${FAKE_TOKEN}`);
+    expect(sent.body.user_message).toBe(
+      `${task}\n\nDo this in my browser, starting from the page I have open: ${SCC}/.`,
+    );
+    expect(sent.body.metadata.page_context.url).toBe(`${SCC}/`);
+    // The user sees their own words, not the note for Lexi.
+    await expect(panel.locator('#messages')).toContainText(task);
+    await expect(panel.locator('#messages')).not.toContainText('Do this in my browser');
+    await panel.close();
+    await page.close();
+  });
+
+  test('Agent Mode, signed in: a question Lexi stops to ask is shown, and the reply goes to the same chat', async () => {
+    const { page, panel } = await openPanel();
+    await panel.locator('#prompt-input').fill('ASK_TASK find Rao.');
+    await panel.locator('#send-btn').click();
+    const messages = panel.locator('#messages');
+    await expect(messages).toContainText('Which court?', { timeout: 20000 });
+    await expect(messages).toContainText('Two judgments share this name.');
+    await expect(messages).toContainText('Which one do you mean?');
+    await expect(messages).toContainText('Supreme Court: 2019');
+    await expect(messages).toContainText('Madras High Court');
+    await expect(panel.locator('#send-btn')).toBeVisible();
+
+    const before = mock.state.chats.length;
+    await panel.locator('#prompt-input').fill('Supreme Court');
+    await panel.locator('#send-btn').click();
+    await expect.poll(() => mock.state.chats.length).toBe(before + 1);
+    expect(mock.state.chats[before].body.conversation_id).toBe(77);
+    await expect(messages).toContainText(CHAT_ANSWER, { timeout: 20000 });
+    await panel.close();
+    await page.close();
+  });
+
+  test('Agent Mode, signed in: Stop ends the turn on the server too', async () => {
+    const { page, panel } = await openPanel();
+    await panel.locator('#prompt-input').fill('SLOW_TASK look this up.');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#chat-stop-btn')).toBeVisible({ timeout: 20000 });
+    await panel.locator('#chat-stop-btn').click();
+    await expect(panel.locator('#messages')).toContainText('Stopped.');
+    await expect.poll(() => mock.state.cancels.length, { timeout: 10000 }).toBe(1);
+    expect(mock.state.cancels[0]).toEqual({ url: '/llm/chat/77/cancel', authorization: `Bearer ${FAKE_TOKEN}` });
+    await expect(panel.locator('#send-btn')).toBeVisible();
+    await panel.close();
+    await page.close();
+  });
+
   test('switching it off closes the connection', async () => {
     await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
     await expect.poll(() => mock.state.closes.length, { timeout: 10000 }).toBe(1);
     expect(mock.state.closes[0]).toBe(1000);
     expect(mock.state.socket).toBeNull();
+  });
+
+  test('Agent Mode with the browser switched off keeps the task and offers the switch; nothing is sent', async () => {
+    const { page, panel } = await openPanel();
+    await expect(panel.locator('#agent-enable-row')).toBeVisible();
+    await expect(panel.locator('#agent-enable-btn')).toHaveText('Let Lexi use this browser');
+    const task = 'Open the judgment.';
+    const before = mock.state.chats.length;
+    await panel.locator('#prompt-input').fill(task);
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#prompt-input')).toHaveValue(task);
+    await expect(panel.locator('#agent-enable-btn')).toBeFocused();
+    expect(mock.state.chats.length).toBe(before);
+
+    // The switch: Chrome already grants the host access here, so the click
+    // turns the bridge on and it connects again.
+    await panel.locator('#agent-enable-btn').click();
+    await expect(panel.locator('#agent-enable-row')).toBeHidden();
+    await expect.poll(() => !!mock.state.socket, { timeout: 15000 }).toBe(true);
+    await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
+    await expect.poll(() => mock.state.socket, { timeout: 10000 }).toBeNull();
+    await panel.close();
+    await page.close();
   });
 
   test('a rejected session token signs the extension out instead of retrying', async () => {

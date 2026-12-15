@@ -9,8 +9,10 @@ citation, page and paragraph. A cloud browser can't do this: it doesn't have
 the user's subscription logins, and firm subscriptions are often tied to the
 office's IP.
 
-The side panel's own Agent Mode is separate and unchanged: it still works on
-any site the user opens it on, with its own per-site settings.
+A signed-in user's Agent Mode task in the side panel runs the same way: the
+panel sends it to Lexi chat (`POST /llm/chat`) with the open page's address,
+and offers the switch below when it is off. The panel's own agent loop, with
+its per-site settings, remains for a user on their own Anthropic key.
 
 ```
 web chat → POST /api/chat (Deep Agents turn, any worker)

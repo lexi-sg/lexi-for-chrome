@@ -358,7 +358,40 @@ function mapBlockStart(data) {
       version: block.version || null,
     };
   }
+  if (block.type === 'interaction_request') {
+    // Lexi stopped to ask the user something (its ask_user card).
+    return {
+      type: 'block_start',
+      blockIndex: bi,
+      kind: 'question',
+      title: block.title || '',
+      context: block.context || '',
+      questions: Array.isArray(block.questions) ? block.questions : [],
+    };
+  }
   return { type: 'block_start', blockIndex: bi, kind: block.type || 'unknown' };
+}
+
+/**
+ * Lexi's question card as text for the answer bubble: the panel has no card
+ * of its own, and the user answers in the message box.
+ */
+export function questionCardText({ title, context, questions }) {
+  const lines = [];
+  if (title) lines.push(`**${title}**`);
+  if (context) lines.push(context);
+  const many = questions.length > 1;
+  questions.forEach((q, i) => {
+    if (!q || !q.prompt) return;
+    lines.push(`${many ? `${i + 1}. ` : ''}${q.prompt}`);
+    for (const option of q.options || []) {
+      if (!option || !option.label) continue;
+      lines.push(`- ${option.label}${option.description ? `: ${option.description}` : ''}`);
+    }
+  });
+  if (!lines.length) return '';
+  lines.push('Reply below to answer.');
+  return `\n\n${lines.join('\n\n')}\n`;
 }
 
 function mapBlockDelta(data) {
