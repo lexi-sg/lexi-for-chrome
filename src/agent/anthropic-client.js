@@ -1,10 +1,9 @@
 // src/agent/anthropic-client.js
 //
-// Context-agnostic Anthropic Messages API client: streaming SSE, vision
-// payloads, tools, key validation. Works identically in the side panel or
-// the service worker context (pure fetch, no chrome.* APIs) — the LLM call
-// itself is only ever made from the side panel per the architecture, but
-// this module makes no assumption about that.
+// Anthropic Messages API client for own-key chat: streaming SSE, vision
+// payloads, tools, key validation. Pure fetch, no chrome.* APIs. A signed-in
+// user's chat does not come through here; it goes to Lexi chat
+// (product-chat-client.js).
 //
 // ES module.
 
@@ -12,7 +11,6 @@ import {
   ANTHROPIC_URL,
   ANTHROPIC_MODELS_URL,
   ANTHROPIC_VERSION,
-  EXTENSION_PROXY_PATH,
 } from '../config.js';
 
 // ---------------------------------------------------------------------------
@@ -62,16 +60,6 @@ export class OverloadedError extends ApiError {
   }
 }
 
-/** 503 — the service can't run this right now (e.g. Lexi's backend has the
- * provider switched off: PROVIDER_UNAVAILABLE). Fatal for the run: retrying
- * the same request gets the same answer. */
-export class UnavailableError extends ApiError {
-  constructor(message, opts) {
-    super(message, opts);
-    this.name = 'UnavailableError';
-  }
-}
-
 /**
  * The model produced tool_use input that could not be parsed as JSON.
  * Per spec: retry that one step once before giving up.
@@ -101,43 +89,9 @@ function backoffDelay(attempt) {
   return Math.min(BASE_DELAY_MS * 2 ** attempt + jitter, MAX_DELAY_MS);
 }
 
-/**
- * Normalize the caller's auth descriptor. Two shapes are accepted so both
- * transports share one client:
- *   {mode:'account', token, baseUrl} -> Lexi's Agent Mode endpoint
- *       (POST {baseUrl}/api/extension/messages) with a Bearer token. The
- *       backend runs the call on its shared LLM service (the Anthropic /
- *       OpenAI / Gemini fallback chain standard chat uses) and answers in
- *       Anthropic's Messages SSE shape, whichever provider served it. We
- *       send NO x-api-key.
- *   {mode:'byok', apiKey}            -> direct api.anthropic.com (escape hatch)
- * A bare `apiKey` (legacy call shape) is treated as BYOK for backwards
- * compatibility, so existing BYOK callers/tests keep working unchanged.
- */
-function resolveAuth(auth, apiKey) {
-  if (auth && auth.mode) return auth;
-  return { mode: 'byok', apiKey };
-}
-
-/** Target URL for a resolved auth descriptor. */
-function endpointFor(auth) {
-  if (auth.mode === 'account') return `${auth.baseUrl}${EXTENSION_PROXY_PATH}`;
-  return ANTHROPIC_URL;
-}
-
-function buildHeaders(auth) {
-  if (auth.mode === 'account') {
-    // Bearer token only — never x-api-key/anthropic-* (the proxy owns those).
-    // X-Lexi-Extension-Mode:agent flags this traffic for the 2x agent-quota
-    // weighting the landed entitlement service applies.
-    return {
-      Authorization: `Bearer ${auth.token}`,
-      'X-Lexi-Extension-Mode': 'agent',
-      'content-type': 'application/json',
-    };
-  }
+function buildHeaders(apiKey) {
   return {
-    'x-api-key': auth.apiKey,
+    'x-api-key': apiKey,
     'anthropic-version': ANTHROPIC_VERSION,
     'anthropic-dangerous-direct-browser-access': 'true',
     'content-type': 'application/json',
@@ -153,8 +107,8 @@ function buildHeaders(auth) {
  * user never sees. Claude Fable 5 / Mythos run thinking UNCONDITIONALLY and
  * reject an explicit `{type:'disabled'}` with a 400 — for those we omit the
  * field entirely and instead rely on the thinking-block capture + replay path
- * (interpretSseEvent below emits `thinking_block` events; agent-loop.js and
- * sidepanel.js replay those blocks, verbatim and in order, ahead of any
+ * (interpretSseEvent below emits `thinking_block` events; sidepanel.js
+ * replays those blocks, verbatim and in order, ahead of any
  * tool_use when reconstructing the assistant turn) to satisfy the contract.
  */
 function thinkingParamFor(model) {
@@ -175,21 +129,14 @@ function thinkingBlockToContent(block) {
   return { type: 'thinking', thinking: block.thinking || '', signature: block.signature || '' };
 }
 
-/** Readable message for a non-2xx response. Anthropic answers
- * {error:{message}}; Lexi's backend answers FastAPI's {detail} with either a
- * string or {code, message}. HTTP/2 has no statusText, so the status code is
- * the last resort — never an empty "unknown" error. */
+/** Readable message for a non-2xx response: Anthropic answers
+ * {error:{message}}. HTTP/2 has no statusText, so the status code is the last
+ * resort, never an empty "unknown" error. */
 async function parseErrorBody(response) {
   const fallback = response.statusText || `HTTP ${response.status}`;
   try {
     const json = await response.json();
     if (json && json.error && json.error.message) return json.error.message;
-    const detail = json && json.detail;
-    if (typeof detail === 'string' && detail) return detail;
-    if (detail && typeof detail === 'object') {
-      if (detail.message) return detail.message;
-      if (detail.code) return `${detail.code} (HTTP ${response.status})`;
-    }
     return fallback;
   } catch {
     return fallback;
@@ -201,7 +148,6 @@ function errorForStatus(status, message, opts) {
   if (status === 403) return new ForbiddenError(message, opts);
   if (status === 429) return new RateLimitError(message, opts);
   if (status === 529) return new OverloadedError(message, opts);
-  if (status === 503) return new UnavailableError(message, opts);
   return new ApiError(message, opts);
 }
 
@@ -225,9 +171,9 @@ function statusForErrorType(type) {
  * Response (still unread — caller consumes the SSE body). Throws a typed
  * error for any other non-2xx status. AbortError propagates immediately.
  */
-async function postWithRetry(body, auth, signal) {
-  const url = endpointFor(auth);
-  const headers = buildHeaders(auth);
+async function postWithRetry(body, apiKey, signal) {
+  const url = ANTHROPIC_URL;
+  const headers = buildHeaders(apiKey);
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     let response;
     try {
@@ -434,9 +380,7 @@ function interpretSseEvent(parsed, blocks, usage) {
  *   {type:'usage', usage}
  *
  * @param {object} opts
- * @param {{mode:'account',token:string,baseUrl:string}|{mode:'byok',apiKey:string}} [opts.auth]
- *   Auth descriptor (preferred). If omitted, `opts.apiKey` is used as BYOK.
- * @param {string} [opts.apiKey] - legacy BYOK key (equivalent to auth:{mode:'byok',apiKey}).
+ * @param {string} opts.apiKey - the user's own Anthropic key.
  * @param {string} opts.model
  * @param {string} opts.system - plain text system prompt (wrapped with an
  *   ephemeral cache_control breakpoint automatically).
@@ -445,8 +389,7 @@ function interpretSseEvent(parsed, blocks, usage) {
  * @param {number} opts.maxTokens
  * @param {AbortSignal} [opts.signal]
  */
-export async function* streamMessage({ apiKey, auth, model, system, messages, tools, maxTokens, signal }) {
-  const resolvedAuth = resolveAuth(auth, apiKey);
+export async function* streamMessage({ apiKey, model, system, messages, tools, maxTokens, signal }) {
   const body = {
     model,
     max_tokens: maxTokens,
@@ -458,7 +401,7 @@ export async function* streamMessage({ apiKey, auth, model, system, messages, to
   if (thinking) body.thinking = thinking;
   if (tools && tools.length) body.tools = tools;
 
-  const response = await postWithRetry(body, resolvedAuth, signal);
+  const response = await postWithRetry(body, apiKey, signal);
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';

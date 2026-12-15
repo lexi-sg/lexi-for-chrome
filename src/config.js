@@ -25,25 +25,18 @@ export const MSG = {
   CAPTURE_SCREENSHOT: 'CAPTURE_SCREENSHOT',
   SCREENSHOT_RESULT: 'SCREENSHOT_RESULT',
 
-  // Agent lifecycle (Panel <-> SW)
+  // A run on a tab (Port -> SW): scope it to its allowed hosts and show the
+  // acting overlay; stop clears both and detaches the debugger.
   AGENT_START: 'AGENT_START',
   AGENT_STOP: 'AGENT_STOP',
-  AGENT_STATUS: 'AGENT_STATUS',
-  AGENT_ACTING: 'AGENT_ACTING',
 
-  // Tool execution (Panel -> SW -> Panel)
+  // Tool execution (Port -> SW -> Port)
   EXEC_TOOL: 'EXEC_TOOL',
   TOOL_RESULT: 'TOOL_RESULT',
 
-  // Confirmation flow (Panel <-> SW <-> Panel)
-  CONFIRM_REQUIRED: 'CONFIRM_REQUIRED',
-  CONFIRM_RESPONSE: 'CONFIRM_RESPONSE',
-
-  // Site policy / permissions (Panel <-> SW)
+  // Site policy query (Port -> SW -> Port)
   CHECK_SITE_POLICY: 'CHECK_SITE_POLICY',
   SITE_POLICY_RESULT: 'SITE_POLICY_RESULT',
-  REQUEST_AGENT_PERMISSION: 'REQUEST_AGENT_PERMISSION',
-  AGENT_PERMISSION_RESULT: 'AGENT_PERMISSION_RESULT',
 
   // Settings (Panel/Options <-> SW)
   GET_SETTINGS: 'GET_SETTINGS',
@@ -88,29 +81,22 @@ export const MSG = {
 export const PORT_NAME = 'lexi-sidepanel';
 
 // ---------------------------------------------------------------------------
-// Build flag — whether Agent Mode (Lexi clicking/typing/acting on the page)
-// is available in THIS build.
+// Build flag — whether Lexi can act in the browser (click, type, navigate,
+// through the browser bridge) in THIS build.
 //
-//   true  → the full extension: Chat + Agent modes, optional debugger/tabs/
-//           <all_urls> permissions requested just-in-time.
+//   true  → the full extension: chat that can also use the browser, with the
+//           optional tabs/<all_urls> permissions requested just-in-time.
 //   false → the chat-only "lite" build produced by scripts/build-lite.mjs,
 //           which also strips the optional_permissions/optional_host_permissions
 //           from the manifest for a fast Chrome Web Store review lane.
 //
 // scripts/build-lite.mjs rewrites the SINGLE line below (`= true;` → `= false;`)
 // in its staged copy — the source here MUST stay `true` so the full build is
-// unchanged. Every agent-mode entry point (side-panel Agent tab, options agent
-// settings, the REQUEST_AGENT_PERMISSION handler) gates on this constant, so
-// the product behaves correctly with the flag either way.
+// unchanged. Everything that lets Lexi act in the browser (the browser bridge,
+// the side panel's offer to use this browser, the settings for it) gates on
+// this constant, so the product behaves correctly with the flag either way.
 // ---------------------------------------------------------------------------
 export const AGENT_MODE_AVAILABLE = true;
-
-// A signed-in user's Agent Mode task runs on Lexi chat (POST /llm/chat), whose
-// server-side agent drives a tab in this browser through the browser bridge
-// (src/background/bridge-client.js). false keeps the panel's own agent loop
-// (src/agent/agent-loop.js) for signed-in users too; a user on their own
-// Anthropic key always gets that loop.
-export const AGENT_VIA_CHAT = true;
 
 // ---------------------------------------------------------------------------
 // Backend channel — which Lexi backend (+ connect-page origin) this build
@@ -178,8 +164,7 @@ export const CONNECT_ORIGINS = ['https://app.getlexi.io', 'https://staging.getle
 // chrome.storage.local key holding the cached, validated active channel config.
 export const LEXI_CHANNEL_CONFIG = 'lexi_channel_config';
 
-// Agent-mode proxy (Anthropic-shaped SSE passthrough) + Chat-mode product pipeline.
-export const EXTENSION_PROXY_PATH = '/api/extension/messages';
+// Lexi chat: the product pipeline a signed-in user's messages go to.
 export const CHAT_PATH = '/llm/chat';
 export const SESSION_PATH = '/api/extension/auth/session';
 export const REVOKE_PATH = '/api/extension/auth/revoke';
@@ -188,7 +173,8 @@ export const REVOKE_PATH = '/api/extension/auth/revoke';
 // Browser bridge — Lexi's server-side chat drives a tab in this browser once
 // the user lets it (src/background/bridge-client.js; protocol in
 // docs/browser-bridge.md). Chrome asks the user before chat uses a site not on
-// their list, and before anything Agent Mode would confirm
+// their list, and before anything that submits, sends, pays, uploads,
+// downloads or deletes
 // (src/background/bridge-ask.js).
 // ---------------------------------------------------------------------------
 export const BRIDGE_TICKET_PATH = '/api/extension/bridge/ticket';
@@ -230,7 +216,7 @@ export const BRIDGE_SESSIONS_KEY = 'lexi_bridge_sessions';
 
 // ---------------------------------------------------------------------------
 // Anthropic API endpoints — RETAINED for the UI-less BYOK escape hatch (the
-// hermetic Agent-Mode e2e seam). Not part of the shipping login-only UX.
+// hermetic e2e seam). Not part of the shipping login-only UX.
 // ---------------------------------------------------------------------------
 export const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
 export const ANTHROPIC_MODELS_URL = 'https://api.anthropic.com/v1/models';
@@ -247,8 +233,6 @@ export const MODELS = [
 ];
 
 export const DEFAULT_MODEL = 'claude-sonnet-5';
-// Model used for the nested find_element disambiguation call.
-export const FIND_MODEL = 'claude-haiku-4-5';
 
 // ---------------------------------------------------------------------------
 // Action classes that ALWAYS require an explicit human confirm, regardless
@@ -265,14 +249,12 @@ export const RISKY_CLASSES = [
 ];
 
 // ---------------------------------------------------------------------------
-// Numeric/behavioral limits shared by agent-loop, perception, and clients.
+// Numeric/behavioral limits shared by perception, the tool executor and clients.
 // ---------------------------------------------------------------------------
 export const LIMITS = {
   MAX_ELEMENTS: 150, // interactive-element index cap (set-of-marks)
   MAX_TEXT_TOKENS: 12000, // ~48k chars extracted-text cap
   MAX_IMAGE_PX: 1568, // downscale target, long edge, before base64
-  MAX_STEPS: 24, // agent loop step ceiling
-  MAX_FAILURES: 3, // consecutive tool failures before aborting the run
   HEARTBEAT_MS: 25000, // Panel -> SW heartbeat interval
   MAX_TOKENS_STEP: 4096, // max_tokens per Anthropic Messages call
   WAIT_DEFAULT_MS: 10000, // wait_for timeout when the model gives none
@@ -294,11 +276,11 @@ export const STORAGE_KEYS = {
   // AUTH_MODE is unset, so the storage-seeding e2e seam keeps working.
   API_KEY: 'lexi_api_key',
   MODEL: 'lexi_model',
-  APPROVAL_MODE: 'lexi_approval_mode',
   SITE_GRANTS: 'lexi_site_grants',
   PROVIDER: 'lexi_provider',
   BRIDGE_ENABLED: 'lexi_bridge_enabled', // the user lets Lexi chat use this browser
   BRIDGE_SITES: 'lexi_bridge_sites', // hosts Lexi chat may use without asking
+  BROWSER_OFFER_DISMISSED: 'lexi_browser_offer_dismissed', // "Not now" on the panel's offer
 };
 
 // chrome.storage.session key holding the in-flight sign-in nonce (state) minted
@@ -308,14 +290,15 @@ export const STORAGE_KEYS = {
 export const CONNECT_NONCE_KEY = 'lexi_connect_nonce';
 
 // chrome.storage.session key holding each tab's run scope ({[tabId]:
-// {allowedHosts}}) for the agent run on it. Set by AGENT_START from the side
-// panel's Port only, cleared on AGENT_STOP; session storage, so it never
+// {allowedHosts}}) for the run on it. Set by the browser bridge (or
+// AGENT_START from an extension page's Port), cleared when the run ends;
+// session storage, so it never
 // outlives the browser session and content scripts cannot read it.
 export const RUN_SCOPES_KEY = 'lexi_run_scopes';
 
 // ---------------------------------------------------------------------------
-// Static site-policy denylist — hard-blocks Agent Mode entirely (chat/see+
-// answer still works but shows a warning banner). Host regexes matched
+// Static site-policy denylist — hard-blocks acting on a page entirely
+// (reading it and answering still works). Host regexes matched
 // against a tab's origin/hostname by permission-manager.js.
 // ---------------------------------------------------------------------------
 export const DENYLIST = [

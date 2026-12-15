@@ -10,11 +10,11 @@
 // side-panel chrome — see that file's header comments for the full
 // reasoning, which applies unchanged here).
 //
-// Produces 4 store screenshots at assets/store/screenshot-{1..4}.png, each
+// Produces 3 store screenshots at assets/store/screenshot-{1..3}.png, each
 // composed as a believable "browser window" at exactly 1280x800: a thin fake
 // chrome/tab bar on top, the underlying page fixture on the left, and the
 // real side panel docked on the right — mirroring how Lexi actually looks
-// docked in Chrome. All four are split scenes over a live fixture (no
+// docked in Chrome. All three are split scenes over a live fixture (no
 // onboarding/options-page screenshot — a settings screen is not a headline
 // feature shot).
 //
@@ -23,7 +23,7 @@
 // ---------------------------------------------------------------------------
 // --static-only (safe to run any time, including while the extension is
 //   mid-debug): never calls the live Anthropic API and never depends on
-//   sidepanel.js's/agent-loop.js's own message-handling logic being correct.
+//   sidepanel.js's own message-handling logic being correct.
 //   It loads the real sidepanel.html (so the real CSS, stable ids, and
 //   layout are what's on screen), then injects DOM nodes *directly*
 //   into #messages via page.evaluate(), using the EXACT class-name contract
@@ -31,23 +31,21 @@
 //   .lexi-msg-assistant/.lexi-msg-body for chat — chat-render.js no longer
 //   emits a per-message disclaimer line, see startAssistant()/finalize()),
 //   .lexi-risk-item/.lexi-risk-{high,med,low}/.lexi-risk-dot/.lexi-risk-body
-//   for "Flag risky terms", .lexi-table-scroll/table/thead/tbody (renderTable's
-//   own markup) for "Key dates & obligations", and a clone of
-//   #confirm-card-template's own .lexi-confirm-card markup for the agent
-//   confirmation scenario — see src/sidepanel/chat-render.js and
+//   for "Flag risky terms", and .lexi-table-scroll/table/thead/tbody
+//   (renderTable's own markup) for "Key dates & obligations" — see
+//   src/sidepanel/chat-render.js and
 //   src/sidepanel/sidepanel.html, read but not modified by this script). This
 //   means the screenshots are pixel-
 //   faithful to what the real renderer would produce, without needing
-//   sidepanel.js's boot()/runQuickAction()/agent-loop.js wiring to actually
-//   work end-to-end. Demo copy is realistic and lease/e-filing-fixture-
+//   sidepanel.js's boot()/runQuickAction() wiring to actually
+//   work end-to-end. Demo copy is realistic and lease-fixture-
 //   grounded (drawn from the seeded HIGH-severity clauses in
 //   test/test-fixtures.html and the real prompt copy in
 //   src/prompts/quick-action-templates.js), never placeholder lorem ipsum.
 //
 // --live (default; requires ANTHROPIC_API_KEY): drives the real UI —
-//   clicking the actual "Flag risky terms" chip, actually switching to Agent
-//   mode and typing a real task — and waits for the real streamed Anthropic
-//   response / real confirm-card event before screenshotting. This is the
+//   clicking the actual "Flag risky terms" chip — and waits for the real
+//   streamed response before screenshotting. This is the
 //   "real" mode for once the extension's current mid-debug work has settled;
 //   per the build instructions this mode is intentionally NOT exercised by
 //   this task (the extension is mid-debug in another concurrent session) —
@@ -99,8 +97,6 @@ const STORAGE_KEYS = {
   ACCOUNT_INFO: 'lexi_account_info',
   API_KEY: 'lexi_api_key',
   MODEL: 'lexi_model',
-  APPROVAL_MODE: 'lexi_approval_mode',
-  SITE_GRANTS: 'lexi_site_grants',
   PROVIDER: 'lexi_provider',
 };
 
@@ -147,31 +143,26 @@ async function main() {
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
     console.log(`Loaded extension "${manifest.name}" (${extensionId})`);
 
-    // ---- Seed the signed-in account state + settings + agent-mode site -----
-    // grant, mirroring test/account-mode.spec.js's own seeding shape
+    // ---- Seed the signed-in account state + settings, mirroring ----------
+    // test/account-mode.spec.js's own seeding shape
     // (AUTH_MODE='account' + a bearer EXTENSION_TOKEN + ACCOUNT_INFO is
     // exactly what boot()/refreshAuthUI() need to show the account chip and
     // skip the "Sign in with Lexi" screen — see src/sidepanel/sidepanel.js).
-    // SITE_GRANTS shape is unchanged from permission-manager.js: { [origin]:
-    // { agentEnabled, classes, expiresAt, onceGrants } }. Live mode still
+    // Live mode still
     // needs a real signed-in session to hit the real /llm/chat pipeline —
     // out of scope here (see file header: static-only is the only mode this
     // task exercises).
     const demoAccount = { email: 'counsel@firm.com', first_name: 'Counsel', tier: 'Pro' };
     await sw.evaluate(
-      async ({ keys, account, origin }) => {
+      async ({ keys, account }) => {
         await chrome.storage.local.set({
           [keys.AUTH_MODE]: 'account',
           [keys.EXTENSION_TOKEN]: 'lexiext_demo-static-only-not-a-real-token-000000000000000000',
           [keys.ACCOUNT_INFO]: account,
           [keys.MODEL]: 'claude-sonnet-5',
-          [keys.APPROVAL_MODE]: 'manual',
-          [keys.SITE_GRANTS]: {
-            [origin]: { agentEnabled: true, classes: [], expiresAt: null, onceGrants: [] },
-          },
         });
       },
-      { keys: STORAGE_KEYS, account: demoAccount, origin: fixturesOrigin },
+      { keys: STORAGE_KEYS, account: demoAccount },
     );
 
     // ---- Open the fixtures tab, then the panel as a plain tab (same tabId --
@@ -209,7 +200,6 @@ async function main() {
     }
     await tidyPanelChrome(panel, {
       contextTitle: 'Residential Lease Agreement (Test Fixture)',
-      actingBarText: null,
     });
     await composeSplitScene(context, {
       leftPage: fixturesPage,
@@ -228,7 +218,6 @@ async function main() {
     }
     await tidyPanelChrome(panel, {
       contextTitle: 'Residential Lease Agreement (Test Fixture)',
-      actingBarText: null,
     });
     await composeSplitScene(context, {
       leftPage: fixturesPage,
@@ -247,7 +236,6 @@ async function main() {
     }
     await tidyPanelChrome(panel, {
       contextTitle: 'Residential Lease Agreement (Test Fixture)',
-      actingBarText: null,
     });
     await composeSplitScene(context, {
       leftPage: fixturesPage,
@@ -256,26 +244,7 @@ async function main() {
       outPath: path.join(OUT_DIR, 'screenshot-3.png'),
     });
 
-    // ---- Screenshot 4: agent-mode confirmation card -----------------------
-    if (STATIC_ONLY) {
-      await clearMessages(panel);
-      await injectAgentConfirmCard(panel, fixturesPage);
-    } else {
-      await clearMessages(panel);
-      await runLiveAgentConfirm(panel, fixturesPage);
-    }
-    await tidyPanelChrome(panel, {
-      contextTitle: 'E-Filing Test Form',
-      actingBarText: 'Lexi is acting — filling the e-filing form',
-    });
-    await composeSplitScene(context, {
-      leftPage: fixturesPage,
-      rightPage: panel,
-      urlLabel: 'acme-legal-portal.example/e-filing',
-      outPath: path.join(OUT_DIR, 'screenshot-4.png'),
-    });
-
-    console.log(`Wrote 4 screenshots to ${path.relative(REPO_ROOT, OUT_DIR)}/`);
+    console.log(`Wrote 3 screenshots to ${path.relative(REPO_ROOT, OUT_DIR)}/`);
   } finally {
     if (context) await context.close();
     await new Promise((resolve) => fixturesServer.close(resolve));
@@ -326,18 +295,15 @@ async function clearMessages(panel) {
   await panel.evaluate(() => {
     const messages = document.getElementById('messages');
     if (messages) messages.innerHTML = '';
-    const actingBar = document.getElementById('acting-bar');
-    if (actingBar) actingBar.hidden = true;
   });
 }
 
 // sidepanel.css now carries a blanket `[hidden] { display: none !important; }`
 // guard (see its "[hidden] GUARD" section) so plain `.hidden = true` reliably
-// hides #key-banner/#secondary-actions-menu/#agent-enable-row/#signin-screen
+// hides #key-banner/#secondary-actions-menu/#browser-enable-row/#signin-screen
 // regardless of any other `display` rule on those ids — the older ID-selector
 // bug this function used to work around upstream is fixed. This still forces
-// those chrome-only elements closed (and the acting bar to an explicit,
-// deliberate state) so demo screenshots stay clean and deterministic
+// those chrome-only elements closed so demo screenshots stay clean and deterministic
 // regardless of boot()'s own async settling. It also forces the account chip
 // to its signed-in demo state (email/avatar/usage) so the screenshot never
 // depends on the live GET_SESSION network round-trip (which has no backend to
@@ -347,16 +313,16 @@ async function clearMessages(panel) {
 // page" label instead of a "No page detected" default (harmless cosmetic
 // overrides, no functional state is changed beyond what real sign-in would
 // produce).
-async function tidyPanelChrome(panel, { contextTitle, actingBarText } = {}) {
+async function tidyPanelChrome(panel, { contextTitle } = {}) {
   await panel.evaluate(
-    ({ contextTitle, actingBarText }) => {
+    ({ contextTitle }) => {
       const forceHide = (id) => {
         const el = document.getElementById(id);
         if (el) el.hidden = true;
       };
       forceHide('key-banner');
       forceHide('secondary-actions-menu');
-      forceHide('agent-enable-row');
+      forceHide('browser-enable-row');
       forceHide('signin-screen');
 
       // Signed-in account chip: pinned visible with realistic demo identity —
@@ -370,17 +336,6 @@ async function tidyPanelChrome(panel, { contextTitle, actingBarText } = {}) {
       if (accountAvatar) accountAvatar.textContent = 'C';
       if (accountUsage) accountUsage.textContent = 'Pro · 42 / 500 this month';
 
-      const actingBar = document.getElementById('acting-bar');
-      const actingIntent = document.getElementById('acting-intent');
-      if (actingBar) {
-        if (actingBarText) {
-          actingBar.hidden = false;
-          if (actingIntent) actingIntent.textContent = actingBarText;
-        } else {
-          actingBar.hidden = true;
-        }
-      }
-
       const moreBtn = document.getElementById('quick-actions-more');
       if (moreBtn) moreBtn.setAttribute('aria-expanded', 'false');
 
@@ -393,10 +348,10 @@ async function tidyPanelChrome(panel, { contextTitle, actingBarText } = {}) {
         if (label) label.textContent = 'Reading this page';
       }
     },
-    { contextTitle, actingBarText },
+    { contextTitle },
   );
   // Let the .lexi-fade-in 160ms entrance animation on freshly-injected
-  // .lexi-msg / .lexi-confirm-card nodes finish before screenshotting.
+  // .lexi-msg nodes finish before screenshotting.
   await panel.waitForTimeout(260);
 }
 
@@ -579,51 +534,6 @@ async function injectKeyDatesResult(panel) {
   );
 }
 
-async function injectAgentConfirmCard(panel, fixturesPage) {
-  // Make the underlying fixtures page look mid-task: the agent has already
-  // typed the claimant name and is now paused before the risky SUBMIT action.
-  await fixturesPage.evaluate(() => {
-    const el = document.getElementById('claimant');
-    if (el) el.value = 'Ada Lovelace';
-    const resp = document.getElementById('respondent');
-    if (resp) resp.value = 'Beacon Property Group LLC';
-    const cn = document.getElementById('case-number');
-    if (cn) cn.value = 'CV-2026-04471';
-  });
-
-  await panel.evaluate(() => {
-    const messages = document.getElementById('messages');
-    const actingBar = document.getElementById('acting-bar');
-    const actingIntent = document.getElementById('acting-intent');
-    const template = document.getElementById('confirm-card-template');
-    if (!messages || !template) return;
-
-    // Reflect Agent mode in the Chat|Agent segmented toggle (aria-selected
-    // drives #mode-toggle's visual pill in sidepanel.css) — this scenario is
-    // agent-mode-only, so the composer chrome should show it as active.
-    const chatBtn = document.getElementById('mode-chat-btn');
-    const agentBtn = document.getElementById('mode-agent-btn');
-    if (chatBtn) chatBtn.setAttribute('aria-selected', 'false');
-    if (agentBtn) agentBtn.setAttribute('aria-selected', 'true');
-
-    const userEl = document.createElement('div');
-    userEl.className = 'lexi-msg lexi-msg-user';
-    userEl.textContent = 'Fill out the e-filing form for Ada Lovelace and submit it.';
-    messages.appendChild(userEl);
-
-    if (actingBar) {
-      actingBar.hidden = false;
-      if (actingIntent) actingIntent.textContent = 'Lexi is acting — filling the e-filing form';
-    }
-
-    const fragment = template.content.cloneNode(true);
-    const desc = fragment.querySelector('#confirm-desc');
-    if (desc) desc.textContent = 'submit this form on E-Filing Test Form';
-    messages.appendChild(fragment);
-    messages.scrollTop = messages.scrollHeight;
-  });
-}
-
 // ---------------------------------------------------------------------------
 // Live-mode helpers (real API calls; not exercised by this build task — see
 // file header). Left implemented and ready for a future, non-mid-debug run.
@@ -648,20 +558,6 @@ async function runLiveFlagRisk(panel) {
 async function runLiveKeyDates(panel) {
   await panel.locator('#quick-actions').getByRole('button', { name: /key dates/i }).click();
   await panel.locator('.lexi-table-scroll table').first().waitFor({ timeout: 60_000 });
-}
-
-async function runLiveAgentConfirm(panel, fixturesPage) {
-  await panel.locator('#mode-agent-btn').click();
-  const enableBtn = panel.locator('#agent-enable-btn');
-  if (await enableBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
-    await enableBtn.click().catch(() => {});
-  }
-  await panel
-    .locator('#prompt-input')
-    .fill('Type "Ada Lovelace" into the Claimant field, then submit the filing form.');
-  await panel.locator('#send-btn').click();
-  await panel.locator('.lexi-confirm-card').first().waitFor({ timeout: 120_000 });
-  await fixturesPage.locator('#claimant').inputValue().catch(() => {});
 }
 
 // ---------------------------------------------------------------------------

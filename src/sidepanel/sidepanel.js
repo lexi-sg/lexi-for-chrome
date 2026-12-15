@@ -1,11 +1,11 @@
 // src/sidepanel/sidepanel.js
 //
 // Side panel controller. Owns the long-lived Port to the service worker,
-// the Chat<->Agent mode switch, quick actions / slash menu, settings load,
-// and wires streaming render (chat-render.js) for both Chat mode (a local
-// SEE_ONLY_TOOLS tool loop run directly against the Anthropic client) and
-// Agent mode (delegates the full observe/plan/act loop to agent-loop.js,
-// this file only renders its events and relays confirm/stop UI).
+// quick actions / slash menu, settings load, and streaming render
+// (chat-render.js). A signed-in user's messages go to Lexi chat (/llm/chat),
+// whose agent also works in a tab of this browser through the browser bridge
+// when the user lets it. A user on their own Anthropic key gets a local
+// read-only tool loop (tools.js) against the Anthropic client.
 //
 // ES module — loaded via <script type="module" src="sidepanel.js"> from
 // sidepanel.html. Never injected as a content script.
@@ -18,7 +18,6 @@ import {
   LIMITS,
   STORAGE_KEYS,
   AGENT_MODE_AVAILABLE,
-  AGENT_VIA_CHAT,
   BRIDGE_HOST_ACCESS,
   CHAT_PATH,
   LEXI_CHANNEL_CONFIG,
@@ -29,8 +28,7 @@ import {
   bakedDefaultConfig,
 } from '../background/channel-config.js';
 import { streamMessage, imageBlock } from '../agent/anthropic-client.js';
-import { TOOLS, SEE_ONLY_TOOLS } from '../agent/tools.js';
-import { createAgentRun } from '../agent/agent-loop.js';
+import { TOOLS } from '../agent/tools.js';
 import { nanoAvailability } from '../agent/gemini-nano.js';
 import {
   buildChatSystem,
@@ -39,9 +37,7 @@ import {
   scrubOutbound,
 } from '../prompts/system-prompts.js';
 import { QUICK_ACTIONS, SECONDARY } from '../prompts/quick-action-templates.js';
-import { isAgentEnabled, grantSite } from '../background/permission-manager.js';
 import { createRenderer } from './chat-render.js';
-import { createAgentActivity } from './agent-activity.js';
 import { streamProductChat, questionCardText } from './product-chat-client.js';
 
 // ---------------------------------------------------------------------------
@@ -71,23 +67,15 @@ const el = {
   signinBtn: document.getElementById('signin-btn'),
   signinWaiting: document.getElementById('signin-waiting'),
   messages: document.getElementById('messages'),
-  confirmTemplate: document.getElementById('confirm-card-template'),
-  actingBar: document.getElementById('acting-bar'),
-  actingIntent: document.getElementById('acting-intent'),
-  actingControl: document.getElementById('acting-control'),
-  stopBtn: document.getElementById('stop-btn'),
   chatStopBtn: document.getElementById('chat-stop-btn'),
-  agentEnableRow: document.getElementById('agent-enable-row'),
-  agentEnableBtn: document.getElementById('agent-enable-btn'),
-  agentEnableText: document.getElementById('agent-enable-text'),
+  browserEnableRow: document.getElementById('browser-enable-row'),
+  browserEnableBtn: document.getElementById('browser-enable-btn'),
+  browserEnableLater: document.getElementById('browser-enable-later'),
   quickActions: document.getElementById('quick-actions'),
   quickActionsMore: document.getElementById('quick-actions-more'),
   secondaryMenu: document.getElementById('secondary-actions-menu'),
   costHint: document.getElementById('cost-hint'),
   composer: document.getElementById('composer'),
-  modeToggle: document.getElementById('mode-toggle'),
-  modeChatBtn: document.getElementById('mode-chat-btn'),
-  modeAgentBtn: document.getElementById('mode-agent-btn'),
   promptInput: document.getElementById('prompt-input'),
   sendBtn: document.getElementById('send-btn'),
   slashMenu: document.getElementById('slash-menu'),
@@ -108,7 +96,6 @@ let reconnectTimer = null;
 let settings = {
   apiKey: null,
   model: DEFAULT_MODEL,
-  approvalMode: 'manual',
   provider: 'anthropic',
   authMode: null, // 'account' | 'byok' | null (signed out)
   extensionToken: null,
@@ -131,23 +118,37 @@ let channelConfig = bakedDefaultConfig();
 let currentTab = null;
 let includePageContext = true;
 
-/** 'chat' | 'agent' */
-let currentMode = 'chat';
-
-/** Chat-mode Anthropic conversation history (Messages API `messages` array). */
+/** Own-key chat's Anthropic conversation history (Messages API `messages` array). */
 let chatConversation = [];
 let chatAbortController = null;
 let chatRunActive = false;
 
+/** Set from the moment a message is sent until its answer has finished, so a
+ * second message can't slip in while the first is still being got ready
+ * (reading the page, waiting for the browser). */
+let turnPending = false;
+
+/** Whether Lexi is busy with a message: getting it ready or answering it. */
+function chatBusy() {
+  return turnPending || chatRunActive;
+}
+
+/** Runs one message, start to finish, unless Lexi is busy with another. */
+async function oneTurn(work) {
+  if (chatBusy()) return;
+  turnPending = true;
+  el.sendBtn.disabled = true;
+  try {
+    await work();
+  } finally {
+    turnPending = false;
+    el.sendBtn.disabled = sessionExpired;
+  }
+}
+
 /** Product-chat (account mode) conversation id, adopted from stream_start. */
 let productConversationId = 0;
 
-/** Agent-mode run handle from createAgentRun(). */
-let agentRun = null;
-/** The run's timeline in the message log (agent-activity.js). */
-let agentActivity = null;
-/** toolUseId of an in-flight ask_user the agent is parked on, if any. */
-let pendingAgentAsk = null;
 /** Quick action awaiting the user's question in the composer ("Screenshot &
  * ask" arms this; the next composer submit runs it). window.prompt() is not
  * usable here — Chrome disables blocking dialogs in extension side panels. */
@@ -250,7 +251,7 @@ function handlePortMessage(msg) {
     applySettings(incoming);
     // options.js broadcasts `hasApiKey` (never the raw key). If a key now
     // exists but this panel doesn't hold it yet, pull the real value via
-    // GET_SETTINGS so chat/agent can actually authenticate.
+    // GET_SETTINGS so chat can actually authenticate.
     if (incoming && incoming.hasApiKey && !settings.apiKey) {
       requestSettings().then((s) => applySettings(s.settings || s)).catch(() => {});
     }
@@ -271,25 +272,6 @@ function handlePortMessage(msg) {
         }
       })
       .catch(() => {});
-    return;
-  }
-
-  if (msg.type === MSG.CONFIRM_REQUIRED) {
-    renderConfirmCard(msg);
-    return;
-  }
-
-  if (msg.type === MSG.AGENT_STATUS) {
-    applyAgentStatus(msg);
-    return;
-  }
-
-  if (msg.type === MSG.AGENT_ACTING) {
-    // The SW sends this at run start with {cdp, control} to report whether it
-    // attached the debugger (trusted CDP input) or is on the synthetic-event
-    // fallback, and may also carry an intent string.
-    if (msg.control) setActingControl(msg.control);
-    setActingBar(true, msg.intent || el.actingIntent.textContent || 'Lexi is acting');
     return;
   }
 
@@ -335,10 +317,9 @@ function requestSignOut() {
 }
 
 /**
- * Executes a SEE_ONLY_TOOLS tool call (chat mode) through the same SW
- * EXEC_TOOL path agent mode uses. read_page/screenshot/scroll/find_element
- * all route to their non-CDP implementations in action-executor.js, so this
- * is safe to call unconditionally without a risk/confirm check.
+ * Executes one of own-key chat's read-only tool calls through the SW's
+ * EXEC_TOOL path. read_page and screenshot only look at the page, so
+ * the SW's policy gate lets them through without a confirmation.
  * @param {string} toolUseId - the Anthropic tool_use block's id.
  */
 function execTool(toolUseId, toolName, input, tabId) {
@@ -386,6 +367,20 @@ function refreshAuthUI() {
 
   // The re-auth banner is driven separately by the session-expiry flow.
   if (!sessionExpired && el.keyBanner) el.keyBanner.hidden = true;
+
+  refreshComposerUI();
+}
+
+/** The composer's hint and the browser-use offer follow who is signed in. */
+function refreshComposerUI() {
+  if (!pendingScreenshotAction) el.promptInput.placeholder = composerPlaceholder();
+  refreshBrowserEnableRow();
+}
+
+function composerPlaceholder() {
+  return lexiDrivesBrowser()
+    ? 'Ask about this page, or tell Lexi what to do in your browser…'
+    : 'Ask about this page, or type / for quick actions…';
 }
 
 function hideSigninScreen() {
@@ -477,7 +472,7 @@ function onAuthLost(expired) {
 }
 
 /**
- * A 401 from chat or Agent Mode does not by itself mean the session ended: a
+ * A 401 from chat does not by itself mean the session ended: a
  * route can refuse one request while the token is fine. The session endpoint
  * decides. When it says the token is dead the SW clears it and broadcasts
  * AUTH_CHANGED{expired}, which shows the re-auth banner (never a silent BYOK
@@ -613,16 +608,15 @@ async function refreshCurrentTab() {
 function adoptTab(tab) {
   if (!tab) return;
   const switched = !currentTab || tab.id !== currentTab.id;
-  if (switched && (agentRun || chatRunActive)) {
+  if (switched && chatRunActive) {
     tabSwitchPending = true;
     return;
   }
   if (switched) tabSwitchPending = false;
   currentTab = tab;
   renderContextChip();
-  // Re-register so the SW routes this tab's broadcasts (AGENT_STOP, …) here.
+  // Re-register so the SW knows which tab this panel's requests are about.
   if (switched) port?.postMessage({ type: MSG.PORT_HELLO, tabId: tab.id });
-  if (currentMode === 'agent' && !agentRun) refreshAgentEnableRow();
 }
 
 function applyTabSwitchAfterRun() {
@@ -667,14 +661,6 @@ el.contextToggle.addEventListener('click', () => {
     ? 'Reading this page'
     : 'Not reading';
 });
-
-function originOf(url) {
-  try {
-    return new URL(url).origin;
-  } catch (err) {
-    return url || '';
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Quick actions + slash menu
@@ -740,13 +726,6 @@ function allActions() {
 function runQuickAction(action) {
   clearScreenshotArm();
 
-  if (currentMode === 'agent') {
-    el.promptInput.value = `Please help with: ${action.label}.`;
-    autosizePromptInput();
-    el.promptInput.focus();
-    return;
-  }
-
   if (action.needs === 'screenshot') {
     armScreenshotAction(action);
     return;
@@ -769,10 +748,7 @@ function clearScreenshotArm() {
   if (!pendingScreenshotAction) return;
   pendingScreenshotAction = null;
   el.costHint.hidden = true;
-  el.promptInput.placeholder =
-    currentMode === 'agent'
-      ? 'Describe the task Lexi should do on this page…'
-      : 'Ask about this page, or type / for quick actions…';
+  el.promptInput.placeholder = composerPlaceholder();
 }
 
 /**
@@ -792,7 +768,11 @@ async function getPageSelection(tabId) {
   }
 }
 
-async function runTextQuickAction(action) {
+function runTextQuickAction(action) {
+  return oneTurn(() => runTextQuickActionTurn(action));
+}
+
+async function runTextQuickActionTurn(action) {
   if (!ensureReadyToSend()) return;
   renderer.appendUser(action.label);
 
@@ -814,7 +794,7 @@ async function runTextQuickAction(action) {
     // Account mode -> the instruction becomes a product-chat turn (the page
     // context is attached by runProductChat; the server owns tools/prompt).
     if (settings.authMode === 'account') {
-      await runProductChat(messageText);
+      await sendToLexiChat(messageText);
       return;
     }
 
@@ -827,7 +807,11 @@ async function runTextQuickAction(action) {
   }
 }
 
-async function runScreenshotAskAction(action, question) {
+function runScreenshotAskAction(action, question) {
+  return oneTurn(() => runScreenshotAskTurn(action, question));
+}
+
+async function runScreenshotAskTurn(action, question) {
   if (!ensureReadyToSend()) return;
   if (!question) return;
 
@@ -841,7 +825,7 @@ async function runScreenshotAskAction(action, question) {
 
     // Account mode -> attach the screenshot as an inline image on a product-chat turn.
     if (settings.authMode === 'account') {
-      await runProductChat(messageText, {
+      await sendToLexiChat(messageText, {
         inlineImages: [dataUrlToInlineImage(shot.dataUrl)],
         previewImage: shot.dataUrl,
       });
@@ -951,56 +935,13 @@ function autosizePromptInput() {
 }
 
 // ---------------------------------------------------------------------------
-// Mode toggle (Chat | Agent)
+// Browser use: Lexi chat working in a tab of this browser (browser bridge)
 // ---------------------------------------------------------------------------
 
-el.modeChatBtn.addEventListener('click', () => setMode('chat'));
-// Only wire the Agent tab in a build where Agent Mode exists. In the chat-only
-// lite build the button is also removed from the DOM in applyBuildFlags().
-if (AGENT_MODE_AVAILABLE) {
-  el.modeAgentBtn.addEventListener('click', () => setMode('agent'));
-}
-
-function setMode(mode) {
-  // In the chat-only lite build Agent Mode is not available — never switch to
-  // it even if some stray entry point tries to (defense-in-depth alongside the
-  // removed Agent tab and gated listener above).
-  if (mode === 'agent' && !AGENT_MODE_AVAILABLE) return;
-  currentMode = mode;
-  pendingScreenshotAction = null;
-  el.costHint.hidden = true;
-  el.modeChatBtn.setAttribute('aria-selected', String(mode === 'chat'));
-  el.modeAgentBtn.setAttribute('aria-selected', String(mode === 'agent'));
-  el.promptInput.placeholder =
-    mode === 'agent'
-      ? 'Describe the task Lexi should do on this page…'
-      : 'Ask about this page, or type / for quick actions…';
-
-  if (mode === 'agent') {
-    refreshAgentEnableRow();
-  } else {
-    el.agentEnableRow.hidden = true;
-  }
-}
-
-/** Why agent actions can't be offered on the current tab, or '' when the
- * enable button can work. Chrome hides a tab's url until Lexi has access to
- * it (a toolbar click on that tab, or a site Lexi was already given), so a
- * tab the panel followed to can have no url at all. */
-function agentEnableBlocker(tab) {
-  if (!tab || !tab.url) {
-    return 'Lexi can’t see this tab yet. Click the Lexi icon in Chrome’s toolbar while on this tab, then come back here.';
-  }
-  if (!/^https?:\/\//.test(originOf(tab.url))) {
-    return 'Agent actions only work on web pages (http or https).';
-  }
-  return '';
-}
-
-/** A signed-in user's agent task runs on Lexi chat, which drives a tab in
- * this browser through the browser bridge. */
-function agentOnChat() {
-  return AGENT_VIA_CHAT && settings.authMode === 'account' && !!settings.extensionToken;
+/** Lexi chat can use this browser for a signed-in user, in a build that has
+ * the browser bridge (the chat-only lite build does not). */
+function lexiDrivesBrowser() {
+  return AGENT_MODE_AVAILABLE && settings.authMode === 'account' && !!settings.extensionToken;
 }
 
 /** Whether the user lets Lexi chat use this browser: the switch is on and
@@ -1011,93 +952,62 @@ async function browserUseAllowed() {
   return chrome.permissions.contains(BRIDGE_HOST_ACCESS).catch(() => false);
 }
 
-const BROWSER_CONNECT_WAIT_MS = 10000;
+const BROWSER_CONNECT_WAIT_MS = 3000;
 
-/** Waits for the bridge to be connected to Lexi (it connects when the switch
- * goes on, and again after Chrome stopped an idle worker). Resolves '' once
- * connected, else why not. */
-async function browserConnected() {
+/** Before a send: if the user lets Lexi use this browser, gives the bridge a
+ * moment to be connected, so the turn is offered the browser. The first ask
+ * wakes the bridge: a stopped worker starts and connects, and one waiting out
+ * a reconnect delay tries again at once. Never holds a message back: without
+ * the browser Lexi still answers, and the panel says why it can't use it. */
+async function browserReady() {
+  if (!lexiDrivesBrowser() || !(await browserUseAllowed())) return;
   const deadline = Date.now() + BROWSER_CONNECT_WAIT_MS;
   let status = null;
+  let wake = true;
   for (;;) {
-    status = await chrome.runtime.sendMessage({ type: MSG.GET_BRIDGE_STATUS }).catch(() => null);
-    if (status && status.connected) return '';
+    status = await chrome.runtime.sendMessage({ type: MSG.GET_BRIDGE_STATUS, wake }).catch(() => null);
+    wake = false;
+    if (status && status.connected) return;
     if (Date.now() >= deadline) break;
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await new Promise((resolve) => setTimeout(resolve, 300));
   }
-  return (status && status.error) || 'Could not reach Lexi.';
+  renderer.appendSystemNote(`This answer can’t use your browser: ${(status && status.error) || 'Could not reach Lexi.'}`);
 }
 
-const ENABLE_ROW_SITE = {
-  text: 'Agent actions are off on this site.',
-  button: 'Enable agent actions on this site',
-};
-const ENABLE_ROW_BROWSER = {
-  text: 'Lexi does agent tasks in a tab of its own in this browser. Chrome asks you before it uses a new site or changes anything.',
-  button: 'Let Lexi use this browser',
-};
-
-async function refreshAgentEnableRow() {
-  if (agentOnChat()) {
-    el.agentEnableText.textContent = ENABLE_ROW_BROWSER.text;
-    el.agentEnableBtn.textContent = ENABLE_ROW_BROWSER.button;
-    el.agentEnableBtn.hidden = false;
-    el.agentEnableRow.hidden = await browserUseAllowed();
-    return;
-  }
-  el.agentEnableBtn.textContent = ENABLE_ROW_SITE.button;
-  if (!currentTab) return;
-  const blocker = agentEnableBlocker(currentTab);
-  const enabled = !blocker && (await isAgentEnabled(originOf(currentTab.url)));
-  el.agentEnableText.textContent = blocker || ENABLE_ROW_SITE.text;
-  el.agentEnableBtn.hidden = !!blocker;
-  el.agentEnableRow.hidden = enabled;
+/** A signed-in user's message to Lexi chat, once the browser is ready for it. */
+async function sendToLexiChat(text, opts) {
+  await browserReady();
+  await runProductChat(text, opts);
 }
 
-el.agentEnableBtn.addEventListener('click', async () => {
-  if (agentOnChat()) {
-    // Ask first, while the click's user gesture is still live. A remote run
-    // has no click to grant activeTab, so it needs host access to all sites;
-    // which sites Lexi may actually use is still asked site by site.
-    const granted = await chrome.permissions.request(BRIDGE_HOST_ACCESS).catch(() => false);
-    if (!granted) {
-      renderer.appendSystemNote('Lexi can’t do agent tasks yet: Chrome’s permission request was declined.');
-      return;
-    }
-    await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_ENABLED]: true });
-    el.agentEnableRow.hidden = true;
-    el.promptInput.focus();
+/** Offers browser use until the user turns it on or says not now. */
+async function refreshBrowserEnableRow() {
+  if (!lexiDrivesBrowser()) {
+    el.browserEnableRow.hidden = true;
     return;
   }
-  if (agentEnableBlocker(currentTab)) {
-    refreshAgentEnableRow();
-    return;
-  }
-  const origin = originOf(currentTab.url);
-  let granted = false;
-  try {
-    // Ask for the site only. "debugger" is granted at install: Chrome will
-    // not take it as an optional permission (it drops it from
-    // optional_permissions at load, and asking for it here threw "Only
-    // permissions specified in the manifest may be requested", so the click
-    // did nothing). The per-site gate is this grant plus agentEnabled.
-    granted = await chrome.permissions.request({
-      origins: [`${new URL(origin).origin}/*`],
-    });
-  } catch (err) {
-    console.warn('[lexi] agent permission request failed', err);
-    renderer.appendSystemNote(
-      `Chrome wouldn’t turn on agent actions here: ${(err && err.message) || String(err)}`,
-    );
-    return;
-  }
+  const data = await chrome.storage.local.get(STORAGE_KEYS.BROWSER_OFFER_DISMISSED);
+  el.browserEnableRow.hidden = !!data[STORAGE_KEYS.BROWSER_OFFER_DISMISSED] || (await browserUseAllowed());
+}
+
+el.browserEnableBtn.addEventListener('click', async () => {
+  // Ask first, while the click's user gesture is still live. Lexi works in a
+  // tab the user did not click on, so it needs host access to all sites;
+  // which sites it may actually use is still asked site by site.
+  const granted = await chrome.permissions.request(BRIDGE_HOST_ACCESS).catch(() => false);
   if (!granted) {
-    renderer.appendSystemNote('Agent actions stay off on this site: Chrome’s permission request was declined.');
+    renderer.appendSystemNote('Lexi can’t use this browser yet: Chrome’s permission request was declined.');
     return;
   }
-  await grantSite(origin, { agentEnabled: true });
-  el.agentEnableRow.hidden = true;
-  // Back to the task the user was writing (or had tried to send).
+  await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_ENABLED]: true });
+  el.browserEnableRow.hidden = true;
+  el.promptInput.focus();
+});
+
+el.browserEnableLater.addEventListener('click', async () => {
+  await chrome.storage.local.set({ [STORAGE_KEYS.BROWSER_OFFER_DISMISSED]: true });
+  el.browserEnableRow.hidden = true;
+  renderer.appendSystemNote('You can let Lexi use this browser later, in Lexi’s settings.');
   el.promptInput.focus();
 });
 
@@ -1109,33 +1019,21 @@ el.composer.addEventListener('submit', (e) => {
   e.preventDefault();
   const text = el.promptInput.value.trim();
   if (!text) return;
+  // One message at a time: while Lexi is busy the text stays in the box.
+  if (chatBusy()) return;
   el.promptInput.value = '';
   autosizePromptInput();
   closeSlashMenu();
 
-  // If the agent parked on an ask_user, this submit is the human's answer —
-  // feed it back into the loop rather than starting a new task.
-  if (pendingAgentAsk && agentRun) {
-    renderer.appendUser(text);
-    agentRun.provideAnswer(pendingAgentAsk, text);
-    pendingAgentAsk = null;
-    el.promptInput.placeholder = 'Describe the task Lexi should do on this page…';
-    return;
-  }
-
   // An armed "Screenshot & ask": this submit carries the user's question.
-  if (currentMode === 'chat' && pendingScreenshotAction) {
+  if (pendingScreenshotAction) {
     const action = pendingScreenshotAction;
     clearScreenshotArm();
     runScreenshotAskAction(action, text);
     return;
   }
 
-  if (currentMode === 'agent') {
-    handleAgentSend(text);
-  } else {
-    handleChatSend(text);
-  }
+  handleChatSend(text);
 });
 
 el.promptInput.addEventListener('keydown', (e) => {
@@ -1169,16 +1067,20 @@ function ensureReadyToSend() {
   return true;
 }
 
-async function handleChatSend(text) {
+function handleChatSend(text) {
+  return oneTurn(() => chatSendTurn(text));
+}
+
+async function chatSendTurn(text) {
   if (!ensureReadyToSend()) {
     restoreDraft(text);
     return;
   }
   renderer.appendUser(text);
-  // Account mode -> the real product chat pipeline (/llm/chat). BYOK escape
-  // hatch -> the local Anthropic see-only tool loop (unchanged).
+  // Account mode -> Lexi chat (/llm/chat), which also drives the browser. BYOK
+  // escape hatch -> the local Anthropic see-only tool loop.
   if (settings.authMode === 'account') {
-    await runProductChat(text);
+    await sendToLexiChat(text);
     return;
   }
   try {
@@ -1200,10 +1102,9 @@ function buildContentBlocks(text, pageData) {
 }
 
 // ---------------------------------------------------------------------------
-// Chat mode: local SEE_ONLY_TOOLS tool loop against the Anthropic client
+// Own-key chat: local read-only tool loop against the Anthropic client
 // ---------------------------------------------------------------------------
 
-const CHAT_TOOLS = TOOLS.filter((t) => SEE_ONLY_TOOLS.includes(t.name));
 const MAX_CHAT_TOOL_STEPS = 6;
 
 async function runChatCompletion(userContentBlocks, opts = {}) {
@@ -1238,7 +1139,7 @@ async function runChatCompletion(userContentBlocks, opts = {}) {
           model: settings.model || DEFAULT_MODEL,
           system: buildChatSystem({ jurisdictionNeutral: true }),
           messages: chatConversation,
-          tools: CHAT_TOOLS,
+          tools: TOOLS,
           maxTokens: LIMITS.MAX_TOKENS_STEP,
           signal: chatAbortController.signal,
         })) {
@@ -1340,22 +1241,6 @@ function safeParseJson(json) {
   }
 }
 
-/** Friendly text for a serialized agent-loop error {type, message, status}. */
-function describeAgentError(err) {
-  if (!err) return '';
-  const type = err.type || '';
-  if (type === 'SessionExpiredError') return 'Your Lexi session ended — sign in again.';
-  if (type === 'AuthError') return 'Your API key was rejected. Check it in Settings.';
-  if (type === 'ForbiddenError') return 'Your API key lacks access to this model. Try another model in Settings.';
-  if (type === 'RateLimitError') return 'Rate limited by Anthropic — please wait a moment and try again.';
-  if (type === 'OverloadedError') return 'Anthropic is currently overloaded — please try again shortly.';
-  if (type === 'UnavailableError') return `Agent mode is unavailable right now: ${err.message || 'the server can’t run it'}`;
-  if (type === 'MaxFailuresReachedError' || type === 'MaxStepsReachedError' || type === 'RefusedByPolicy') {
-    return err.message || 'Lexi stopped this task.';
-  }
-  return err.message || 'Something went wrong during the task.';
-}
-
 function describeError(err) {
   const name = err?.name || '';
   if (name === 'AuthError') return 'Your API key was rejected. Check it in Settings.';
@@ -1372,7 +1257,7 @@ function describeError(err) {
 }
 
 // ---------------------------------------------------------------------------
-// Chat mode (account): the real product pipeline (/llm/chat, v2 block-SSE)
+// Lexi chat (account): the real product pipeline (/llm/chat, v2 block-SSE)
 // ---------------------------------------------------------------------------
 
 /** Captures the current page as a <page_context> payload for product chat. */
@@ -1454,12 +1339,6 @@ async function runProductChat(userMessage, opts = {}) {
       case 'banner':
         handle.showBanner(evt.message);
         break;
-      case 'follow_ups':
-        renderer.appendFollowUps(evt.questions, (q) => {
-          renderer.appendUser(q);
-          runProductChat(q);
-        });
-        break;
       case 'complete':
         handle.finalize();
         break;
@@ -1494,7 +1373,7 @@ async function runProductChat(userMessage, opts = {}) {
     // A Stop that lands between reads ends the stream quietly rather than
     // with an AbortError; say so either way.
     if (chatAbortController.signal.aborted) {
-      if (opts.agent) cancelProductTurn();
+      cancelProductTurn();
       renderer.appendSystemNote('Stopped.');
     }
   } catch (err) {
@@ -1502,7 +1381,7 @@ async function runProductChat(userMessage, opts = {}) {
     if (err && err.name === 'AuthError') {
       handleRefusedRequest('Lexi’s chat service turned this message down.');
     } else if (err && err.name === 'AbortError') {
-      if (opts.agent) cancelProductTurn();
+      cancelProductTurn();
       renderer.appendSystemNote('Stopped.');
     } else {
       renderer.appendSystemNote(describeError(err));
@@ -1533,254 +1412,6 @@ function artifactDeepLink() {
   return `${appOrigin}/chat/${productConversationId}`;
 }
 
-// ---------------------------------------------------------------------------
-// Agent mode: delegate to agent-loop.js, render its events
-// ---------------------------------------------------------------------------
-
-/** Auth descriptor for Agent Mode's transport (proxy in account mode, direct
- * Anthropic in the BYOK escape hatch). */
-function agentAuthDescriptor() {
-  if (settings.authMode === 'account' && settings.extensionToken) {
-    return { mode: 'account', token: settings.extensionToken, baseUrl: channelConfig.api_base };
-  }
-  return { mode: 'byok', apiKey: settings.apiKey };
-}
-
-/** The task as Lexi chat gets it: the user's words, then where to do it. The
- * open page's address goes along only while the user shares the page. */
-function agentTaskMessage(task) {
-  const url = includePageContext && currentTab && /^https?:\/\//.test(currentTab.url || '') ? currentTab.url : '';
-  return `${task}\n\nDo this in my browser${url ? `, starting from the page I have open: ${url}` : ''}.`;
-}
-
-/** Agent Mode for a signed-in user: the task goes to Lexi chat, whose agent
- * works in a tab of this browser through the bridge. */
-async function handleAgentSendOnChat(task) {
-  if (chatRunActive) {
-    restoreDraft(task);
-    return;
-  }
-  if (!(await browserUseAllowed())) {
-    // Nothing was sent: keep the task in the box and point at the switch.
-    restoreDraft(task);
-    await refreshAgentEnableRow();
-    el.agentEnableBtn.focus();
-    return;
-  }
-  el.sendBtn.disabled = true;
-  const problem = await browserConnected();
-  el.sendBtn.disabled = sessionExpired;
-  if (problem) {
-    restoreDraft(task);
-    renderer.appendSystemNote(`Lexi couldn’t connect to this browser: ${problem} Try again in a moment.`);
-    return;
-  }
-  renderer.appendUser(task);
-  await runProductChat(agentTaskMessage(task), { agent: true });
-}
-
-async function handleAgentSend(task) {
-  if (!ensureReadyToSend()) {
-    restoreDraft(task);
-    return;
-  }
-  if (agentOnChat()) {
-    await handleAgentSendOnChat(task);
-    return;
-  }
-  const origin = originOf(currentTab.url);
-  const enabled = await isAgentEnabled(origin);
-  if (!enabled) {
-    // Nothing was sent: keep the task in the box and point at the switch.
-    restoreDraft(task);
-    await refreshAgentEnableRow();
-    el.agentEnableRow.hidden = false;
-    if (!el.agentEnableBtn.hidden) el.agentEnableBtn.focus();
-    return;
-  }
-
-  renderer.appendUser(task);
-  agentActivity = createAgentActivity(el.messages);
-  clearTimeout(actingBarHideTimer);
-  actingBarHideTimer = null;
-  el.actingBar.classList.remove('lexi-acting-done');
-  setActingControl(null); // reset; the SW reports trusted/fallback on AGENT_ACTING
-  setActingBar(true, 'Lexi is starting…');
-
-  agentRun = createAgentRun({
-    port,
-    tabId: currentTab.id,
-    task,
-    model: settings.model || DEFAULT_MODEL,
-    approvalMode: settings.approvalMode || 'manual',
-    auth: agentAuthDescriptor(),
-    onEvent: handleAgentEvent,
-  });
-  agentRun.start();
-}
-
-function handleAgentEvent(event) {
-  if (!event || !event.type) return;
-
-  switch (event.type) {
-    case 'text':
-      activity().text(event.delta);
-      break;
-
-    case 'thinking':
-      activity().thought(event.text);
-      break;
-
-    // agent-loop.js emits 'tool_intent' (underscore) with {name, id, input?, target?}.
-    case 'tool_intent':
-      setActingBar(true, intentTextFor(event));
-      activity().toolIntent(event);
-      break;
-
-    case 'tool_result':
-      activity().toolResult(event);
-      break;
-
-    case 'status':
-      if ((event.status || event.state) === 'thinking') activity().thinking();
-      applyAgentStatus(event);
-      break;
-
-    // agent-loop.js emits {type:'tokensSaved', tokens, total}.
-    case 'tokensSaved':
-      activity().addTokensSaved(event.tokens || 0);
-      break;
-
-    case 'confirm':
-      activity().toolWaiting(event.toolUseId, 'Waiting for your approval…');
-      renderConfirmCard(event);
-      break;
-
-    case 'ask_user':
-      renderAskUser(event);
-      break;
-
-    case 'sw_event':
-      // Passthrough of an unsolicited AGENT_STATUS/AGENT_ACTING from the SW.
-      break;
-
-    default:
-      break;
-  }
-}
-
-/** The current run's timeline; events that outlive their run start a new one. */
-function activity() {
-  if (!agentActivity) agentActivity = createAgentActivity(el.messages);
-  return agentActivity;
-}
-
-/** Human-readable acting-bar text for a tool_intent event from agent-loop. */
-function intentTextFor(event) {
-  const INTENTS = {
-    read_page: 'Reading the page…',
-    screenshot: 'Taking a screenshot…',
-    click: 'Clicking…',
-    type_text: 'Typing…',
-    select_option: 'Choosing an option…',
-    press_key: 'Pressing a key…',
-    scroll: 'Scrolling…',
-    navigate: 'Navigating…',
-    go_back: 'Going back…',
-    find_element: 'Locating an element…',
-    find_text: 'Searching the page…',
-    wait_for: 'Waiting for the page…',
-    ask_user: 'Waiting for you…',
-    finish: 'Finishing up…',
-  };
-  return INTENTS[event.name] || 'Lexi is acting';
-}
-
-function applyAgentStatus(event) {
-  const status = event.status || event.state;
-  if (status === 'thinking') {
-    // The run is still live while the model works out its next step, so the
-    // bar (and its Stop) stays up.
-    setActingBar(true, 'Thinking…');
-  } else if (status === 'acting' || status === 'awaiting_confirm') {
-    setActingBar(true, event.intent || 'Lexi is acting');
-  } else if (status === 'done' || status === 'stopped' || status === 'error') {
-    finishAgentRun(status, event);
-  }
-}
-
-function finishAgentRun(status, event) {
-  if (agentActivity) {
-    agentActivity.finish(status, { injectionFlagged: !!(event && event.injectionFlagged) });
-    agentActivity = null;
-  }
-  if (status === 'error') {
-    // agent-loop.js emits errors as {status:'error', error:{type, message}}.
-    const errMsg = (event && event.error && event.error.message) || (event && event.message);
-    if (event && event.error && event.error.type === 'SessionExpiredError') {
-      handleRefusedRequest('Lexi’s agent service turned this task down.');
-    } else if (errMsg) {
-      renderer.appendSystemNote(describeAgentError(event.error) || errMsg);
-    }
-  }
-
-  el.actingBar.classList.add('lexi-acting-done');
-  el.actingIntent.textContent = status === 'error' ? 'Lexi hit an error' : 'Done';
-  setActingControl(null);
-  actingBarHideTimer = setTimeout(() => {
-    actingBarHideTimer = null;
-    el.actingBar.hidden = true;
-    el.actingBar.classList.remove('lexi-acting-done');
-  }, 1500);
-
-  agentRun = null;
-  if (pendingAgentAsk) {
-    pendingAgentAsk = null;
-    el.promptInput.placeholder = 'Describe the task Lexi should do on this page…';
-  }
-  applyTabSwitchAfterRun();
-}
-
-// Pending hide of the last run's "Done" bar; a new run cancels it.
-let actingBarHideTimer = null;
-
-function setActingBar(visible, intentText) {
-  el.actingBar.hidden = !visible;
-  if (intentText) el.actingIntent.textContent = intentText;
-  // The control badge lives inside the bar; re-render it whenever the bar shows
-  // so the trusted/fallback state persists across the run's thinking↔acting
-  // toggles (it is only reset to null when the whole run ends).
-  if (visible) renderControlBadge();
-}
-
-// The SW-reported control mode for the CURRENT run: 'trusted' (chrome.debugger
-// attached — real trusted input, like Claude for Chrome) or 'fallback'
-// (synthetic DOM events). Persists for the whole run; cleared at run end.
-let agentControlMode = null;
-
-function setActingControl(control) {
-  agentControlMode = control || null;
-  renderControlBadge();
-}
-
-function renderControlBadge() {
-  const badge = el.actingControl;
-  if (!badge) return;
-  if (!agentControlMode) {
-    badge.hidden = true;
-    badge.textContent = '';
-    badge.classList.remove('lexi-control-fallback');
-    return;
-  }
-  const trusted = agentControlMode === 'trusted';
-  badge.hidden = false;
-  badge.textContent = trusted ? 'Controlling tab' : 'Compatibility mode';
-  badge.title = trusted
-    ? 'Driving this tab with trusted native input events via chrome.debugger.'
-    : 'Debugger not attached — using synthetic DOM events (compatibility fallback).';
-  badge.classList.toggle('lexi-control-fallback', !trusted);
-}
-
 /** While a chat answer streams, the composer's Send button becomes Stop. */
 function showChatStop(running) {
   el.sendBtn.hidden = running;
@@ -1789,112 +1420,14 @@ function showChatStop(running) {
 
 el.chatStopBtn.addEventListener('click', () => chatAbortController?.abort());
 
-el.stopBtn.addEventListener('click', () => {
-  // The bar's Stop ends the agent run. A chat answer streaming alongside it
-  // has its own Stop in the composer, so it is left alone.
-  if (agentRun) agentRun.stop();
-  else chatAbortController?.abort();
-  setActingBar(false);
-});
-
-// ---------------------------------------------------------------------------
-// Confirmation card (risky agent actions)
-// ---------------------------------------------------------------------------
-
-function renderConfirmCard(event) {
-  const fragment = el.confirmTemplate.content.cloneNode(true);
-  const card = fragment.querySelector('.lexi-confirm-card');
-  const desc = fragment.querySelector('#confirm-desc');
-  const remember = fragment.querySelector('#confirm-remember');
-  const approveBtn = fragment.querySelector('#confirm-approve');
-  const denyBtn = fragment.querySelector('#confirm-deny');
-
-  desc.textContent = describeAction(event);
-
-  const respond = (approved) => {
-    card.remove();
-    const remembered = Boolean(remember.checked);
-    if (typeof event.respond === 'function') {
-      // A caller that supplied its own responder (defensive contract).
-      event.respond({ approved, remember: remembered });
-    } else if (agentRun && typeof agentRun.resolveConfirm === 'function') {
-      // Agent mode: the parked loop unblocks IN-PROCESS via resolveConfirm().
-      // agent-loop separately fire-and-forgets a CONFIRM_RESPONSE Port message
-      // to persist an "always allow" grant, so we must NOT also post one here
-      // (and a Port CONFIRM_RESPONSE alone would never unblock the loop).
-      agentRun.resolveConfirm(event.toolUseId, approved, { always: remembered });
-    } else {
-      // Fallback: a SW-driven CONFIRM_REQUIRED (no active local run).
-      port?.postMessage({
-        type: MSG.CONFIRM_RESPONSE,
-        tabId: currentTab && currentTab.id,
-        toolUseId: event.toolUseId,
-        approved,
-        alwaysAllow: remembered,
-        actionClass: event.actionClass || null,
-        origin: event.origin || (currentTab && originOf(currentTab.url)) || null,
-      });
-    }
-  };
-
-  approveBtn.addEventListener('click', () => respond(true));
-  denyBtn.addEventListener('click', () => respond(false));
-
-  el.messages.appendChild(fragment);
-  el.messages.scrollTop = el.messages.scrollHeight;
-}
-
-const CONFIRM_VERBS = {
-  SUBMIT: 'submit this form',
-  NAVIGATE_NEW_DOMAIN: 'navigate to a new site',
-  PAY: 'make a payment',
-  SEND_MESSAGE: 'send a message',
-  UPLOAD: 'upload a file',
-  DOWNLOAD: 'download a file',
-  DELETE: 'delete something',
-  CLICK: 'click an element',
-  TYPE: 'type into a field',
-};
-
-function describeAction(event) {
-  if (event.description) return event.description;
-  const verb = CONFIRM_VERBS[event.actionClass] || `run ${event.name || event.toolName || 'an action'}`;
-  const reason = event.reason ? ` — ${event.reason}` : '';
-  const where = (currentTab && currentTab.title) || 'this page';
-  return `${verb} on ${where}${reason}`;
-}
-
-function renderAskUser(event) {
-  pendingAgentAsk = event.toolUseId;
-  renderer.appendSystemNote(`Lexi needs your input: ${event.question || 'Please clarify how to proceed.'}`);
-  setActingBar(true, 'Waiting for you…');
-  el.promptInput.placeholder = 'Type your answer to Lexi…';
-  el.promptInput.focus();
-}
-
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
 
-/**
- * Chat-only lite build: physically remove the Agent tab from the DOM and hide
- * the (now single-option) mode toggle, so there is no agent-mode entry point in
- * the panel at all. No-op in the full build (AGENT_MODE_AVAILABLE === true), so
- * the full panel is byte-for-byte unchanged.
- */
-function applyBuildFlags() {
-  if (AGENT_MODE_AVAILABLE) return;
-  el.modeAgentBtn?.remove();
-  if (el.modeToggle) el.modeToggle.hidden = true;
-  if (el.agentEnableRow) el.agentEnableRow.hidden = true;
-}
-
 async function boot() {
-  applyBuildFlags();
   connectPort();
   populateModelPicker();
   renderQuickActions();
-  setMode('chat');
 
   // Resolve the active backend channel cache-first (never blocks on the
   // network): use the cached value now, and kick a refresh so a server-side
@@ -1921,10 +1454,8 @@ async function boot() {
   currentTab = resolvedTab;
   renderContextChip();
 
-  // Register this panel's target tab with the SW so it can route tab-scoped
-  // broadcasts (e.g. the debugger-infobar Cancel / DevTools takeover surfacing
-  // as AGENT_STOP, or an onDetach) back to this specific panel. Must be the
-  // first substantive Port message per the SW's Port contract.
+  // Register this panel's target tab with the SW. Must be the first
+  // substantive Port message per the SW's Port contract.
   if (currentTab && currentTab.id !== undefined) {
     port?.postMessage({ type: MSG.PORT_HELLO, tabId: currentTab.id });
   }
@@ -1935,13 +1466,16 @@ async function boot() {
 // side channel flip. The background SW's periodic refresh (or any trusted
 // context's refresh) writes the new config to chrome.storage.local, which
 // fires this listener — without it, a panel left open across a flip would keep
-// POSTing chat/agent traffic (with the user's real bearer token) to the OLD
+// POSTing chat traffic (with the user's real bearer token) to the OLD
 // backend until manually closed. Re-resolve via getActiveConfig() so the value
 // is re-validated against the baked allowlist (never trust raw storage) before
-// runProductChat/agentAuthDescriptor/artifactDeepLink read it on the next turn.
+// runProductChat/artifactDeepLink read it on the next turn.
 if (chrome.storage && chrome.storage.onChanged) {
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !changes[LEXI_CHANNEL_CONFIG]) return;
+    if (area !== 'local') return;
+    // The browser-use switch also lives in Lexi's settings page.
+    if (changes[STORAGE_KEYS.BRIDGE_ENABLED]) refreshBrowserEnableRow();
+    if (!changes[LEXI_CHANNEL_CONFIG]) return;
     getActiveConfig()
       .then((cfg) => {
         if (cfg) channelConfig = cfg;

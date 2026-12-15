@@ -290,31 +290,7 @@ export function createRenderer(containerEl) {
     containerEl.scrollTop = containerEl.scrollHeight;
   }
 
-  /**
-   * Renders product-chat follow-up suggestion chips below the log (reuses the
-   * quick-action chip styling). `onPick(question)` fires on click.
-   * @param {string[]} questions
-   * @param {(q:string)=>void} onPick
-   */
-  function appendFollowUps(questions, onPick) {
-    if (!Array.isArray(questions) || !questions.length) return null;
-    const wrap = document.createElement('div');
-    wrap.className = 'lexi-follow-ups';
-    for (const q of questions) {
-      if (!q) continue;
-      const chip = document.createElement('button');
-      chip.type = 'button';
-      chip.className = 'lexi-chip lexi-follow-up-chip';
-      chip.textContent = q;
-      chip.addEventListener('click', () => onPick && onPick(q));
-      wrap.appendChild(chip);
-    }
-    containerEl.appendChild(wrap);
-    scrollToBottom();
-    return wrap;
-  }
-
-  return { appendUser, startAssistant, appendSystemNote, appendFollowUps };
+  return { appendUser, startAssistant, appendSystemNote };
 }
 
 /**

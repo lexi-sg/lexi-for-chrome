@@ -12,10 +12,10 @@
 //      Store's fast automated-review lane.
 //
 //   2. src/config.js: the single line `export const AGENT_MODE_AVAILABLE = true;`
-//      is rewritten to `= false;`. Every agent-mode entry point in the product
-//      (the side-panel Agent tab, the options agent settings, the
-//      REQUEST_AGENT_PERMISSION handler) gates on this constant, so the staged
-//      copy has no reachable Agent Mode surface at all.
+//      is rewritten to `= false;`. Every way Lexi can act in the browser (the
+//      panel's "Let Lexi use this browser" offer, the options switch, the
+//      browser bridge) gates on this constant, so the staged copy cannot act
+//      on a page at all.
 //
 // WHY WE DO NOT STRIP THE AGENT-ONLY MODULES
 // ------------------------------------------

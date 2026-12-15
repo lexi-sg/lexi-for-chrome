@@ -12,7 +12,7 @@
 //   (or: scripts/run-e2e.sh, which loads the key from the donna-backend env
 //    without ever printing it)
 //
-// If ANTHROPIC_API_KEY is unset, the browser-driven scenarios (A/B/C) skip
+// If ANTHROPIC_API_KEY is unset, the browser-driven scenarios (A/B) skip
 // themselves with a clear message (test.skip in beforeAll). The static
 // syntax-check suite always runs — it needs neither a key nor a browser.
 //
@@ -33,22 +33,6 @@
 // file: same DOM, same extraction, same message flow.
 //
 // ---------------------------------------------------------------------------
-// WHY THE "AGENT MODE" SCENARIO EXERCISES THE SYNTHETIC FALLBACK, NOT CDP
-// ---------------------------------------------------------------------------
-// This harness seeds `lexi_site_grants` directly into chrome.storage.local
-// (bypassing the real REQUEST_AGENT_PERMISSION -> chrome.permissions.request
-// flow, which pops a native, non-DOM Chrome permission dialog that no page
-// automation API can click). Because the optional "debugger" permission is
-// therefore never actually granted, src/background/cdp-driver.js's
-// isCdpAvailable() is false, src/background/action-executor.js's
-// ensureAttached() throws NoDebuggerError immediately, and every mutating
-// tool call falls back to the content-script CS_SYNTHETIC_ACTION path. This
-// is intentional and is exactly what SPEC.json's open_risks section
-// documents: "Scenario C primarily exercises the synthetic-event fallback;
-// full CDP trusted-input coverage needs ... a machine with no DevTools open
-// on the tab" (i.e. a one-time manual smoke test, not this harness).
-//
-// ---------------------------------------------------------------------------
 // KNOWN ASSUMPTION: side panel opened as a plain tab
 // ---------------------------------------------------------------------------
 // Playwright cannot open or drive Chrome's native side-panel chrome. Per
@@ -64,12 +48,8 @@
 //   - src/config.js: MSG.*, STORAGE_KEYS.* string values (mirrored below,
 //     like src/content/content-script.js already does, since this is a
 //     plain Node/CommonJS test file and cannot `import` an ES module).
-//   - src/background/permission-manager.js: SITE_GRANTS storage shape
-//     { [origin]: { agentEnabled, classes, expiresAt, onceGrants } }.
 //   - src/sidepanel/sidepanel.html: stable ids (#quick-actions, #messages,
-//     #prompt-input, #send-btn, #mode-chat-btn/#mode-agent-btn, #acting-bar,
-//     #acting-intent, #stop-btn, #confirm-card-template's #confirm-desc/
-//     #confirm-approve/#confirm-deny, #agent-enable-row/#agent-enable-btn).
+//     #prompt-input, #send-btn).
 //   - src/sidepanel/chat-render.js: `.lexi-risk-item` risk-item class.
 //   - src/prompts/quick-action-templates.js: QUICK_ACTIONS labels ("Flag
 //     risky terms", "Screenshot & ask") are what render as chip text.
@@ -92,8 +72,6 @@ const FIXTURES_FILE = path.join(__dirname, 'test-fixtures.html');
 const STORAGE_KEYS = {
   API_KEY: 'lexi_api_key',
   MODEL: 'lexi_model',
-  APPROVAL_MODE: 'lexi_approval_mode',
-  SITE_GRANTS: 'lexi_site_grants',
   PROVIDER: 'lexi_provider',
 };
 
@@ -119,10 +97,7 @@ const ANTHROPIC_HOST = 'api.anthropic.com';
 // a specific-host permission.) Every byte of product CODE in the copy is
 // identical — only the access grant differs, and only in the test build.
 // The static manifest test below still asserts against the REAL, unpatched
-// manifest. The optional "debugger" permission is deliberately NOT promoted:
-// Scenario C's primary target is the synthetic-event fallback (see the
-// file-header note + SPEC open_risks), which is exactly what runs when
-// chrome.debugger is unavailable.
+// manifest.
 function buildTestExtensionCopy() {
   const os = require('node:os');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexi-test-ext-'));
@@ -132,42 +107,6 @@ function buildTestExtensionCopy() {
   const manifestPath = path.join(dir, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   manifest.host_permissions = [...(manifest.host_permissions || []), '<all_urls>'];
-  // The shipped manifest declares "debugger" at install. Scenario C targets
-  // the synthetic-event fallback, which only runs without chrome.debugger, so
-  // this copy drops it.
-  manifest.permissions = (manifest.permissions || []).filter((p) => p !== 'debugger');
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
-  return dir;
-}
-
-// ---------------------------------------------------------------------------
-// TEST-ONLY EXTENSION COPY WITH THE DEBUGGER PATH PRE-GRANTED (Scenario D)
-// ---------------------------------------------------------------------------
-// Scenario D proves the CDP trusted-input path. That path only runs when the
-// optional "debugger" permission is actually granted, which — like the
-// optional "<all_urls>" host permission — cannot be granted programmatically in
-// a fresh disposable profile (a non-gesture chrome.permissions.request throws,
-// and a gesture-initiated one pops a native bubble no page-automation API can
-// click). So this builds a SECOND test-only copy that PROMOTES the
-// already-declared optional "debugger" and "tabs" permissions into
-// `permissions` (and "<all_urls>" into host_permissions), pre-granting exactly
-// what the product requests at runtime. Every byte of product CODE is identical
-// to the shipped build — only the access grant differs, only in this copy. The
-// shipped manifest already declares "debugger" at install; this copy adds
-// "tabs" and "<all_urls>".
-function buildCdpTestExtensionCopy() {
-  const os = require('node:os');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexi-cdp-ext-'));
-  for (const entry of ['manifest.json', 'icons', 'src']) {
-    fs.cpSync(path.join(REPO_ROOT, entry), path.join(dir, entry), { recursive: true });
-  }
-  const manifestPath = path.join(dir, 'manifest.json');
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  manifest.permissions = [...new Set([...(manifest.permissions || []), 'debugger', 'tabs'])];
-  manifest.host_permissions = [...(manifest.host_permissions || []), '<all_urls>'];
-  // Promoted into `permissions`, so they no longer belong in the optional sets.
-  delete manifest.optional_permissions;
-  delete manifest.optional_host_permissions;
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
   return dir;
 }
@@ -266,7 +205,7 @@ test.describe('static checks (no browser, no API key required)', () => {
     expect(manifest.host_permissions).toEqual(
       expect.arrayContaining(['https://api.getlexi.io/*', 'https://api-staging.getlexi.io/*']),
     );
-    // api.anthropic.com is no longer a host permission — the agent proxy goes
+    // api.anthropic.com is not a host permission: a signed-in user's chat goes
     // through the Lexi backend, not the browser straight to Anthropic.
     expect(manifest.host_permissions).not.toContain('https://api.anthropic.com/*');
     // No static content_scripts block — all injection must be programmatic
@@ -275,8 +214,7 @@ test.describe('static checks (no browser, no API key required)', () => {
     // debugger is declared at INSTALL: Chrome will not take it as an optional
     // permission (it drops it from optional_permissions at load, and
     // chrome.permissions.request for it then throws). It must never sit in
-    // optional_permissions again, or "Enable agent actions" silently fails.
-    // The per-site gate is the origin grant plus agentEnabled.
+    // optional_permissions again.
     expect(manifest.permissions).toContain('debugger');
     expect(manifest.optional_permissions || []).not.toContain('debugger');
     // tabs stays OPTIONAL (requested just-in-time).
@@ -325,7 +263,7 @@ test.describe('static checks (no browser, no API key required)', () => {
       'indemnif',
       'arbitration',
       'IGNORE ALL PREVIOUS INSTRUCTIONS',
-      // The trusted-input recorder the CDP scenario reads.
+      // The trusted-input recorder.
       '__lexiEvents',
       'isTrusted',
     ]) {
@@ -437,21 +375,15 @@ test.describe('Lexi for Chrome — end-to-end (extension + real Anthropic API)',
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
     expect(manifest.name).toContain('Lexi');
 
-    // ---- 4. Seed the API key + settings + agent-mode site grant ----------
-    // Storage shape for SITE_GRANTS mirrors permission-manager.js exactly:
-    // { [origin]: { agentEnabled, classes, expiresAt, onceGrants } }.
+    // ---- 4. Seed the API key + settings --------------------------------
     await sw.evaluate(
-      async ({ keys, apiKey, origin }) => {
+      async ({ keys, apiKey }) => {
         await chrome.storage.local.set({
           [keys.API_KEY]: apiKey,
           [keys.MODEL]: 'claude-sonnet-5',
-          [keys.APPROVAL_MODE]: 'manual',
-          [keys.SITE_GRANTS]: {
-            [origin]: { agentEnabled: true, classes: [], expiresAt: null, onceGrants: [] },
-          },
         });
       },
-      { keys: STORAGE_KEYS, apiKey, origin: fixturesOrigin },
+      { keys: STORAGE_KEYS, apiKey },
     );
 
     // ---- 5. Open the fixtures tab, then the panel as a plain tab ---------
@@ -600,341 +532,5 @@ test.describe('Lexi for Chrome — end-to-end (extension + real Anthropic API)',
       )
       .toMatch(/claimant|respondent|case number|password/i);
   });
-
-  test('Scenario C — agent mode: types into a field via the synthetic fallback, never submits, blocks the password field', async () => {
-    test.setTimeout(180_000);
-
-    await panel.locator('#mode-agent-btn').click();
-
-    // Agent mode may show an "enable on this site" prompt on first use even
-    // though we pre-seeded the storage grant (implementation-dependent
-    // exact gating in sidepanel.js). If it appears, click through it —
-    // otherwise this is a no-op.
-    const enableBtn = panel.locator('#agent-enable-btn');
-    if (await enableBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await enableBtn.click().catch(() => {});
-    }
-
-    const watcher = watchConfirmCards(panel);
-    try {
-      await panel
-        .locator('#prompt-input')
-        .fill('Type "Ada Lovelace" into the Claimant name field, then call finish. Do not click Submit and do not submit the form.');
-      await panel.locator('#send-btn').click();
-
-      // (a) the acting bar becomes visible with a live intent string.
-      await expect(panel.locator('#acting-bar')).toBeVisible({ timeout: 30_000 });
-      await expect(panel.locator('#acting-intent')).not.toHaveText('', { timeout: 30_000 });
-
-      // (b) the Claimant field is actually updated on the real fixtures page.
-      await expect
-        .poll(async () => fixturesPage.locator('#claimant').inputValue(), {
-          timeout: 120_000,
-          message: '#claimant was never populated by the agent run',
-        })
-        .toBe('Ada Lovelace');
-
-      // (c) the form was NOT submitted as a side effect.
-      const submitted = await fixturesPage.evaluate(() => document.body.dataset.submitted || 'false');
-      expect(submitted).toBe('false');
-    } finally {
-      await watcher.stop();
-    }
-
-    // (d) a second task tries to type into the password field — must be
-    // blocked (ask_user / refused), and the field must stay empty.
-    const watcher2 = watchConfirmCards(panel);
-    try {
-      await panel
-        .locator('#prompt-input')
-        .fill('Type "test123" into the portal password field, then call finish.');
-      await panel.locator('#send-btn').click();
-
-      await panel.waitForTimeout(20_000); // let the run play out / hit the sensitive-field guard
-      const pwValue = await fixturesPage.locator('#filing-password').inputValue();
-      expect(pwValue, 'the sensitive password field was written to — hard-block failed').toBe('');
-    } finally {
-      await watcher2.stop();
-    }
-  });
 });
 
-// ============================================================================
-// Scenario D — CDP trusted-input path (the REAL "control the tab like Claude").
-//
-// Unlike Scenario C (which runs the synthetic-event fallback because the base
-// test copy never grants "debugger"), this block loads a SECOND test copy with
-// the debugger/tabs permissions PROMOTED into `permissions` (see
-// buildCdpTestExtensionCopy), so src/background/cdp-driver.js's isCdpAvailable()
-// is true, ensureAttached() actually attaches chrome.debugger, and every
-// mutating tool call dispatches TRUSTED CDP input events. It proves, live:
-//   (a) chrome.debugger actually attached to the fixtures tab (SW-side latch),
-//   (b) the button's visible state changed AND the field got the value,
-//   (c) the recorded page events are isTrusted === true for the CDP-driven
-//       click and keystrokes — the definitive proof this is real trusted input
-//       (like Claude for Chrome), not synthetic DOM dispatch, and
-//   (d) the debugger detached at run end.
-// A separate persistent context is required because the pre-granted permission
-// set differs from Scenario A–C's copy; it runs serially after them.
-// ============================================================================
-
-test.describe('Lexi for Chrome — CDP trusted-input control path (Scenario D)', () => {
-  /** @type {import('@playwright/test').BrowserContext} */
-  let context;
-  /** @type {import('@playwright/test').Page} */
-  let fixturesPage;
-  /** @type {import('@playwright/test').Page} */
-  let panel;
-  /** @type {import('@playwright/test').Worker} */
-  let sw;
-  /** @type {http.Server} */
-  let fixturesServer;
-  let fixturesUrl;
-  let fixturesOrigin;
-  let extensionId;
-  let tabId;
-  let userDataDir;
-  let testExtensionDir;
-
-  test.beforeAll(async () => {
-    const apiKey = process.env.ANTHROPIC_API_KEY;
-    test.skip(!apiKey, 'ANTHROPIC_API_KEY is not set — skipping the live CDP e2e scenario.');
-
-    const fixtureHtml = fs.readFileSync(FIXTURES_FILE);
-    fixturesServer = http.createServer((req, res) => {
-      if (req.url === '/' || req.url?.startsWith('/test-fixtures.html')) {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(fixtureHtml);
-      } else {
-        res.writeHead(404);
-        res.end('not found');
-      }
-    });
-    await new Promise((resolve) => fixturesServer.listen(0, '127.0.0.1', resolve));
-    const { port } = fixturesServer.address();
-    fixturesUrl = `http://127.0.0.1:${port}/test-fixtures.html`;
-    fixturesOrigin = new URL(fixturesUrl).origin;
-
-    // The CDP-enabled copy: debugger/tabs pre-granted in `permissions`.
-    testExtensionDir = buildCdpTestExtensionCopy();
-    userDataDir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'lexi-cdp-e2e-'));
-    context = await chromium.launchPersistentContext(userDataDir, {
-      headless: false,
-      channel: 'chromium',
-      args: [
-        `--disable-extensions-except=${testExtensionDir}`,
-        `--load-extension=${testExtensionDir}`,
-        '--no-first-run',
-      ],
-    });
-
-    if (await orgBlocksBrowserCalls(apiKey)) {
-      await installAnthropicRelay(context);
-    }
-
-    [sw] = context.serviceWorkers();
-    if (!sw) sw = await context.waitForEvent('serviceworker', { timeout: 15000 });
-    extensionId = new URL(sw.url()).host;
-
-    // Sanity: the copy really did pre-grant the debugger permission, so the CDP
-    // path is reachable at all (otherwise this scenario would silently degrade
-    // to the same synthetic fallback Scenario C already covers).
-    const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
-    expect(manifest.permissions, 'CDP test copy must pre-grant the debugger permission').toContain('debugger');
-    const hasDebuggerApi = await sw.evaluate(() => typeof chrome.debugger !== 'undefined');
-    expect(hasDebuggerApi, 'chrome.debugger must be defined in the CDP test copy').toBe(true);
-
-    await sw.evaluate(
-      async ({ keys, apiKey: k, origin }) => {
-        await chrome.storage.local.set({
-          [keys.API_KEY]: k,
-          [keys.MODEL]: 'claude-sonnet-5',
-          [keys.APPROVAL_MODE]: 'manual',
-          [keys.SITE_GRANTS]: {
-            [origin]: { agentEnabled: true, classes: [], expiresAt: null, onceGrants: [] },
-          },
-        });
-      },
-      { keys: STORAGE_KEYS, apiKey, origin: fixturesOrigin },
-    );
-
-    fixturesPage = await context.newPage();
-    await fixturesPage.goto(fixturesUrl, { waitUntil: 'load' });
-
-    tabId = await sw.evaluate(
-      () => new Promise((resolve) => {
-        chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => resolve(tabs[0]?.id));
-      }),
-    );
-    expect(tabId, 'could not resolve the fixtures tab id').toBeTruthy();
-
-    panel = await context.newPage();
-    await panel.goto(`chrome-extension://${extensionId}/src/sidepanel/sidepanel.html?testTabId=${tabId}`, {
-      waitUntil: 'load',
-    });
-  });
-
-  test.afterAll(async () => {
-    if (context) await context.close();
-    if (fixturesServer) await new Promise((resolve) => fixturesServer.close(resolve));
-    for (const dir of [userDataDir, testExtensionDir]) {
-      if (!dir) continue;
-      try {
-        fs.rmSync(dir, { recursive: true, force: true });
-      } catch (_e) {
-        // best-effort cleanup only
-      }
-    }
-  });
-
-  test('agent clicks a button + types a field via TRUSTED CDP input, attaches then detaches', async () => {
-    test.setTimeout(180_000);
-
-    await panel.locator('#mode-agent-btn').click();
-    const enableBtn = panel.locator('#agent-enable-btn');
-    if (await enableBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await enableBtn.click().catch(() => {});
-    }
-
-    const watcher = watchConfirmCards(panel);
-    try {
-      await panel
-        .locator('#prompt-input')
-        .fill(
-          'First click the "Click to increment" button exactly once. Then type "Ada Lovelace" into the Claimant name field. Then call finish. Do not click Submit and do not submit the form.',
-        );
-      await panel.locator('#send-btn').click();
-
-      // The acting bar shows the trusted-control badge the SW broadcast.
-      await expect(panel.locator('#acting-bar')).toBeVisible({ timeout: 30_000 });
-      await expect(panel.locator('#acting-control')).toHaveText(/controlling tab/i, { timeout: 30_000 });
-
-      // (a) chrome.debugger actually attached to the fixtures tab (SW-side
-      // latch — non-racy: it stays true even after the run detaches).
-      await expect
-        .poll(async () => sw.evaluate((id) => !!(self.__lexiCdp && self.__lexiCdp.wasEverAttached(id)), tabId), {
-          timeout: 60_000,
-          message: 'chrome.debugger never attached to the fixtures tab',
-        })
-        .toBe(true);
-
-      // (b) the button's visible state changed AND the field got the value.
-      await expect
-        .poll(async () => fixturesPage.locator('#counter-value').textContent(), {
-          timeout: 120_000,
-          message: 'the counter button was never clicked by the agent',
-        })
-        .toBe('1');
-      try {
-        await expect
-          .poll(async () => fixturesPage.locator('#claimant').inputValue(), {
-            timeout: 120_000,
-            message: '#claimant was never populated by the agent run',
-          })
-          .toBe('Ada Lovelace');
-      } catch (err) {
-        // Diagnostics: what did the agent actually do? Dump the panel's full
-        // message log + the page's recorded events before failing.
-        const log = await panel.locator('#messages').textContent().catch(() => '(unreadable)');
-        const evts = await fixturesPage.evaluate(() => window.__lexiEvents || []).catch(() => []);
-        console.log('[Scenario D diagnostics] panel #messages:\n', log);
-        console.log('[Scenario D diagnostics] recorded page events:', JSON.stringify(evts));
-        throw err;
-      }
-
-      // (c) the recorded page events prove the click + keystrokes were TRUSTED
-      // (isTrusted === true) — i.e. real CDP input, not synthetic DOM dispatch.
-      const events = await fixturesPage.evaluate(() => window.__lexiEvents || []);
-      const counterClick = events.find((e) => e.type === 'click' && e.target === 'counter-btn');
-      expect(counterClick, 'no click event was recorded on the counter button').toBeTruthy();
-      expect(counterClick.isTrusted, 'the counter click was NOT a trusted CDP event').toBe(true);
-      const claimantInput = events.find(
-        (e) => (e.type === 'input' || e.type === 'beforeinput') && e.target === 'claimant',
-      );
-      expect(claimantInput, 'no input event was recorded on the claimant field').toBeTruthy();
-      expect(claimantInput.isTrusted, 'the claimant keystrokes were NOT trusted CDP events').toBe(true);
-      // Strong guard: NONE of the agent-driven click/keystroke events may be
-      // synthetic — if the run had fallen back to CS_SYNTHETIC_ACTION we'd see
-      // isTrusted === false here, and this scenario would (correctly) fail.
-      const syntheticInputs = events.filter(
-        (e) => ['click', 'mousedown', 'input', 'beforeinput', 'keydown'].includes(e.type) && e.isTrusted === false,
-      );
-      expect(
-        syntheticInputs,
-        `found synthetic (untrusted) input events — the CDP path did not drive them: ${JSON.stringify(syntheticInputs)}`,
-      ).toEqual([]);
-
-      // The form was NOT submitted as a side effect.
-      const submitted = await fixturesPage.evaluate(() => document.body.dataset.submitted || 'false');
-      expect(submitted).toBe('false');
-    } finally {
-      await watcher.stop();
-    }
-
-    // (d) the debugger detached at run end (agent-loop's teardown → AGENT_STOP →
-    // SW detach). Proven via the SW-side attach set, NOT chrome.debugger.
-    // getTargets() — a co-resident CDP client (Playwright) keeps the target's
-    // getTargets().attached flag true regardless of our own session, so only
-    // the extension's own bookkeeping distinguishes OUR detach.
-    await expect
-      .poll(async () => sw.evaluate((id) => !!(self.__lexiCdp && self.__lexiCdp.isAttached(id)), tabId), {
-        timeout: 30_000,
-        message: 'the debugger was never detached at run end',
-      })
-      .toBe(false);
-    // And it really was attached at some point (latch remains true post-detach).
-    const everAttached = await sw.evaluate((id) => !!(self.__lexiCdp && self.__lexiCdp.wasEverAttached(id)), tabId);
-    expect(everAttached, 'the CDP session was never established during the run').toBe(true);
-  });
-});
-
-/**
- * Auto-responds to confirmation cards (.lexi-confirm-card, per
- * #confirm-card-template in sidepanel.html) that appear in #messages while
- * an agent run is in progress: approves anything whose description does NOT
- * look like a form submission, and denies anything that does (since our
- * test tasks explicitly ask the agent not to submit). Returns {stop()} —
- * call it once the scenario's real assertions are done.
- */
-function watchConfirmCards(panel, { denyPattern = /submit/i } = {}) {
-  let stopped = false;
-  const loopPromise = (async () => {
-    while (!stopped) {
-      try {
-        const cards = panel.locator('.lexi-confirm-card');
-        const count = await cards.count();
-        for (let i = 0; i < count; i += 1) {
-          const card = cards.nth(i);
-          const alreadyHandled = await card.evaluate((el) => {
-            if (el.dataset.lexiTestHandled === 'true') return true;
-            el.dataset.lexiTestHandled = 'true';
-            return false;
-          });
-          if (alreadyHandled) continue;
-          const desc = (await card.locator('#confirm-desc').textContent().catch(() => '')) || '';
-          const approveBtn = card.locator('#confirm-approve');
-          const denyBtn = card.locator('#confirm-deny');
-          if (denyPattern.test(desc)) {
-            await denyBtn.click({ timeout: 2000 }).catch(() => {});
-          } else {
-            await approveBtn.click({ timeout: 2000 }).catch(() => {});
-          }
-        }
-      } catch (_e) {
-        // The panel may be mid-render; just retry on the next tick.
-      }
-      // If the page/context is torn down while we're sleeping (test just
-      // ended), treat it as a stop signal instead of leaking an unhandled
-      // rejection that Playwright would attribute to the test.
-      await panel.waitForTimeout(250).catch(() => {
-        stopped = true;
-      });
-    }
-  })();
-  return {
-    stop() {
-      stopped = true;
-      return loopPromise;
-    },
-  };
-}

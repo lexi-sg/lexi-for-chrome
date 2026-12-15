@@ -35,7 +35,7 @@ EOF
 # talk to EITHER api.getlexi.io (prod) or api-staging.getlexi.io (the CWS-review
 # login window), flipped by a server-side env var — so both hosts must be
 # declared. api.getlexi.io is also the config control plane. api.anthropic.com
-# is dropped (the agent proxy now goes through the Lexi backend).
+# is dropped (a signed-in user's chat goes through the Lexi backend).
 if [ "$CHANNEL" = "prod" ]; then
 python3 - "$STAGE/manifest.json" <<'EOF'
 import json, sys

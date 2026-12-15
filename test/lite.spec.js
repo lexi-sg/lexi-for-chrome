@@ -18,7 +18,7 @@
 //     permissions/host permissions, and the staged config has
 //     AGENT_MODE_AVAILABLE = false.
 //   - Browser (needs ANTHROPIC_API_KEY): the service worker boots with no
-//     errors, the panel loads, the Agent tab is ABSENT from the panel DOM, and
+//     errors, the panel loads, the panel never offers browser use, and
 //     Scenario A (Flag risky terms → live Anthropic request → grounded answer)
 //     passes exactly as in the full suite. Scenario C (agent mode) does not
 //     apply to a chat-only build.
@@ -286,15 +286,15 @@ test.describe('lite build — chat-only end-to-end (extension + real Anthropic A
     }
   });
 
-  test('the panel loads, the service worker booted without errors, and the Agent tab is absent', async () => {
+  test('the panel loads, the service worker booted without errors, and it never offers browser use', async () => {
     // Panel loaded its module and rendered the quick-action chips.
     await expect(panel.locator('#quick-actions').getByRole('button', { name: /flag risky/i })).toBeVisible({
       timeout: 15_000,
     });
     // Chat composer is present.
     await expect(panel.locator('#prompt-input')).toBeVisible();
-    // The Agent tab is gone from the DOM entirely in the lite build.
-    await expect(panel.locator('#mode-agent-btn')).toHaveCount(0);
+    // The lite build cannot act in the browser, so it never offers to.
+    await expect(panel.locator('#browser-enable-row')).toBeHidden();
     // The service worker booted clean.
     expect(swErrors, `service worker logged errors:\n${swErrors.join('\n')}`).toEqual([]);
   });
