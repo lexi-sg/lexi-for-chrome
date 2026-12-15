@@ -368,7 +368,8 @@
     .card {
       padding: 14px;
     }
-    .field-row:has(> select) {
+    .field-row:has(> select),
+    #nano-tier-row:has(#nano-download-btn:not([hidden])) {
       flex-direction: column;
       align-items: stretch;
     }

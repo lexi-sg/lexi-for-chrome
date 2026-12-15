@@ -791,6 +791,9 @@ body {
   gap: 6px;
   overflow-x: auto;
   scrollbar-width: none;
+}
+
+#quick-actions.has-more {
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
   mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
 }
