@@ -87,6 +87,9 @@ const SCC_PAGES = {
 };
 
 const ORDER_PDF_PATH = '/files/order.pdf';
+const MOVED_PDF_PATH = '/files/moved.pdf';
+const REPORT_PATH = '/files/report';
+const REPORT_EXE = 'MZ not really a program';
 const ORDER_PDF = [
   '%PDF-1.4',
   '1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj',
@@ -110,6 +113,21 @@ async function startSiteServer() {
     if (host !== 'indiankanoon.org' && new URL(req.url, 'https://x').pathname === ORDER_PDF_PATH) {
       res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': Buffer.byteLength(ORDER_PDF) });
       res.end(ORDER_PDF);
+      return;
+    }
+    const pathname = new URL(req.url, 'https://x').pathname;
+    if (host !== 'indiankanoon.org' && pathname === MOVED_PDF_PATH) {
+      res.writeHead(302, { Location: 'https://indiankanoon.org/files/order.pdf' });
+      res.end();
+      return;
+    }
+    if (host !== 'indiankanoon.org' && pathname === REPORT_PATH) {
+      res.writeHead(200, {
+        'Content-Type': 'application/x-msdownload',
+        'Content-Disposition': 'attachment; filename="report.exe"',
+        'Content-Length': Buffer.byteLength(REPORT_EXE),
+      });
+      res.end(REPORT_EXE);
       return;
     }
     const page = host === 'indiankanoon.org'
@@ -574,6 +592,66 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
       expect(reply, url).toMatchObject({ ok: false, code: 'bad_request' });
     }
     expect(askPages()).toHaveLength(0);
+    expect((await downloads()).length).toBe(before);
+  });
+
+  const recordDownloads = () =>
+    sw.evaluate(() => {
+      globalThis.__testDownloads = [];
+      if (globalThis.__testRecording) return;
+      globalThis.__testRecording = true;
+      chrome.downloads.onCreated.addListener((item) => {
+        globalThis.__testDownloads.push({ id: item.id, filename: item.filename || '' });
+      });
+      chrome.downloads.onChanged.addListener((delta) => {
+        const seen = globalThis.__testDownloads.find((d) => d.id === delta.id);
+        if (seen && delta.filename && delta.filename.current) seen.filename = delta.filename.current;
+      });
+    });
+  const recorded = () =>
+    sw.evaluate(() =>
+      Promise.all(
+        globalThis.__testDownloads.map(async (d) => ({ ...d, listed: (await chrome.downloads.search({ id: d.id })).length > 0 })),
+      ),
+    );
+  async function expectDiscarded() {
+    let seen;
+    await expect.poll(async () => (seen = await recorded()).every((d) => !d.listed), { timeout: 10000 }).toBe(true);
+    expect(seen).toHaveLength(1);
+    if (seen[0].filename) expect(fs.existsSync(seen[0].filename), seen[0].filename).toBe(false);
+  }
+
+  test('a download redirected off the session\'s sites is cancelled and erased, never asked about', async () => {
+    const before = (await downloads()).length;
+    await recordDownloads();
+    const moved = await answering('#allow', () =>
+      mock.command('tool', 's1', { name: 'download', input: { url: `${SCC}${MOVED_PDF_PATH}` } }),
+    );
+    expect(moved.question).toContain('File: “moved.pdf”');
+    expect(moved.reply).toMatchObject({ ok: false, code: 'tool_failed' });
+    expect(moved.reply.error).toContain('redirected to indiankanoon.org');
+    expect(askPages()).toHaveLength(0);
+    await expectDiscarded();
+    expect((await downloads()).length).toBe(before);
+  });
+
+  test('a program or script is refused: by its name before asking, by its type once Chrome has it', async () => {
+    const before = (await downloads()).length;
+    for (const name of ['setup.exe', 'Install.MSI', 'run.ps1', 'payload.js', 'app.apk', 'tool.sh']) {
+      const reply = await mock.command('tool', 's1', { name: 'download', input: { url: `${SCC}/files/${name}` } });
+      expect(reply, name).toMatchObject({ ok: false, code: 'blocked' });
+      expect(reply.error).toContain('program or script');
+    }
+    expect(askPages()).toHaveLength(0);
+    expect((await downloads()).length).toBe(before);
+
+    await recordDownloads();
+    const typed = await answering('#allow', () =>
+      mock.command('tool', 's1', { name: 'download', input: { url: `${SCC}${REPORT_PATH}` } }),
+    );
+    expect(typed.reply).toMatchObject({ ok: false, code: 'tool_failed' });
+    expect(typed.reply.error).toContain('program or script');
+    await expectDiscarded();
     expect((await downloads()).length).toBe(before);
   });
 

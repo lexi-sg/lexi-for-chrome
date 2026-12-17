@@ -126,11 +126,19 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
   shows (a PDF open in it). A `url` on a site the session doesn't use yet asks
   about that site first; then Chrome always asks "Lexi chat wants to download
   a file on <site>", naming the file, and a no is `declined`. Waits up to
-  45 s for the download to finish. `result: {filename, bytes, state, url}`:
+  20 s for the download to finish. `result: {filename, bytes, state, url}`:
   `filename` is the saved file's name without its folder, `bytes` what was
   received, `state` `complete`, or `in_progress` when it is still going
-  after 45 s (it carries on in Chrome). A download Chrome refuses or that
-  fails is `tool_failed`; a `url` (or tab page) that isn't http(s) is
+  after 20 s (it carries on in Chrome). Programs and scripts are refused: a
+  `url` whose file name is one (`.exe`, `.msi`, `.bat`, `.ps1`, `.js`,
+  `.vbs`, `.jar`, `.apk`, `.dmg`, `.sh` and the like) is `blocked` before
+  anything is asked; one that only shows itself once Chrome has it (its saved
+  name or its MIME type) is cancelled, its file deleted and erased from
+  Chrome's list, and the call is `tool_failed`. So is a download that Chrome
+  follows through a redirect to a host off the session's sites: it is
+  cancelled and erased, never asked about. Both checks keep watching a
+  download that is still going after the reply. A download Chrome refuses or
+  that fails is `tool_failed`; a `url` (or tab page) that isn't http(s) is
   `bad_request`, asked about nowhere. Needs the `downloads` permission; an
   extension from before it answers `bad_request` "Unknown tool: download".
 - **`close`** `args: {keep_tab?: boolean}`. Ends the session: clears the scope,
@@ -159,8 +167,8 @@ turn that dies without `close` doesn't leave the tab scoped and bordered.
 `open` 90 s, `tool` 140 s, `close` 10 s. They cover the user deciding: an
 ask waits up to 45 s, a `tool` may ask twice (the site, then the action), and
 on the extension `wait_for` waits up to 20 s, navigation settles up to 10 s,
-a new tab loads up to 30 s and a `download` waits up to 45 s (two asks and
-the download stay under 140 s).
+a new tab loads up to 30 s and a `download` waits up to 20 s (two asks and
+the wait, 110 s, stay under 140 s; a slower download answers `in_progress`).
 
 ## Backend routing (lexi-backend)
 

@@ -34,6 +34,7 @@ import { normalizeAllowedHosts, httpHostOf, isAllowedHost } from '../agent/host-
 import { getActiveConfig } from './channel-config.js';
 import { isDenylisted } from './permission-manager.js';
 import { ask } from './bridge-ask.js';
+import { executableRefusal, isExecutableName, urlFileName } from './download-policy.js';
 
 const TAB_GROUP_TITLE = 'Lexi';
 // A session the server stops using (a crashed turn never sends `close`) gives
@@ -84,18 +85,7 @@ function hostOfOrigin(origin) {
 }
 
 function fileNameOf(url) {
-  let parsed;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return '';
-  }
-  const last = parsed.pathname.split('/').filter(Boolean).pop() || '';
-  try {
-    return decodeURIComponent(last) || parsed.hostname;
-  } catch {
-    return last;
-  }
+  return urlFileName(url) || hostOfOrigin(url);
 }
 
 async function accountToken() {
@@ -480,6 +470,9 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
       args.url = String(args.url || (await pageOf(s.tabId).catch(() => ({}))).url || '');
       if (!httpHostOf(args.url)) {
         throw new BridgeError('bad_request', 'download needs an http(s) file or a tab on an http(s) page.');
+      }
+      if (isExecutableName(urlFileName(args.url))) {
+        throw new BridgeError('blocked', executableRefusal(urlFileName(args.url)));
       }
     }
     // Where a navigate goes, and the page the tab is on now (a link may have
