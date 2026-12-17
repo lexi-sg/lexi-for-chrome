@@ -684,6 +684,15 @@ test.describe('agent tools — real extension, loopback fixtures', () => {
     expect(classes).toEqual(['SCROLL', 'SCROLL', 'SELECT_TEXT', 'SUBMIT', 'KEY']);
     expect((await policy('SELECT_TEXT', 'press_key', { keys: 'ctrl+a' })).decision).toBe('allow');
 
+    const downloadClass = await panel.evaluate(async () => {
+      const { classifyAction } = await import('/src/background/permission-manager.js');
+      return classifyAction('download', { url: 'https://example.com/order.pdf' });
+    });
+    expect(downloadClass).toBe('DOWNLOAD');
+    for (const mode of ['manual', 'auto', 'trusted']) {
+      expect((await policy('DOWNLOAD', 'download', {}, mode)).decision, mode).toBe('confirm');
+    }
+
     // Plain links are browsing; links that act still ask.
     await gotoTab(allowedUrl('/links'));
     const links = (await sw$({ type: 'EXTRACT_PAGE', tabId, mode: 'interactive' })).elements;

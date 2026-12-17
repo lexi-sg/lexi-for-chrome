@@ -560,12 +560,79 @@ async function execPressKey(input, tabId) {
   }
 }
 
+function downloadState(id) {
+  return chrome.downloads
+    .search({ id })
+    .then(([item]) => item || null)
+    .catch(() => null);
+}
+
+function waitForDownload(id, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = async () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      chrome.downloads.onChanged.removeListener(onChanged);
+      resolve(await downloadState(id));
+    };
+    const onChanged = (delta) => {
+      if (delta.id === id && delta.state && delta.state.current !== 'in_progress') finish();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.downloads.onChanged.addListener(onChanged);
+    downloadState(id).then((item) => {
+      if (!item || item.state !== 'in_progress') finish();
+    });
+  });
+}
+
+function baseName(filePath) {
+  return String(filePath || '').split(/[\\/]/).pop();
+}
+
+async function execDownload(input, tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  let url;
+  try {
+    url = new URL(String(input?.url || tab.url || tab.pendingUrl || ''));
+  } catch (_e) {
+    return { ok: false, error: 'download needs an absolute http(s) URL.' };
+  }
+  if (!/^https?:$/.test(url.protocol)) {
+    return { ok: false, error: `Only http(s) files can be downloaded, not ${url.protocol} ones.` };
+  }
+  if (!chrome.downloads) return { ok: false, error: 'This browser has not given Lexi the downloads permission.' };
+  let id;
+  try {
+    id = await chrome.downloads.download({ url: url.href });
+  } catch (err) {
+    return { ok: false, error: `Chrome refused the download: ${describeError(err)}` };
+  }
+  const item = await waitForDownload(id, LIMITS.DOWNLOAD_WAIT_MS);
+  if (!item) return { ok: false, error: 'The download disappeared from Chrome (cancelled or removed).' };
+  if (item.state === 'interrupted') {
+    return { ok: false, error: `The download failed in Chrome (${item.error || 'interrupted'}).` };
+  }
+  return {
+    ok: true,
+    result: {
+      filename: baseName(item.filename),
+      bytes: item.bytesReceived,
+      state: item.state,
+      url: item.finalUrl || item.url || url.href,
+    },
+  };
+}
+
 /**
  * Execute a single tool call. Returns {ok, result?, error?}.
  *
  * toolName is one of read_page, screenshot, click, type_text, select_option,
- * press_key, scroll, navigate, go_back, find_text, wait_for. Own-key chat's
- * ask_user and finish never reach here: the panel handles them itself.
+ * press_key, scroll, navigate, go_back, find_text, wait_for, download.
+ * Own-key chat's ask_user and finish never reach here: the panel handles
+ * them itself.
  */
 export async function execute(toolName, input, tabId) {
   try {
@@ -592,6 +659,8 @@ export async function execute(toolName, input, tabId) {
         return await execFindText(input, tabId);
       case 'wait_for':
         return await execWaitFor(input, tabId);
+      case 'download':
+        return await execDownload(input, tabId);
       default:
         return { ok: false, error: `Unknown tool: ${toolName}` };
     }

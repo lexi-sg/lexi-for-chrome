@@ -83,6 +83,21 @@ function hostOfOrigin(origin) {
   }
 }
 
+function fileNameOf(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return '';
+  }
+  const last = parsed.pathname.split('/').filter(Boolean).pop() || '';
+  try {
+    return decodeURIComponent(last) || parsed.hostname;
+  } catch {
+    return last;
+  }
+}
+
 async function accountToken() {
   const data = await chrome.storage.local.get([STORAGE_KEYS.AUTH_MODE, STORAGE_KEYS.EXTENSION_TOKEN]);
   const token = data[STORAGE_KEYS.EXTENSION_TOKEN] || null;
@@ -392,12 +407,14 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
 
   /** execTool's confirm hook: ask the user about one action that needs it. */
   async function confirmAction({ actionClass, tool, input, origin }) {
+    const download = tool === 'download';
     const answer = await ask({
       kind: 'action',
-      host: bareHost(hostOfOrigin(origin)),
+      host: bareHost(hostOfOrigin(download ? input.url : origin)),
       action: actionClass,
-      element: (input && input.elementName) || '',
+      element: download ? '' : (input && input.elementName) || '',
       text: tool === 'type_text' ? (input && input.text) || '' : '',
+      file: download ? fileNameOf(input.url) : '',
     });
     return answer !== 'no';
   }
@@ -459,10 +476,16 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     if (!BRIDGE_TOOLS.includes(name)) throw new BridgeError('bad_request', `Unknown tool: ${name}`);
     const s = await sessionTab(sessionId);
     const args = cleanInput(input);
+    if (name === 'download') {
+      args.url = String(args.url || (await pageOf(s.tabId).catch(() => ({}))).url || '');
+      if (!httpHostOf(args.url)) {
+        throw new BridgeError('bad_request', 'download needs an http(s) file or a tab on an http(s) page.');
+      }
+    }
     // Where a navigate goes, and the page the tab is on now (a link may have
     // led off the session's sites), must be sites the user lets it use.
     let host = null;
-    if (name === 'navigate') host = httpHostOf(String(args.url || ''));
+    if (name === 'navigate' || name === 'download') host = httpHostOf(String(args.url || ''));
     else if (name !== 'go_back') host = httpHostOf((await pageOf(s.tabId).catch(() => ({}))).url || '');
     if (host && !isAllowedHost(host, s.allowedHosts)) {
       await allowHosts(s, [bareHost(host)]);

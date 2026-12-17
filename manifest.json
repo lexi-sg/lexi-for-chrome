@@ -36,7 +36,8 @@
     "storage",
     "alarms",
     "tabGroups",
-    "debugger"
+    "debugger",
+    "downloads"
   ],
   "host_permissions": [
     "https://api.getlexi.io/*",

@@ -173,6 +173,8 @@ export function classifyAction(toolName, input) {
       return 'READ';
     case 'wait_for':
       return 'WAIT';
+    case 'download':
+      return 'DOWNLOAD';
     case 'ask_user':
       return 'ASK_USER';
     case 'finish':

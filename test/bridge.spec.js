@@ -86,6 +86,17 @@ const SCC_PAGES = {
 </form></body></html>`,
 };
 
+const ORDER_PDF_PATH = '/files/order.pdf';
+const ORDER_PDF = [
+  '%PDF-1.4',
+  '1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj',
+  '2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj',
+  '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj',
+  'trailer<</Root 1 0 R>>',
+  '%%EOF',
+  '',
+].join('\n');
+
 // The sites are served over loopback HTTPS: the browser resolves their hosts
 // to this server (--host-resolver-rules) and every other host to nothing, so
 // no request leaves the machine. (Playwright's context.route does not reliably
@@ -96,6 +107,11 @@ async function startSiteServer() {
   const pems = await selfsigned.generate([{ name: 'commonName', value: 'lexi-bridge-test' }], { days: 1 });
   return https.createServer({ key: pems.private, cert: pems.cert }, (req, res) => {
     const host = String(req.headers.host || '').split(':')[0];
+    if (host !== 'indiankanoon.org' && new URL(req.url, 'https://x').pathname === ORDER_PDF_PATH) {
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': Buffer.byteLength(ORDER_PDF) });
+      res.end(ORDER_PDF);
+      return;
+    }
     const page = host === 'indiankanoon.org'
       ? '<title>Indian Kanoon</title><p>Search</p>'
       : SCC_PAGES[new URL(req.url, 'https://x').pathname];
@@ -503,6 +519,62 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     const reply = await mock.command('tool', 's1', { name: 'type_text', input: { ref: field, text: 'hunter2' } });
     expect(reply.ok).toBe(false);
     expect(reply.error).toMatch(/password/i);
+  });
+
+  const downloads = () =>
+    sw.evaluate(() =>
+      chrome.downloads.search({}).then((items) => items.map(({ url, state, bytesReceived }) => ({ url, state, bytesReceived }))),
+    );
+
+  test('download asks in Chrome, naming the file, and saves it to Downloads; a no saves nothing', async () => {
+    const file = `${SCC}${ORDER_PDF_PATH}`;
+    const download = (input) => mock.command('tool', 's1', { name: 'download', input });
+
+    const refused = await answering('#deny', () => download({ url: file }));
+    expect(refused.question).toContain('Lexi chat wants to download a file on scconline.com');
+    expect(refused.question).toContain('File: “order.pdf”');
+    expect(refused.reply).toMatchObject({ ok: false, code: 'declined' });
+    expect(await downloads()).toEqual([]);
+
+    const allowed = await answering('#allow', () => download({ url: file }));
+    expect(allowed.reply.ok, JSON.stringify(allowed.reply)).toBe(true);
+    expect(allowed.reply.result).toMatchObject({
+      state: 'complete',
+      bytes: Buffer.byteLength(ORDER_PDF),
+      url: file,
+      page: { url: `${SCC}/login` },
+    });
+    expect(allowed.reply.result.filename).toMatch(/^[^\\/]+$/);
+    expect(await downloads()).toEqual([{ url: file, state: 'complete', bytesReceived: Buffer.byteLength(ORDER_PDF) }]);
+
+    const offList = await answering('#deny', () => download({ url: `${KANOON}/judgment.pdf` }));
+    expect(offList.question).toContain('Lexi chat wants to use indiankanoon.org');
+    expect(offList.reply).toMatchObject({ ok: false, code: 'declined' });
+    expect(await downloads()).toHaveLength(1);
+  });
+
+  test('download with no url saves the page the tab shows, a PDF open in it', async () => {
+    const file = `${SCC}${ORDER_PDF_PATH}`;
+    const opened = await mock.command('open', 'pdf', { url: file, allowed_hosts: ['scconline.com'] });
+    expect(opened.ok, JSON.stringify(opened)).toBe(true);
+    const before = (await downloads()).length;
+
+    const saved = await answering('#allow', () => mock.command('tool', 'pdf', { name: 'download', input: {} }));
+    expect(saved.question).toContain('File: “order.pdf”');
+    expect(saved.reply.ok, JSON.stringify(saved.reply)).toBe(true);
+    expect(saved.reply.result).toMatchObject({ state: 'complete', url: file, bytes: Buffer.byteLength(ORDER_PDF) });
+    expect((await downloads()).length).toBe(before + 1);
+    expect(await mock.command('close', 'pdf', {})).toMatchObject({ ok: true });
+  });
+
+  test('download refuses an address that is not http(s) without asking', async () => {
+    const before = (await downloads()).length;
+    for (const url of ['file:///C:/Windows/win.ini', 'data:text/plain,hello', 'javascript:alert(1)']) {
+      const reply = await mock.command('tool', 's1', { name: 'download', input: { url } });
+      expect(reply, url).toMatchObject({ ok: false, code: 'bad_request' });
+    }
+    expect(askPages()).toHaveLength(0);
+    expect((await downloads()).length).toBe(before);
   });
 
   test('a site not on the list asks first, at open and on navigation; no means declined', async () => {
