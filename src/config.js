@@ -209,6 +209,7 @@ export const BRIDGE_TOOLS = [
   'navigate',
   'go_back',
   'wait_for',
+  'download',
 ];
 // chrome.storage.session key: {[sessionId]: {tabId, allowedHosts}} for the
 // bridge's open sessions, so a service-worker restart keeps them.
@@ -260,6 +261,7 @@ export const LIMITS = {
   WAIT_DEFAULT_MS: 10000, // wait_for timeout when the model gives none
   WAIT_MAX_MS: 20000, // wait_for ceiling (EXEC_TOOL's own reply timeout is 30s)
   NAV_SETTLE_MS: 10000, // navigate/go_back wait at most this long for the load
+  DOWNLOAD_WAIT_MS: 20000,
 };
 
 // ---------------------------------------------------------------------------

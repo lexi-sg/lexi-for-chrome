@@ -537,7 +537,7 @@ async function execTool(message, tabId, { remote = false, confirm = null } = {})
   }
 
   try {
-    const { ok, result, error } = await executeTool(tool, input, tabId);
+    const { ok, result, error } = await executeTool(tool, input, tabId, { allowedHosts: context.allowedHosts });
     return { toolUseId, ok: !!ok, result: result ?? null, error: error || null, code: ok ? null : 'tool_failed' };
   } catch (err) {
     return { toolUseId, ok: false, result: null, error: (err && err.message) || String(err), code: 'tool_failed' };

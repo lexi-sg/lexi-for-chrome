@@ -45,7 +45,7 @@ export function actionLabel(actionClass) {
  *
  * question:
  *   {kind: 'site', hosts: string[]}            — Allow for this task / Always / No
- *   {kind: 'action', host, action, element?, text?} — Allow / No
+ *   {kind: 'action', host, action, element?, text?, file?} — Allow / No
  */
 export function ask(question) {
   const run = queue.then(() => show(question));
@@ -63,6 +63,7 @@ function show(question) {
     params.set('action', actionLabel(question.action));
     if (question.element) params.set('element', String(question.element).slice(0, 120));
     if (question.text) params.set('text', String(question.text).slice(0, 200));
+    if (question.file) params.set('file', String(question.file).slice(0, 120));
   }
 
   return new Promise((resolve) => {

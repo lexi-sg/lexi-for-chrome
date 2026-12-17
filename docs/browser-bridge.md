@@ -43,8 +43,8 @@ web chat → POST /api/chat (Deep Agents turn, any worker)
     task", "Always allow" (adds the site to the list) or "Don't allow";
   - before anything that changes something for real: submitting a form
     (a search doesn't count), paying, sending a message, uploading,
-    downloading or deleting. It names the element and any text to type:
-    "Allow" or "Don't allow". Reading, searching, clicking, typing into
+    downloading or deleting. It names the element and any text to type
+    (for a download, the file): "Allow" or "Don't allow". Reading, searching, clicking, typing into
     fields and scrolling on a site the user let it use don't ask.
 
   Closing the window, or no answer within 45 s, is a no. One window at a
@@ -113,12 +113,34 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
   tab, navigates it instead. `result: {url, title}`.
 - **`tool`** `args: {name, input}`. Runs one tool on the session's tab.
   `name` is one of `read_page`, `find_text`, `click`, `type_text`,
-  `select_option`, `press_key`, `scroll`, `navigate`, `go_back`, `wait_for`;
-  `input` is that tool's input as defined in `src/agent/tools.js`. A
-  `navigate` elsewhere, or a tab that a link took elsewhere, asks about the
-  new site first; an action that needs a confirmation asks too.
+  `select_option`, `press_key`, `scroll`, `navigate`, `go_back`, `wait_for`,
+  `download`; `input` is that tool's input as defined in `src/agent/tools.js`
+  (`download`'s below). A `navigate` elsewhere, or a tab that a link took
+  elsewhere, asks about the new site first; an action that needs a
+  confirmation asks too.
   `result` is the tool's result plus `page: {url, title}` (where the tab is
   after the call).
+- **`download`** (a `tool`) `input: {url?}`. Saves a file into the user's
+  Chrome Downloads folder with `chrome.downloads`, so it is fetched with
+  their cookies: `url` (absolute http(s)), or by default the page the tab
+  shows (a PDF open in it). A `url` on a site the session doesn't use yet asks
+  about that site first; then Chrome always asks "Lexi chat wants to download
+  a file on <site>", naming the file, and a no is `declined`. Waits up to
+  20 s for the download to finish. `result: {filename, bytes, state, url}`:
+  `filename` is the saved file's name without its folder, `bytes` what was
+  received, `state` `complete`, or `in_progress` when it is still going
+  after 20 s (it carries on in Chrome). Programs and scripts are refused: a
+  `url` whose file name is one (`.exe`, `.msi`, `.bat`, `.ps1`, `.js`,
+  `.vbs`, `.jar`, `.apk`, `.dmg`, `.sh` and the like) is `blocked` before
+  anything is asked; one that only shows itself once Chrome has it (its saved
+  name or its MIME type) is cancelled, its file deleted and erased from
+  Chrome's list, and the call is `tool_failed`. So is a download that Chrome
+  follows through a redirect to a host off the session's sites: it is
+  cancelled and erased, never asked about. Both checks keep watching a
+  download that is still going after the reply. A download Chrome refuses or
+  that fails is `tool_failed`; a `url` (or tab page) that isn't http(s) is
+  `bad_request`, asked about nowhere. Needs the `downloads` permission; an
+  extension from before it answers `bad_request` "Unknown tool: download".
 - **`close`** `args: {keep_tab?: boolean}`. Ends the session: clears the scope,
   removes the overlay, detaches the debugger, and closes the tab unless
   `keep_tab` is true. `result: {closed: true}`, also for a session that is
@@ -144,8 +166,9 @@ turn that dies without `close` doesn't leave the tab scoped and bordered.
 
 `open` 90 s, `tool` 140 s, `close` 10 s. They cover the user deciding: an
 ask waits up to 45 s, a `tool` may ask twice (the site, then the action), and
-on the extension `wait_for` waits up to 20 s, navigation settles up to 10 s
-and a new tab loads up to 30 s.
+on the extension `wait_for` waits up to 20 s, navigation settles up to 10 s,
+a new tab loads up to 30 s and a `download` waits up to 20 s (two asks and
+the wait, 110 s, stay under 140 s; a slower download answers `in_progress`).
 
 ## Backend routing (lexi-backend)
 

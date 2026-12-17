@@ -28,8 +28,9 @@ if (params.get('kind') === 'site') {
 } else {
   $('question').textContent = `Lexi chat wants to ${params.get('action') || 'do this'} on ${params.get('host') || 'this site'}`;
   const element = params.get('element');
-  if (element) {
-    $('element').textContent = `On: “${element}”`;
+  const file = params.get('file');
+  if (element || file) {
+    $('element').textContent = file ? `File: “${file}”` : `On: “${element}”`;
     $('element').hidden = false;
   }
   const typed = params.get('text');

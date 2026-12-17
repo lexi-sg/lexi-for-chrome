@@ -684,6 +684,31 @@ test.describe('agent tools — real extension, loopback fixtures', () => {
     expect(classes).toEqual(['SCROLL', 'SCROLL', 'SELECT_TEXT', 'SUBMIT', 'KEY']);
     expect((await policy('SELECT_TEXT', 'press_key', { keys: 'ctrl+a' })).decision).toBe('allow');
 
+    const downloadClass = await panel.evaluate(async () => {
+      const { classifyAction } = await import('/src/background/permission-manager.js');
+      return classifyAction('download', { url: 'https://example.com/order.pdf' });
+    });
+    expect(downloadClass).toBe('DOWNLOAD');
+    for (const mode of ['manual', 'auto', 'trusted']) {
+      expect((await policy('DOWNLOAD', 'download', {}, mode)).decision, mode).toBe('confirm');
+    }
+    const refused = await panel.evaluate(async () => {
+      const { isExecutableName, isExecutableMime, urlFileName } = await import('/src/background/download-policy.js');
+      const names = ['setup.exe', 'SETUP.EXE', 'a.tar.msi', 'run.ps1', 'x.bat.', 'order.pdf', 'brief.docx', 'notes', 'C:\\dl\\tool.sh'];
+      const mimes = ['application/x-msdownload', 'Application/Java-Archive; charset=binary', 'application/pdf', 'application/octet-stream', ''];
+      const urls = ['https://www.scconline.com/', 'https://example.com/dl/setup%2Eexe?x=1', 'https://example.com/order.pdf'];
+      return {
+        names: names.filter(isExecutableName),
+        mimes: mimes.filter(isExecutableMime),
+        urls: urls.map(urlFileName),
+      };
+    });
+    expect(refused).toEqual({
+      names: ['setup.exe', 'SETUP.EXE', 'a.tar.msi', 'run.ps1', 'x.bat.', 'C:\\dl\\tool.sh'],
+      mimes: ['application/x-msdownload', 'Application/Java-Archive; charset=binary'],
+      urls: ['', 'setup.exe', 'order.pdf'],
+    });
+
     // Plain links are browsing; links that act still ask.
     await gotoTab(allowedUrl('/links'));
     const links = (await sw$({ type: 'EXTRACT_PAGE', tabId, mode: 'interactive' })).elements;

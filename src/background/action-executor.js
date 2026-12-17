@@ -16,6 +16,14 @@
 import { MSG, LIMITS } from '../config.js';
 import * as cdp from './cdp-driver.js';
 import { isAgentEnabled } from './permission-manager.js';
+import { httpHostOf, isAllowedHost } from '../agent/host-scope.js';
+import {
+  executableRefusal,
+  isExecutableMime,
+  isExecutableName,
+  pathBaseName,
+  urlFileName,
+} from './download-policy.js';
 
 /** Thrown internally when CDP is unavailable for this tab/origin and we must
  * fall back to the content-script synthetic-event path. Never leaks out of
@@ -560,14 +568,121 @@ async function execPressKey(input, tabId) {
   }
 }
 
+function downloadState(id) {
+  return chrome.downloads
+    .search({ id })
+    .then(([item]) => item || null)
+    .catch(() => null);
+}
+
+async function discardDownload(id) {
+  await chrome.downloads.cancel(id).catch(() => {});
+  const item = await downloadState(id);
+  if (item && item.state === 'complete' && item.exists !== false) {
+    await chrome.downloads.removeFile(id).catch(() => {});
+  }
+  await chrome.downloads.erase({ id }).catch(() => {});
+}
+
+function downloadRefusal(item, allowedHosts) {
+  const finalUrl = item.finalUrl || item.url || '';
+  const host = httpHostOf(finalUrl);
+  if (allowedHosts.length && finalUrl && !isAllowedHost(host, allowedHosts)) {
+    const where = host || finalUrl.split(':')[0] || 'another site';
+    return `The download was redirected to ${where}, which is not one of the sites this browsing session may use (${allowedHosts.join(', ')}), so Lexi cancelled it and removed it from Chrome.`;
+  }
+  const name = pathBaseName(item.filename) || urlFileName(finalUrl);
+  if (isExecutableName(name) || isExecutableName(urlFileName(finalUrl)) || isExecutableMime(item.mime)) {
+    return `${executableRefusal(name)} Lexi cancelled it and removed it from Chrome.`;
+  }
+  return '';
+}
+
+function watchDownload(id, timeoutMs, allowedHosts) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stopped = false;
+    const settle = (item, refusal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ item, refusal });
+    };
+    const stop = () => {
+      if (stopped) return false;
+      stopped = true;
+      chrome.downloads.onChanged.removeListener(onChanged);
+      return true;
+    };
+    const look = async () => {
+      const item = await downloadState(id);
+      if (stopped) return;
+      const refusal = item ? downloadRefusal(item, allowedHosts) : '';
+      if (refusal) {
+        if (!stop()) return;
+        await discardDownload(id);
+        settle(item, refusal);
+      } else if (!item || item.state !== 'in_progress') {
+        if (stop()) settle(item, '');
+      }
+    };
+    const onChanged = (delta) => {
+      if (delta.id === id) look();
+    };
+    const timer = setTimeout(async () => settle(await downloadState(id), ''), timeoutMs);
+    chrome.downloads.onChanged.addListener(onChanged);
+    look();
+  });
+}
+
+async function execDownload(input, tabId, allowedHosts = []) {
+  const tab = await chrome.tabs.get(tabId);
+  let url;
+  try {
+    url = new URL(String(input?.url || tab.url || tab.pendingUrl || ''));
+  } catch (_e) {
+    return { ok: false, error: 'download needs an absolute http(s) URL.' };
+  }
+  if (!/^https?:$/.test(url.protocol)) {
+    return { ok: false, error: `Only http(s) files can be downloaded, not ${url.protocol} ones.` };
+  }
+  if (allowedHosts.length && !isAllowedHost(httpHostOf(url.href), allowedHosts)) {
+    return { ok: false, error: `${url.hostname} is not one of the sites this browsing session may use.` };
+  }
+  if (isExecutableName(urlFileName(url.href))) return { ok: false, error: executableRefusal(urlFileName(url.href)) };
+  if (!chrome.downloads) return { ok: false, error: 'This browser has not given Lexi the downloads permission.' };
+  let id;
+  try {
+    id = await chrome.downloads.download({ url: url.href });
+  } catch (err) {
+    return { ok: false, error: `Chrome refused the download: ${describeError(err)}` };
+  }
+  const { item, refusal } = await watchDownload(id, LIMITS.DOWNLOAD_WAIT_MS, allowedHosts);
+  if (refusal) return { ok: false, error: refusal };
+  if (!item) return { ok: false, error: 'The download disappeared from Chrome (cancelled or removed).' };
+  if (item.state === 'interrupted') {
+    return { ok: false, error: `The download failed in Chrome (${item.error || 'interrupted'}).` };
+  }
+  return {
+    ok: true,
+    result: {
+      filename: pathBaseName(item.filename),
+      bytes: item.bytesReceived,
+      state: item.state,
+      url: item.finalUrl || item.url || url.href,
+    },
+  };
+}
+
 /**
  * Execute a single tool call. Returns {ok, result?, error?}.
  *
  * toolName is one of read_page, screenshot, click, type_text, select_option,
- * press_key, scroll, navigate, go_back, find_text, wait_for. Own-key chat's
- * ask_user and finish never reach here: the panel handles them itself.
+ * press_key, scroll, navigate, go_back, find_text, wait_for, download.
+ * Own-key chat's ask_user and finish never reach here: the panel handles
+ * them itself.
  */
-export async function execute(toolName, input, tabId) {
+export async function execute(toolName, input, tabId, { allowedHosts = [] } = {}) {
   try {
     switch (toolName) {
       case 'read_page':
@@ -592,6 +707,8 @@ export async function execute(toolName, input, tabId) {
         return await execFindText(input, tabId);
       case 'wait_for':
         return await execWaitFor(input, tabId);
+      case 'download':
+        return await execDownload(input, tabId, Array.isArray(allowedHosts) ? allowedHosts : []);
       default:
         return { ok: false, error: `Unknown tool: ${toolName}` };
     }
