@@ -57,7 +57,9 @@ export const MSG = {
 
   // Browser bridge (Options -> SW)
   GET_BRIDGE_STATUS: 'GET_BRIDGE_STATUS', // -> {connected, sites, error}
-  BRIDGE_ASK_ANSWER: 'BRIDGE_ASK_ANSWER', // ask window -> SW: {id, answer}
+  BRIDGE_ASK_ANSWER: 'BRIDGE_ASK_ANSWER', // ask window or side panel -> SW: {id, answer}
+  BRIDGE_ASK: 'BRIDGE_ASK', // SW -> side panel: {id, view} a question for the user
+  BRIDGE_ASK_DONE: 'BRIDGE_ASK_DONE', // SW -> side panel: {id, answer} it was answered or timed out
 
   // Content-script channel (SW <-> Content script, via tabs.sendMessage)
   CS_EXTRACT: 'CS_EXTRACT',
@@ -166,6 +168,8 @@ export const LEXI_CHANNEL_CONFIG = 'lexi_channel_config';
 
 // Lexi chat: the product pipeline a signed-in user's messages go to.
 export const CHAT_PATH = '/llm/chat';
+// The signed-in user's own chats, for the side panel's history.
+export const CHATS_PATH = '/api/extension/chats';
 export const SESSION_PATH = '/api/extension/auth/session';
 export const REVOKE_PATH = '/api/extension/auth/revoke';
 
@@ -185,8 +189,23 @@ export const BRIDGE_PING_MS = 20000;
 // Reconnect delays after a dropped socket or a failed ticket, last one repeats.
 export const BRIDGE_BACKOFF_MS = [1000, 2000, 5000, 10000, 30000];
 export const BRIDGE_OPEN_TIMEOUT_MS = 30000;
-// How long an ask window waits for the user; no answer is a no.
+// How long Lexi chat's question waits for the user; no answer is a no.
 export const BRIDGE_ASK_TIMEOUT_MS = 45000;
+// What each action class asks for ("Lexi wants to <label> on <site>").
+export const BRIDGE_ACTION_LABELS = {
+  SUBMIT: 'submit a form',
+  PAY: 'make a payment',
+  SEND_MESSAGE: 'send a message',
+  UPLOAD: 'upload a file',
+  DOWNLOAD: 'download a file',
+  DELETE: 'delete something',
+  NAVIGATE_NEW_DOMAIN: 'go to another site',
+  CLICK: 'click',
+  TYPE: 'type into a field',
+  KEY: 'press a key',
+  KEY_PRESS: 'press a key',
+  SELECT: 'choose an option',
+};
 // The host access the bridge needs: chat may open any site, and a remote run
 // has no click to grant activeTab. The settings switch asks Chrome for it.
 export const BRIDGE_HOST_ACCESS = { origins: ['<all_urls>'] };
@@ -282,6 +301,7 @@ export const STORAGE_KEYS = {
   PROVIDER: 'lexi_provider',
   BRIDGE_ENABLED: 'lexi_bridge_enabled', // the user lets Lexi chat use this browser
   BRIDGE_SITES: 'lexi_bridge_sites', // hosts Lexi chat may use without asking
+  BRIDGE_ACTION_GRANTS: 'lexi_bridge_action_grants', // {host: [actionClass]} Lexi chat may do there without asking
   BROWSER_OFFER_DISMISSED: 'lexi_browser_offer_dismissed', // "Not now" on the panel's offer
 };
 

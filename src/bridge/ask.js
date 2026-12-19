@@ -1,9 +1,9 @@
 // src/bridge/ask.js
 //
-// The ask window (src/background/bridge-ask.js opens it): Lexi chat wants to
-// use a site, or to do something Agent Mode would confirm. Everything shown
-// comes from the query string and goes in as text, never HTML: an element's
-// name is the website's text.
+// The ask window (src/background/bridge-ask.js opens it when no side panel is
+// open): Lexi wants to use a site, or to do something Agent Mode would
+// confirm. The question comes in the query string as bridge-ask.js's askView
+// and goes in as text, never HTML: an element's name is the website's text.
 
 import { MSG } from '../config.js';
 
@@ -11,37 +11,34 @@ const params = new URLSearchParams(location.search);
 const id = params.get('id') || '';
 const $ = (elementId) => document.getElementById(elementId);
 
+let view = {};
+try {
+  view = JSON.parse(params.get('view') || '{}') || {};
+} catch {
+  view = {};
+}
+
 function answer(value) {
   for (const button of document.querySelectorAll('button')) button.disabled = true;
   chrome.runtime.sendMessage({ type: MSG.BRIDGE_ASK_ANSWER, id, answer: value }).finally(() => window.close());
 }
 
-if (params.get('kind') === 'site') {
-  const hosts = (params.get('hosts') || '').split(',').filter(Boolean);
-  $('question').textContent = `Lexi chat wants to use ${hosts.join(', ')} in this browser`;
-  $('about').textContent =
-    'It works in a background tab in the “Lexi” tab group, signed in as you are on that site. ' +
-    'It never types passwords, and asks again before it submits, sends, pays, uploads, downloads ' +
-    'or deletes anything. Close the tab to stop it.';
-  $('allow').textContent = 'Allow for this task';
-  $('always').hidden = false;
-} else {
-  $('question').textContent = `Lexi chat wants to ${params.get('action') || 'do this'} on ${params.get('host') || 'this site'}`;
-  const element = params.get('element');
-  const file = params.get('file');
-  if (element || file) {
-    $('element').textContent = file ? `File: “${file}”` : `On: “${element}”`;
-    $('element').hidden = false;
+$('question').textContent = view.question || 'Lexi is asking';
+for (const key of ['element', 'typed']) {
+  if (view[key]) {
+    $(key).textContent = view[key];
+    $(key).hidden = false;
   }
-  const typed = params.get('text');
-  if (typed) {
-    $('typed').textContent = `Text: “${typed}”`;
-    $('typed').hidden = false;
-  }
-  $('about').textContent = 'Check the Lexi tab before you allow it. Nothing happens if you don’t answer.';
 }
+$('about').textContent = view.about || '';
 
-$('allow').addEventListener('click', () => answer('once'));
-$('always').addEventListener('click', () => answer('always'));
-$('deny').addEventListener('click', () => answer('no'));
+// The buttons keep their ids (#allow, #always, #deny) by answer.
+const BUTTON_IDS = { once: 'allow', always: 'always', no: 'deny' };
+for (const choice of view.choices || []) {
+  const button = $(BUTTON_IDS[choice.answer]);
+  if (!button) continue;
+  button.textContent = choice.label;
+  button.hidden = false;
+  button.addEventListener('click', () => answer(choice.answer));
+}
 document.title = $('question').textContent;

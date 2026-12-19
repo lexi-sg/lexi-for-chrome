@@ -34,8 +34,11 @@ const STORAGE_KEYS = {
   SITE_GRANTS: 'lexi_site_grants',
   BRIDGE_ENABLED: 'lexi_bridge_enabled',
   BRIDGE_SITES: 'lexi_bridge_sites',
+  BRIDGE_ACTION_GRANTS: 'lexi_bridge_action_grants',
 };
 const KANOON = 'https://indiankanoon.org';
+// Serves the same pages as SCC Online (any host but Indian Kanoon does).
+const MANUPATRA = 'https://manupatrafast.in';
 
 const FAKE_TOKEN = 'lexiext_test_bridge_000000000000000000000000';
 const SCC = 'https://www.scconline.com';
@@ -104,7 +107,7 @@ const ORDER_PDF = [
 // to this server (--host-resolver-rules) and every other host to nothing, so
 // no request leaves the machine. (Playwright's context.route does not reliably
 // catch the first load of a tab the extension creates.)
-const SITE_HOSTS = ['www.scconline.com', 'scconline.com', 'indiankanoon.org'];
+const SITE_HOSTS = ['www.scconline.com', 'scconline.com', 'indiankanoon.org', 'manupatrafast.in'];
 
 async function startSiteServer() {
   const pems = await selfsigned.generate([{ name: 'commonName', value: 'lexi-bridge-test' }], { days: 1 });
@@ -531,6 +534,34 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect(landed.result.matched).toBe(true);
   });
 
+  test('"Always allow on" a site stops asking about that action there, and the settings can take it back', async () => {
+    const submit = async () => {
+      await mock.command('tool', 's1', { name: 'navigate', input: { url: `${SCC}/feedback` } });
+      const button = await refByName('s1', 'Submit feedback');
+      return mock.command('tool', 's1', { name: 'click', input: { ref: button } });
+    };
+    const always = await answering('#always', submit);
+    expect(always.question).toContain('Always allow on scconline.com');
+    expect(always.reply.ok, JSON.stringify(always.reply)).toBe(true);
+    const grants = () =>
+      sw.evaluate((k) => chrome.storage.local.get(k).then((d) => d[k]), STORAGE_KEYS.BRIDGE_ACTION_GRANTS);
+    await expect.poll(grants).toEqual({ 'scconline.com': ['SUBMIT'] });
+
+    const again = await submit();
+    expect(again.ok, JSON.stringify(again)).toBe(true);
+    expect(askPages()).toHaveLength(0);
+
+    // Settings list it with "Ask again", which takes it back.
+    const options = await context.newPage();
+    await options.goto(`chrome-extension://${extensionId}/src/options/options.html`);
+    await expect(options.locator('#bridge-sites-list')).toContainText('Always allowed: submit a form');
+    await options.getByRole('button', { name: 'Ask again before acting on scconline.com' }).click();
+    await expect.poll(grants).toEqual({});
+    await options.close();
+    const asked = await answering('#deny', submit);
+    expect(asked.reply).toMatchObject({ ok: false, code: 'declined' });
+  });
+
   test('a password field is refused', async () => {
     await mock.command('tool', 's1', { name: 'navigate', input: { url: `${SCC}/login` } });
     const field = await refByName('s1', 'Password');
@@ -549,7 +580,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     const download = (input) => mock.command('tool', 's1', { name: 'download', input });
 
     const refused = await answering('#deny', () => download({ url: file }));
-    expect(refused.question).toContain('Lexi chat wants to download a file on scconline.com');
+    expect(refused.question).toContain('Lexi wants to download a file on scconline.com');
     expect(refused.question).toContain('File: “order.pdf”');
     expect(refused.reply).toMatchObject({ ok: false, code: 'declined' });
     expect(await downloads()).toEqual([]);
@@ -566,7 +597,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect(await downloads()).toEqual([{ url: file, state: 'complete', bytesReceived: Buffer.byteLength(ORDER_PDF) }]);
 
     const offList = await answering('#deny', () => download({ url: `${KANOON}/judgment.pdf` }));
-    expect(offList.question).toContain('Lexi chat wants to use indiankanoon.org');
+    expect(offList.question).toContain('Lexi wants to use indiankanoon.org');
     expect(offList.reply).toMatchObject({ ok: false, code: 'declined' });
     expect(await downloads()).toHaveLength(1);
   });
@@ -658,7 +689,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
   test('a site not on the list asks first, at open and on navigation; no means declined', async () => {
     const kanoon = { url: `${KANOON}/`, allowed_hosts: ['indiankanoon.org'] };
     const refused = await answering('#deny', () => mock.command('open', 's2', kanoon));
-    expect(refused.question).toContain('Lexi chat wants to use indiankanoon.org');
+    expect(refused.question).toContain('Lexi wants to use indiankanoon.org');
     expect(refused.reply).toMatchObject({ ok: false, code: 'declined' });
 
     const allowed = await answering('#allow', () => mock.command('open', 's2', kanoon));
@@ -841,6 +872,44 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect(mock.state.chats.length).toBe(before + 1);
     await expect(panel.locator('#messages')).not.toContainText('can’t use your browser');
     await panel.close();
+    await page.close();
+  });
+
+  test('with the panel open, Lexi asks in the chat, not in a new window', async () => {
+    const { page, panel } = await openPanel();
+    const opening = mock.command('open', 's7', { url: `${MANUPATRA}/`, allowed_hosts: ['manupatrafast.in'] });
+    const card = panel.locator('.lexi-ask-card').last();
+    await expect(card).toContainText('Lexi wants to use manupatrafast.in', { timeout: 15000 });
+    expect(askPages()).toHaveLength(0);
+    await card.getByRole('button', { name: 'Allow for this task' }).click();
+    const opened = await opening;
+    expect(opened.ok, JSON.stringify(opened)).toBe(true);
+    await expect(card.locator('.lexi-ask-outcome')).toHaveText('Allowed');
+
+    // An action question shows the button as the page names it.
+    await mock.command('tool', 's7', { name: 'navigate', input: { url: `${MANUPATRA}/feedback` } });
+    const button = await refByName('s7', 'Submit feedback');
+    const clicking = mock.command('tool', 's7', { name: 'click', input: { ref: button } });
+    const action = panel.locator('.lexi-ask-card').last();
+    await expect(action).toContainText('Lexi wants to submit a form on manupatrafast.in', { timeout: 15000 });
+    await expect(action).toContainText('“Submit feedback”');
+    await action.getByRole('button', { name: 'Don’t allow' }).click();
+    expect(await clicking).toMatchObject({ ok: false, code: 'declined' });
+    await expect(action.locator('.lexi-ask-outcome')).toHaveText('Not allowed');
+    expect(askPages()).toHaveLength(0);
+
+    // The panel closing mid-question moves it to a window.
+    const again = mock.command('tool', 's7', { name: 'click', input: { ref: button } });
+    await expect(panel.locator('.lexi-ask-card').last()).toContainText('submit a form', { timeout: 15000 });
+    const opened2 = context.waitForEvent('page', { timeout: 15000 });
+    await panel.close();
+    const ask = await opened2;
+    await ask.waitForURL(/\/src\/bridge\/ask\.html/);
+    await expect(ask.locator('#question')).toHaveText('Lexi wants to submit a form on manupatrafast.in');
+    await ask.locator('#allow').click();
+    const allowed = await again;
+    expect(allowed.ok, JSON.stringify(allowed)).toBe(true);
+    await mock.command('close', 's7', {});
     await page.close();
   });
 

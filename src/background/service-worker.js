@@ -40,7 +40,7 @@ import {
 } from './cdp-driver.js';
 import { execute as executeTool } from './action-executor.js';
 import { createBridge } from './bridge-client.js';
-import { answerAsk } from './bridge-ask.js';
+import { answerAsk, setPanelSurface, panelsGone, panelQuestions } from './bridge-ask.js';
 
 // Read-only observability of the CDP attach state, for the test harness
 // (which asserts the trusted-input path really attached and then detached). Exposing two pure state-readers on the SW global is safe:
@@ -132,6 +132,19 @@ function broadcast(message, filterTabId) {
     }
   }
 }
+
+// Lexi chat's questions (use a site, submit a form) go to the open side
+// panels, in the chat; with none open, bridge-ask.js opens a window instead.
+setPanelSurface({
+  show(id, view) {
+    if (!ports.size) return false;
+    broadcast({ type: MSG.BRIDGE_ASK, id, view });
+    return true;
+  },
+  done(id, answer) {
+    broadcast({ type: MSG.BRIDGE_ASK_DONE, id, answer });
+  },
+});
 
 // ---------------------------------------------------------------------------
 // Screenshot capture — delegates to action-executor's screenshot tool so the
@@ -737,6 +750,14 @@ chrome.runtime.onConnect.addListener((port) => {
   const portId = (crypto.randomUUID && crypto.randomUUID()) || `${Date.now()}-${Math.random()}`;
   const entry = { port, tabId: null };
   ports.set(portId, entry);
+  // A panel opened while Lexi is asking shows the question too.
+  for (const { id, view } of panelQuestions()) {
+    try {
+      port.postMessage({ type: MSG.BRIDGE_ASK, id, view });
+    } catch {
+      // Disconnected already.
+    }
+  }
 
   port.onMessage.addListener((message) => {
     if (message && message.type === MSG.PORT_HELLO && message.tabId !== undefined) {
@@ -771,6 +792,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
   port.onDisconnect.addListener(() => {
     ports.delete(portId);
+    if (!ports.size) panelsGone();
     if (entry.tabId !== undefined && entry.tabId !== null) {
       setRunScope(entry.tabId, []).catch(() => {});
       detach(entry.tabId).catch(() => {});

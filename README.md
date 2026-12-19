@@ -245,11 +245,14 @@ Turning it on requests host access to all sites; while the user is signed in
 and it's on, the service worker keeps a WebSocket open to Lexi
 (`src/background/bridge-client.js`). Before chat uses a site that isn't on
 the user's "use without asking" list, and before it submits, pays, sends,
-uploads, downloads or deletes anything, Chrome pops up a small Lexi window
-asking the user (`src/background/bridge-ask.js`, `src/bridge/ask.html`); no
-answer is a no. Chat's commands run through the `execTool` gate above, in a
+uploads, downloads or deletes anything, Lexi asks the user in the side panel's
+chat, or in a small Lexi window when no panel is open
+(`src/background/bridge-ask.js`, `src/bridge/ask.html`); no answer is a no.
+"Always allow" puts a site on the list, or lets one action (not paying or
+deleting) run on that site without asking again; Settings can take either
+back. Chat's commands run through the `execTool` gate above, in a
 background tab in a green "Lexi" tab group, scoped to the sites the user
-allowed. Stored per-site grants don't apply. A task typed in the side panel
+allowed. Stored Agent Mode grants don't apply. A task typed in the side panel
 runs the same way as one typed on app.getlexi.io. Closing the tab ends the
 session.
 Protocol and backend routing: [docs/browser-bridge.md](./docs/browser-bridge.md).
@@ -407,9 +410,9 @@ them from lexi-frontend with:
 ```
 
 16 and 32 copy the web app's favicons; 48 and 128 are scaled from its
-512px icon. The panel and settings page draw the logo inline (the web app's
-`BrandLockup` SVG, in `currentColor`), and `icons/lexi-mark.svg` is the mark
-alone, used as a mask for the teal accent mark in the empty chat.
+512px icon. The side panel draws no logo of its own: Chrome's panel header
+already shows the icon and the name above it. `icons/lexi-mark.svg` is the
+mark alone, used as a mask for the teal accent mark in the empty chat.
 
 ---
 

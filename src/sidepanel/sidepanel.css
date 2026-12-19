@@ -221,22 +221,6 @@ body {
   background: var(--lexi-bg);
 }
 
-/* The web app's lockup (BrandLockup): the mark and the serif name, inline in
-   currentColor; two SVGs so a narrow panel can drop the name. */
-#lexi-brand {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex: 0 0 auto;
-  color: var(--lexi-text);
-}
-
-#lexi-mark,
-#lexi-logo {
-  display: block;
-  flex: 0 0 auto;
-}
-
 #model-picker {
   flex: 1 1 auto;
   min-width: 0;
@@ -251,11 +235,22 @@ body {
   text-overflow: ellipsis;
 }
 
+/* History and new chat sit just left of the gear. */
+#history-btn {
+  margin-left: auto;
+}
+
+#history-btn:not([hidden]) ~ #settings-btn {
+  margin-left: 0;
+}
+
+.header-icon-btn[hidden] {
+  display: none !important;
+}
+
+.header-icon-btn,
 #settings-btn {
   flex: 0 0 auto;
-  /* Far-right: the model picker is hidden in account mode, so the gear
-     anchors the right edge of the header on its own. */
-  margin-left: auto;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -268,9 +263,142 @@ body {
   transition: background-color 120ms ease, color 120ms ease;
 }
 
+#settings-btn {
+  /* Far-right: the model picker is hidden in account mode, so the gear
+     anchors the right edge of the header on its own. */
+  margin-left: auto;
+}
+
+.header-icon-btn {
+  margin-right: -6px; /* the three icons sit as one group */
+}
+
+.header-icon-btn:hover,
+.header-icon-btn[aria-expanded="true"],
 #settings-btn:hover {
   background: var(--lexi-hover);
   color: var(--lexi-text);
+}
+
+.header-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* The badge's ring and plus are cut in the header's own colour, also on hover. */
+.new-chat-badge,
+.new-chat-plus {
+  stroke: var(--lexi-bg);
+}
+
+#new-chat-btn:hover .new-chat-badge,
+#new-chat-btn:hover .new-chat-plus {
+  stroke: var(--lexi-hover);
+}
+
+/* ============================ CHAT HISTORY ============================= */
+
+#history-panel {
+  position: absolute;
+  top: 48px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  background: var(--lexi-bg);
+}
+
+#history-panel[hidden] {
+  display: none;
+}
+
+#history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px 6px;
+}
+
+#history-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--lexi-text);
+}
+
+#history-close {
+  border: none;
+  background: transparent;
+  color: var(--lexi-muted);
+  font-size: 13px;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+#history-close:hover {
+  background: var(--lexi-hover);
+  color: var(--lexi-text);
+}
+
+#history-status {
+  margin: 0;
+  padding: 0 14px;
+  font-size: 12px;
+  color: var(--lexi-muted);
+}
+
+#history-status:empty {
+  display: none;
+}
+
+#history-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 8px 12px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+}
+
+.history-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.history-item:hover,
+.history-item:focus-visible {
+  background: var(--lexi-hover);
+}
+
+.history-item[aria-current="true"] {
+  background: var(--lexi-surface);
+}
+
+.history-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--lexi-text);
+}
+
+.history-when {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--lexi-muted);
 }
 
 /* ============================ CONTEXT CHIP ============================= */
@@ -1097,26 +1225,118 @@ body {
   flex: 0 0 auto;
 }
 
-.lexi-thinking-text {
-  white-space: pre-wrap;
-}
-
 .lexi-thinking-settled .lexi-thinking-text {
-  display: -webkit-box;
-  -webkit-line-clamp: 6;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
   opacity: 0.75;
 }
 
-.lexi-tool-cards {
+/* A turn's tool calls: one muted line ("Browser Read Page…", then "Used 4
+   tools") that opens to a short list, one line per call. */
+.lexi-tool-steps {
+  font-size: 12px;
+  color: var(--lexi-muted);
+  margin-bottom: 8px;
+}
+
+.lexi-tool-steps > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.lexi-tool-steps > summary::-webkit-details-marker {
+  display: none;
+}
+
+.lexi-tool-steps > summary::after {
+  content: "›";
+  font-size: 13px;
+  line-height: 1;
+  transition: transform 0.15s ease;
+}
+
+.lexi-tool-steps[open] > summary::after {
+  transform: rotate(90deg);
+}
+
+.lexi-tool-steps > summary:hover {
+  color: var(--lexi-text);
+}
+
+.lexi-tool-steps-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lexi-tool-steps-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.6;
+}
+
+.lexi-tool-steps-running .lexi-tool-steps-dot {
+  background: var(--lexi-accent);
+  opacity: 1;
+  animation: lexi-tool-pulse 1.2s ease-in-out infinite;
+}
+
+.lexi-tool-steps.lexi-tool-error .lexi-tool-steps-dot {
+  background: var(--lexi-risk);
+}
+
+@keyframes lexi-tool-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.lexi-tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px 0 0 3px;
+  padding-left: 9px;
+  border-left: 1px solid var(--lexi-border);
+}
+
+.lexi-tool-card {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.lexi-tool-status {
+  flex: 0 0 12px;
+  text-align: center;
+  font-size: 10px;
+}
+
+.lexi-tool-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lexi-tool-card.lexi-tool-error {
+  color: var(--lexi-risk);
+}
+
+.lexi-artifact-cards {
   display: flex;
   flex-direction: column;
   gap: 6px;
   margin-bottom: 8px;
 }
 
-.lexi-tool-card,
 .lexi-artifact-card {
   display: flex;
   align-items: center;
@@ -1129,19 +1349,9 @@ body {
   font-size: 12px;
 }
 
-.lexi-tool-name,
 .lexi-artifact-label {
   color: var(--lexi-text);
   font-weight: 600;
-}
-
-.lexi-tool-status {
-  color: var(--lexi-muted);
-  font-size: 11px;
-}
-
-.lexi-tool-error .lexi-tool-status {
-  color: var(--lexi-risk);
 }
 
 .lexi-artifact-link {
@@ -1236,4 +1446,85 @@ body {
    effect. This rule restores the expected semantics for every element. */
 [hidden] {
   display: none !important;
+}
+
+/* ===================== LEXI ASKING (use a site, submit) ==================== */
+
+.lexi-ask-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--lexi-border);
+  border-radius: var(--lexi-r);
+  background: var(--lexi-surface);
+  font-size: 12.5px;
+}
+
+.lexi-ask-question {
+  font-weight: 600;
+  color: var(--lexi-text);
+  overflow-wrap: anywhere;
+}
+
+.lexi-ask-quote {
+  padding: 4px 8px;
+  border-left: 2px solid var(--lexi-border);
+  color: var(--lexi-text);
+  overflow-wrap: anywhere;
+}
+
+.lexi-ask-about {
+  font-size: 11.5px;
+  color: var(--lexi-muted);
+}
+
+.lexi-ask-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.lexi-ask-btn {
+  padding: 5px 10px;
+  border: 1px solid var(--lexi-border);
+  border-radius: 8px;
+  background: var(--lexi-bg);
+  color: var(--lexi-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.lexi-ask-btn:hover:not(:disabled) {
+  background: var(--lexi-hover);
+}
+
+.lexi-ask-btn.lexi-ask-primary {
+  border-color: var(--lexi-accent);
+  background: var(--lexi-accent);
+  color: var(--lexi-on-accent);
+}
+
+.lexi-ask-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.lexi-ask-settled .lexi-ask-about {
+  display: none;
+}
+
+.lexi-ask-outcome {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.lexi-ask-yes {
+  color: var(--lexi-ok);
+}
+
+.lexi-ask-no {
+  color: var(--lexi-muted);
 }

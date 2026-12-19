@@ -37,19 +37,25 @@ web chat → POST /api/chat (Deep Agents turn, any worker)
 - **Sites it can use without asking.** A list under the switch: SCC Online
   and Manupatra (off until ticked), plus every site the user picked "Always
   allow" for. Any other site is asked about first.
-- **Asks in Chrome.** A small Lexi window pops up:
+- **Asks in the side panel.** The question shows as a card in the panel's
+  chat; with no panel open, a small Lexi window pops up instead (a panel
+  closed mid-question moves it there):
   - before a session uses a site that isn't on the list (when it opens it,
     navigates to it, or finds its tab there after a link): "Allow for this
     task", "Always allow" (adds the site to the list) or "Don't allow";
   - before anything that changes something for real: submitting a form
     (a search doesn't count), paying, sending a message, uploading,
     downloading or deleting. It names the element and any text to type
-    (for a download, the file): "Allow" or "Don't allow". Reading, searching, clicking, typing into
-    fields and scrolling on a site the user let it use don't ask.
+    (for a download, the file): "Allow", "Always allow on <site>" (that
+    action on that site stops asking; not for paying or deleting) or
+    "Don't allow". Settings lists those with "Ask again" to take one back.
+    Reading, searching, clicking, typing into fields and scrolling on a
+    site the user let it use don't ask.
 
-  Closing the window, or no answer within 45 s, is a no. One window at a
-  time; later asks wait their turn. Only the ask page in its own window can
-  answer.
+  Closing the window, or no answer within 45 s, is a no. One question at a
+  time; later ones wait their turn, and one an earlier "Always allow"
+  already covers isn't asked. Only the side panel, or the ask page in its
+  own window, can answer.
 - **Run scope.** A session's tab is scoped to the sites the user let it use.
   Everything outside them is asked about again, navigation included.
 - **Never.** Lexi's denylist (payment, checkout and credential pages) is
@@ -124,8 +130,9 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
   Chrome Downloads folder with `chrome.downloads`, so it is fetched with
   their cookies: `url` (absolute http(s)), or by default the page the tab
   shows (a PDF open in it). A `url` on a site the session doesn't use yet asks
-  about that site first; then Chrome always asks "Lexi chat wants to download
-  a file on <site>", naming the file, and a no is `declined`. Waits up to
+  about that site first; then Lexi asks "Lexi wants to download
+  a file on <site>", naming the file (unless the user chose "Always allow"
+  for downloads there), and a no is `declined`. Waits up to
   20 s for the download to finish. `result: {filename, bytes, state, url}`:
   `filename` is the saved file's name without its folder, `bytes` what was
   received, `state` `complete`, or `in_progress` when it is still going

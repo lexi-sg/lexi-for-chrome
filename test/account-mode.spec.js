@@ -43,6 +43,32 @@ const MOCK_USAGE = { used: 3, limit: 100, period: 'month' };
 const ANSWER_TEXT =
   'This lease has a risky auto-renewal clause and a broad indemnification clause worth flagging.';
 const FOLLOW_UPS = ['What does the indemnification clause require?', 'Can the tenant terminate early?'];
+// The model's reasoning, streamed before the answer; the panel shows only "Thinking".
+const THINKING_TEXT = 'Investigating the renewal clause before answering.';
+// A TOOL_STEPS answer's tool calls: [block id, tool name].
+const TOOL_CALLS = [
+  ['tool-1', 'browser_open_tab'],
+  ['tool-2', 'browser_find_text'],
+  ['tool-3', 'browser_read_page'],
+];
+// The user's earlier chats, as GET /api/extension/chats lists them.
+const HISTORY = [
+  {
+    id: '11111111-1111-4111-8111-111111111111',
+    name: 'Vishaka on Indian Kanoon',
+    updated_at: new Date().toISOString(),
+    messages: [
+      { role: 'user', text: 'Find Vishaka v. State of Rajasthan.' },
+      { role: 'assistant', text: 'Found it: **Vishaka v. State of Rajasthan**, (1997) 6 SCC 241.' },
+    ],
+  },
+  {
+    id: '22222222-2222-4222-8222-222222222222',
+    name: 'Lease renewal question',
+    updated_at: '2026-11-02T10:00:00Z',
+    messages: [{ role: 'user', text: 'Is the renewal automatic?' }],
+  },
+];
 
 // Markdown an answer may carry: a bold citation around an italic case name,
 // italics holding bold, _underscore_ italics next to a snake_case word, HTML
@@ -117,8 +143,29 @@ function startMockBackend() {
       'cache-control': 'no-cache',
       connection: 'keep-alive',
     });
-    writeSse(res, 'stream_start', { conversation_id: 4242, public_uuid: 'mock-conv-uuid' });
+    // A message that goes on with an opened chat (sent by its uuid) streams in that chat.
+    const publicUuid = typeof parsed.conversation_id === 'string' ? parsed.conversation_id : 'mock-conv-uuid';
+    writeSse(res, 'stream_start', { conversation_id: 4242, public_uuid: publicUuid });
+    writeSse(res, 'thinking_delta', { delta: THINKING_TEXT });
     writeSse(res, 'block_start', { seq: 1, block_index: 0, block: { type: 'text', purpose: 'answer' } });
+
+    if (/TOOL_STEPS/.test(userMessage)) {
+      // Three tool calls (the second fails, the third never stops), then the answer.
+      TOOL_CALLS.forEach(([id, name], i) => {
+        writeSse(res, 'block_start', {
+          seq: 10 + i * 2,
+          block_index: i + 1,
+          block: { type: 'tool_use', id, name, status: 'running' },
+        });
+        if (i < 2) {
+          writeSse(res, 'block_stop', {
+            seq: 11 + i * 2,
+            block_index: i + 1,
+            final: { status: i === 1 ? 'error' : 'ok' },
+          });
+        }
+      });
+    }
 
     if (/SLOW_STREAM/.test(userMessage)) {
       writeSse(res, 'block_delta', { seq: 2, block_index: 0, delta: { kind: 'text', text: 'The lease runs for' } });
@@ -153,6 +200,25 @@ function startMockBackend() {
       let body = '';
       req.on('data', (c) => (body += c));
       req.on('end', () => handleChat(req, res, body));
+      return;
+    }
+    if (req.method === 'GET' && req.url.startsWith('/api/extension/chats')) {
+      calls.push({ url: req.url, method: req.method, headers: req.headers, body: '' });
+      const opened = /^\/api\/extension\/chats\/([^/?]+)\/messages/.exec(req.url);
+      const chat = opened && HISTORY.find((c) => c.id === decodeURIComponent(opened[1]));
+      if (opened && !chat) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end('{"detail":"Chat not found"}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify(
+          chat
+            ? { id: chat.id, name: chat.name, messages: chat.messages }
+            : HISTORY.map(({ id, name, updated_at }) => ({ id, name, updated_at })),
+        ),
+      );
       return;
     }
     res.writeHead(404);
@@ -374,7 +440,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     expect(/auto-renew|indemnif|arbitration/i.test(parsedBody.metadata.page_context.text)).toBe(true);
   });
 
-  test('streamed v2 block-SSE frames render the answer, and no follow-up questions are suggested', async () => {
+  test('streamed v2 block-SSE frames render the answer, its reasoning shows only as "Thinking", and no follow-up questions are suggested', async () => {
     const messages = panel.locator('#messages');
     await expect
       .poll(async () => (await messages.textContent()) || '', {
@@ -382,6 +448,9 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
         message: 'streamed answer text never rendered into #messages',
       })
       .toEqual(expect.stringContaining('auto-renewal'));
+
+    await expect(messages.locator('.lexi-thinking-text').last()).toHaveText('Thinking');
+    await expect(messages).not.toContainText(THINKING_TEXT);
 
     // The backend still sends its follow-up questions after the answer; the
     // panel shows none of them.
@@ -536,6 +605,80 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
 
     await follow.close();
     await tabs((id) => chrome.tabs.remove(id), otherTab.id);
+  });
+
+  test('an answer’s tool calls show as one line that opens to a short list', async () => {
+    await panel.locator('#prompt-input').fill('TOOL_STEPS: find the judgment.');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
+
+    const steps = panel.locator('.lexi-msg-assistant').last().locator('.lexi-tool-steps');
+    await expect(steps).toHaveCount(1);
+    // Settled: the one still running when the answer ended counts as done.
+    await expect(steps.locator('summary')).toHaveText('Used 3 tools · 1 failed');
+    const rows = steps.locator('.lexi-tool-card');
+    await expect(rows.first()).toBeHidden(); // closed until the user opens it
+    const closedHeight = await steps.evaluate((n) => n.getBoundingClientRect().height);
+    expect(closedHeight, 'the closed tool line takes more than one line').toBeLessThan(26);
+
+    await steps.locator('summary').click();
+    await expect(rows).toHaveText(['✓Browser Open Tab', '✕Browser Find Text', '✓Browser Read Page']);
+    await expect(rows.nth(1)).toHaveClass(/lexi-tool-error/);
+    await steps.locator('summary').click();
+  });
+
+  test('chat history lists the user’s chats; one opens and the next message goes on with it', async () => {
+    mockCalls.length = 0;
+    await expect(panel.locator('#history-btn')).toBeVisible();
+    await expect(panel.locator('#new-chat-btn')).toBeVisible();
+
+    await panel.locator('#history-btn').click();
+    const items = panel.locator('#history-list .history-item');
+    await expect(items).toHaveCount(2, { timeout: 10_000 });
+    await expect(items.locator('.history-name')).toHaveText(HISTORY.map((c) => c.name));
+    const listCall = mockCalls.find((c) => c.url.startsWith('/api/extension/chats'));
+    expect(listCall.headers.authorization).toBe(`Bearer ${FAKE_TOKEN}`);
+
+    await items.first().click();
+    await expect(panel.locator('#history-panel')).toBeHidden();
+    const messages = panel.locator('#messages');
+    await expect(messages.locator('.lexi-msg-user')).toHaveText([HISTORY[0].messages[0].text]);
+    await expect(messages.locator('.lexi-msg-assistant strong')).toHaveText('Vishaka v. State of Rajasthan');
+    await expect(messages).not.toContainText('auto-renewal'); // the earlier log is gone
+
+    await panel.locator('#prompt-input').fill('What did it hold?');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
+    const sent = JSON.parse(mockCalls.filter((c) => c.url === '/llm/chat').pop().body);
+    expect(sent.conversation_id).toBe(HISTORY[0].id);
+
+    // The chat now open is marked in the list.
+    await panel.locator('#history-btn').click();
+    await expect(items.first()).toHaveAttribute('aria-current', 'true');
+    await panel.keyboard.press('Escape');
+    await expect(panel.locator('#history-panel')).toBeHidden();
+  });
+
+  test('new chat empties the log and the next message starts a new conversation', async () => {
+    await panel.locator('#new-chat-btn').click();
+    await expect(panel.locator('#messages .lexi-msg')).toHaveCount(0);
+
+    mockCalls.length = 0;
+    await panel.locator('#prompt-input').fill('A fresh question.');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
+    const sent = JSON.parse(mockCalls.find((c) => c.url === '/llm/chat').body);
+    expect(sent.conversation_id).toBe(0);
+  });
+
+  test('new chat mid-answer stops the answer first', async () => {
+    await panel.locator('#prompt-input').fill('SLOW_REPLY: long one.');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#chat-stop-btn')).toBeVisible({ timeout: 10_000 });
+
+    await panel.locator('#new-chat-btn').click();
+    await expect(panel.locator('#chat-stop-btn')).toBeHidden({ timeout: 10_000 });
+    await expect(panel.locator('#messages .lexi-msg')).toHaveCount(0);
   });
 
   test('a chat 401 while the session is still valid keeps the user signed in', async () => {
