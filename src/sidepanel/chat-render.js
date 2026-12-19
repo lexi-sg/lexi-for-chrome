@@ -79,10 +79,10 @@ export function createRenderer(containerEl) {
 
     // Product-chat (v2 block-SSE) affordance state. Lazily created so the BYOK
     // chat/agent path (which only ever calls pushDelta/finalize) is unchanged.
-    let thinkingLine = null; // collapsed "Thinking…" line
-    let thinkingText = '';
-    let toolsWrap = null; // container for compact tool cards
-    const toolCards = new Map(); // tool block id -> card element
+    let thinkingLine = null; // the "Thinking" row
+    let toolSteps = null; // one collapsed line for all of the turn's tool calls
+    const toolCards = new Map(); // tool block id -> its row in the steps list
+    let artifactsWrap = null; // "Drafting …" cards
     let statusLine = null; // single self-replacing ephemeral status line
 
     function flush() {
@@ -91,13 +91,59 @@ export function createRenderer(containerEl) {
       scrollToBottom();
     }
 
-    function ensureToolsWrap() {
-      if (!toolsWrap) {
-        toolsWrap = document.createElement('div');
-        toolsWrap.className = 'lexi-tool-cards';
-        root.insertBefore(toolsWrap, body);
+    /** The turn's tool calls as a single line ("Browser Read Page…", then
+     *  "Used 4 tools") that opens to list them, one short row each. */
+    function ensureToolSteps() {
+      if (!toolSteps) {
+        toolSteps = document.createElement('details');
+        toolSteps.className = 'lexi-tool-steps';
+        const summary = document.createElement('summary');
+        const dot = document.createElement('span');
+        dot.className = 'lexi-tool-steps-dot';
+        const label = document.createElement('span');
+        label.className = 'lexi-tool-steps-label';
+        summary.append(dot, label);
+        const list = document.createElement('div');
+        list.className = 'lexi-tool-list';
+        toolSteps.append(summary, list);
+        root.insertBefore(toolSteps, artifactsWrap || body);
       }
-      return toolsWrap;
+      return toolSteps;
+    }
+
+    function updateToolSummary() {
+      if (!toolSteps) return;
+      const cards = [...toolCards.values()];
+      const running = cards.filter((c) => c.dataset.status === 'running');
+      const failed = cards.filter((c) => c.dataset.status === 'error').length;
+      let label;
+      if (running.length) {
+        label = `${running[running.length - 1].querySelector('.lexi-tool-name').textContent}…`;
+      } else {
+        label = `Used ${cards.length} tool${cards.length === 1 ? '' : 's'}`;
+        if (failed) label += ` · ${failed} failed`;
+      }
+      toolSteps.querySelector('.lexi-tool-steps-label').textContent = label;
+      toolSteps.classList.toggle('lexi-tool-steps-running', running.length > 0);
+      toolSteps.classList.toggle('lexi-tool-error', failed > 0);
+    }
+
+    function setToolStatus(card, status) {
+      const state = status === 'error' ? 'error' : status === 'running' ? 'running' : 'done';
+      card.dataset.status = state;
+      card.querySelector('.lexi-tool-status').textContent =
+        state === 'error' ? '✕' : state === 'done' ? '✓' : '';
+      card.classList.toggle('lexi-tool-error', state === 'error');
+      updateToolSummary();
+    }
+
+    function ensureArtifactsWrap() {
+      if (!artifactsWrap) {
+        artifactsWrap = document.createElement('div');
+        artifactsWrap.className = 'lexi-artifact-cards';
+        root.insertBefore(artifactsWrap, body);
+      }
+      return artifactsWrap;
     }
 
     function scheduleFlush() {
@@ -142,10 +188,10 @@ export function createRenderer(containerEl) {
 
       // ---- Product-chat (v2 block) affordances -----------------------------
 
-      /** Appends to the collapsed "Thinking…" line (mirrors web ThinkingBlock). */
+      /** Shows a "Thinking" row, never the model's reasoning text (as the web
+       *  app's ThinkingBlock does). */
       pushThinking(delta) {
         if (finalized || !delta) return;
-        thinkingText += delta;
         if (!thinkingLine) {
           thinkingLine = document.createElement('div');
           thinkingLine.className = 'lexi-thinking-line';
@@ -154,50 +200,48 @@ export function createRenderer(containerEl) {
           icon.textContent = '◷';
           const text = document.createElement('span');
           text.className = 'lexi-thinking-text';
+          text.textContent = 'Thinking';
           thinkingLine.append(icon, text);
           root.insertBefore(thinkingLine, body);
+          scrollToBottom();
         }
-        thinkingLine.querySelector('.lexi-thinking-text').textContent = thinkingText;
-        scrollToBottom();
       },
 
-      /** Settles the thinking line: clamp to a few lines, dim it. */
+      /** Settles the thinking row: dims it. */
       settleThinking() {
         if (thinkingLine) thinkingLine.classList.add('lexi-thinking-settled');
       },
 
-      /** Opens (or updates) a compact tool card keyed by the block's tool id. */
+      /** Adds (or updates) a tool call's row, keyed by the block's tool id. */
       openTool(id, name, status = 'running') {
-        const wrap = ensureToolsWrap();
+        const list = ensureToolSteps().querySelector('.lexi-tool-list');
         let card = toolCards.get(id);
         if (!card) {
           card = document.createElement('div');
           card.className = 'lexi-tool-card';
-          const nameEl = document.createElement('span');
-          nameEl.className = 'lexi-tool-name';
           const statusEl = document.createElement('span');
           statusEl.className = 'lexi-tool-status';
-          card.append(nameEl, statusEl);
-          wrap.appendChild(card);
+          const nameEl = document.createElement('span');
+          nameEl.className = 'lexi-tool-name';
+          card.append(statusEl, nameEl);
+          list.appendChild(card);
           toolCards.set(id, card);
         }
         card.querySelector('.lexi-tool-name').textContent = prettyToolName(name);
-        card.querySelector('.lexi-tool-status').textContent = status === 'ok' ? 'done' : status;
-        card.classList.toggle('lexi-tool-error', status === 'error');
+        setToolStatus(card, status);
         scrollToBottom();
       },
 
-      /** Finalizes a tool card's status from a block_stop `final` payload. */
+      /** Finalizes a tool call's status from a block_stop `final` payload. */
       settleTool(id, status) {
         const card = toolCards.get(id);
         if (!card) return;
-        card.querySelector('.lexi-tool-status').textContent = status === 'error' ? 'error' : 'done';
-        card.classList.toggle('lexi-tool-error', status === 'error');
+        setToolStatus(card, status === 'error' ? 'error' : 'done');
       },
 
       /** Renders a "Drafting {title}" artifact card with an Open-in-Lexi link. */
       openArtifact(title, deepLink) {
-        const wrap = ensureToolsWrap();
+        const wrap = ensureArtifactsWrap();
         const card = document.createElement('div');
         card.className = 'lexi-artifact-card';
         const label = document.createElement('span');
@@ -272,6 +316,11 @@ export function createRenderer(containerEl) {
         if (statusLine) {
           statusLine.remove();
           statusLine = null;
+        }
+
+        // A turn that ended (or was stopped) leaves no tool spinning.
+        for (const card of toolCards.values()) {
+          if (card.dataset.status === 'running') setToolStatus(card, 'done');
         }
 
         caret.remove();

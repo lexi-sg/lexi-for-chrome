@@ -17,6 +17,7 @@ import {
   LEXI_CHANNEL_CONFIG,
   BRIDGE_SITE_PRESETS,
   BRIDGE_HOST_ACCESS,
+  BRIDGE_ACTION_LABELS,
 } from '../config.js';
 import { getActiveConfig } from '../background/channel-config.js';
 import { isAllowedHost } from '../agent/host-scope.js';
@@ -62,9 +63,11 @@ async function init() {
   await refreshNanoRow();
   if (AGENT_MODE_AVAILABLE) {
     bridgeEnabledToggle.addEventListener('change', onBridgeEnabledToggle);
-    // "Always allow" in Chrome's ask window adds a site while this page is open.
+    // "Always allow" when Lexi asks adds a site or an action while this page is open.
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === 'local' && changes[STORAGE_KEYS.BRIDGE_SITES]) renderBridgeSites();
+      if (area === 'local' && (changes[STORAGE_KEYS.BRIDGE_SITES] || changes[STORAGE_KEYS.BRIDGE_ACTION_GRANTS])) {
+        renderBridgeSites();
+      }
     });
     await renderBridgeSites();
     setInterval(refreshBridgeStatus, BRIDGE_STATUS_POLL_MS);
@@ -407,6 +410,26 @@ async function renderBridgeSites() {
       await renderBridgeSites();
     });
     bridgeSitesList.appendChild(siteRow(null, host, '', remove));
+  }
+  // Actions the user chose "Always allow" for, per site.
+  const stored = await chrome.storage.local.get(STORAGE_KEYS.BRIDGE_ACTION_GRANTS);
+  const grants = stored[STORAGE_KEYS.BRIDGE_ACTION_GRANTS] || {};
+  for (const [host, classes] of Object.entries(grants)) {
+    if (!Array.isArray(classes) || !classes.length) continue;
+    const forget = document.createElement('button');
+    forget.type = 'button';
+    forget.className = 'btn btn-muted btn-small';
+    forget.textContent = 'Ask again';
+    forget.setAttribute('aria-label', `Ask again before acting on ${host}`);
+    forget.addEventListener('click', async () => {
+      forget.disabled = true;
+      const now = (await chrome.storage.local.get(STORAGE_KEYS.BRIDGE_ACTION_GRANTS))[STORAGE_KEYS.BRIDGE_ACTION_GRANTS] || {};
+      delete now[host];
+      await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_ACTION_GRANTS]: now });
+      await renderBridgeSites();
+    });
+    const what = classes.map((c) => BRIDGE_ACTION_LABELS[c] || c.toLowerCase()).join(', ');
+    bridgeSitesList.appendChild(siteRow(null, host, `Always allowed: ${what}`, forget));
   }
   await refreshBridgeStatus();
 }

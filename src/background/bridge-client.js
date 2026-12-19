@@ -6,13 +6,14 @@
 // Wire protocol: docs/browser-bridge.md.
 //
 // Chat may use any site, but a session only acts on the sites the user lets
-// it: those on their list (Options), and others they allow when Chrome asks
+// it: those on their list (Options), and others they allow when Lexi asks
 // (bridge-ask.js) as the session opens a site, navigates to one, or finds its
 // tab on one after a link. Every tool call runs through the service worker's
 // execTool in remote mode: the denylist, sensitive-field blocks and the
 // session's run scope apply, stored Agent Mode grants don't, and anything
-// Agent Mode would confirm is asked in Chrome too. A session's tab is a
-// background tab in a "Lexi" tab group with the red acting border.
+// Agent Mode would confirm is asked too (in the side panel, else a window).
+// A session's tab is a background tab in a "Lexi" tab group with the red
+// acting border.
 //
 // ES module. createBridge() takes the service-worker helpers it needs, so this
 // file has no import cycle with service-worker.js.
@@ -33,7 +34,7 @@ import {
 import { normalizeAllowedHosts, httpHostOf, isAllowedHost } from '../agent/host-scope.js';
 import { getActiveConfig } from './channel-config.js';
 import { isDenylisted } from './permission-manager.js';
-import { ask } from './bridge-ask.js';
+import { ask, canAlwaysAllow } from './bridge-ask.js';
 import { executableRefusal, isExecutableName, urlFileName } from './download-policy.js';
 
 const TAB_GROUP_TITLE = 'Lexi';
@@ -69,6 +70,30 @@ export async function trustedSites() {
 async function trustSites(hosts) {
   const sites = await trustedSites();
   await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_SITES]: [...new Set([...sites, ...hosts])] });
+}
+
+/** The actions the user lets Lexi chat do on each site without asking
+ * ("Always allow on <site>"): {host: [actionClass]}. */
+async function actionGrants() {
+  const data = await chrome.storage.local.get(STORAGE_KEYS.BRIDGE_ACTION_GRANTS);
+  const grants = data[STORAGE_KEYS.BRIDGE_ACTION_GRANTS];
+  return grants && typeof grants === 'object' ? grants : {};
+}
+
+/** Whether `actionClass` on `host` (or a site it is a subdomain of) is
+ * always allowed. Never for an action asked about every time. */
+async function actionAllowed(host, actionClass) {
+  if (!host || !canAlwaysAllow(actionClass)) return false;
+  const grants = await actionGrants();
+  return Object.entries(grants).some(
+    ([site, classes]) => isAllowedHost(host, [site]) && Array.isArray(classes) && classes.includes(actionClass),
+  );
+}
+
+async function allowAction(host, actionClass) {
+  const grants = await actionGrants();
+  grants[host] = [...new Set([...(grants[host] || []), actionClass])];
+  await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_ACTION_GRANTS]: grants });
 }
 
 /** "www.example.com" -> "example.com": a site covers its subdomains. */
@@ -383,10 +408,17 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
   async function allowHosts(s, hosts) {
     const blocked = hosts.find((host) => isDenylisted(`https://${host}`));
     if (blocked) throw new BridgeError('blocked', `${blocked} is on Lexi's denylist.`);
-    const trusted = await trustedSites();
-    const asking = hosts.filter((host) => !isAllowedHost(host, trusted) && !isAllowedHost(host, s.allowedHosts));
+    const notYetAllowed = async () => {
+      const trusted = await trustedSites();
+      return hosts.filter((host) => !isAllowedHost(host, trusted) && !isAllowedHost(host, s.allowedHosts));
+    };
+    const asking = await notYetAllowed();
     if (asking.length) {
-      const answer = await ask({ kind: 'site', hosts: asking });
+      // Queued behind another question, an "Always allow" there may cover these.
+      const answer = await ask(
+        { kind: 'site', hosts: asking },
+        { settled: async () => !(await notYetAllowed()).length },
+      );
       if (answer === 'no') {
         throw new BridgeError('declined', `The user did not let Lexi chat use ${asking.join(', ')}.`);
       }
@@ -395,17 +427,25 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     s.allowedHosts = normalizeAllowedHosts([...(s.allowedHosts || []), ...hosts]);
   }
 
-  /** execTool's confirm hook: ask the user about one action that needs it. */
+  /** execTool's confirm hook: ask the user about one action that needs it,
+   * unless they chose "Always allow" for it on this site. */
   async function confirmAction({ actionClass, tool, input, origin }) {
     const download = tool === 'download';
-    const answer = await ask({
-      kind: 'action',
-      host: bareHost(hostOfOrigin(download ? input.url : origin)),
-      action: actionClass,
-      element: download ? '' : (input && input.elementName) || '',
-      text: tool === 'type_text' ? (input && input.text) || '' : '',
-      file: download ? fileNameOf(input.url) : '',
-    });
+    const host = bareHost(hostOfOrigin(download ? input.url : origin));
+    const granted = () => actionAllowed(host, actionClass);
+    if (await granted()) return true;
+    const answer = await ask(
+      {
+        kind: 'action',
+        host,
+        action: actionClass,
+        element: download ? '' : (input && input.elementName) || '',
+        text: tool === 'type_text' ? (input && input.text) || '' : '',
+        file: download ? fileNameOf(input.url) : '',
+      },
+      { settled: granted },
+    );
+    if (answer === 'always' && host && canAlwaysAllow(actionClass)) await allowAction(host, actionClass);
     return answer !== 'no';
   }
 

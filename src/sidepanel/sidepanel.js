@@ -20,6 +20,7 @@ import {
   AGENT_MODE_AVAILABLE,
   BRIDGE_HOST_ACCESS,
   CHAT_PATH,
+  CHATS_PATH,
   LEXI_CHANNEL_CONFIG,
 } from '../config.js';
 import {
@@ -46,6 +47,12 @@ import { streamProductChat, questionCardText } from './product-chat-client.js';
 
 const el = {
   modelPicker: document.getElementById('model-picker'),
+  historyBtn: document.getElementById('history-btn'),
+  newChatBtn: document.getElementById('new-chat-btn'),
+  historyPanel: document.getElementById('history-panel'),
+  historyClose: document.getElementById('history-close'),
+  historyStatus: document.getElementById('history-status'),
+  historyList: document.getElementById('history-list'),
   settingsBtn: document.getElementById('settings-btn'),
   contextChip: document.getElementById('context-chip'),
   contextFavicon: document.getElementById('context-favicon'),
@@ -148,6 +155,8 @@ async function oneTurn(work) {
 
 /** Product-chat (account mode) conversation id, adopted from stream_start. */
 let productConversationId = 0;
+/** Its public uuid, as the chat history lists it. */
+let productConversationUuid = null;
 
 /** Quick action awaiting the user's question in the composer ("Screenshot &
  * ask" arms this; the next composer submit runs it). window.prompt() is not
@@ -232,6 +241,82 @@ function waitForPortMessage(type, { timeoutMs = 20000 } = {}) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Lexi chat asking the user (use a site, submit a form): a card in the chat
+// ---------------------------------------------------------------------------
+
+/** id -> card element, for the questions shown in this panel. */
+const askCards = new Map();
+
+const ASK_OUTCOMES = {
+  once: 'Allowed',
+  always: 'Always allowed',
+  no: 'Not allowed',
+  settled: 'Allowed',
+};
+
+/** Shows the service worker's question as a card with its choices. Every
+ * string is set as text: an element's name comes from the website. */
+function showAskCard(id, view) {
+  if (!id || askCards.has(id)) return;
+  const card = document.createElement('div');
+  card.className = 'lexi-msg lexi-ask-card';
+  card.setAttribute('role', 'group');
+  const question = document.createElement('div');
+  question.className = 'lexi-ask-question';
+  question.textContent = view.question || 'Lexi is asking';
+  card.setAttribute('aria-label', question.textContent);
+  card.appendChild(question);
+  for (const key of ['element', 'typed']) {
+    if (!view[key]) continue;
+    const quote = document.createElement('div');
+    quote.className = 'lexi-ask-quote';
+    quote.textContent = view[key];
+    card.appendChild(quote);
+  }
+  if (view.about) {
+    const about = document.createElement('div');
+    about.className = 'lexi-ask-about';
+    about.textContent = view.about;
+    card.appendChild(about);
+  }
+  const actions = document.createElement('div');
+  actions.className = 'lexi-ask-actions';
+  for (const choice of view.choices || []) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = choice.primary ? 'lexi-ask-btn lexi-ask-primary' : 'lexi-ask-btn';
+    button.dataset.answer = choice.answer;
+    button.textContent = choice.label;
+    button.addEventListener('click', () => answerAskCard(id, choice.answer));
+    actions.appendChild(button);
+  }
+  card.appendChild(actions);
+  el.messages.appendChild(card);
+  askCards.set(id, card);
+  el.messages.scrollTop = el.messages.scrollHeight;
+  actions.querySelector('.lexi-ask-primary')?.focus({ preventScroll: true });
+}
+
+function answerAskCard(id, answer) {
+  const card = askCards.get(id);
+  if (card) for (const button of card.querySelectorAll('button')) button.disabled = true;
+  chrome.runtime.sendMessage({ type: MSG.BRIDGE_ASK_ANSWER, id, answer }).catch(() => {});
+}
+
+/** The question was answered (here, in another panel, or it timed out). */
+function settleAskCard(id, answer) {
+  const card = askCards.get(id);
+  if (!card) return;
+  askCards.delete(id);
+  const actions = card.querySelector('.lexi-ask-actions');
+  const outcome = document.createElement('div');
+  outcome.className = `lexi-ask-outcome lexi-ask-${answer === 'no' ? 'no' : 'yes'}`;
+  outcome.textContent = ASK_OUTCOMES[answer] || 'Not allowed';
+  actions.replaceWith(outcome);
+  card.classList.add('lexi-ask-settled');
+}
+
 function handlePortMessage(msg) {
   if (!msg || !msg.type) return;
   // Any inbound message means the port is live — reset the backoff.
@@ -243,6 +328,15 @@ function handlePortMessage(msg) {
       pendingToolResults.delete(msg.toolUseId);
       resolve(msg);
     }
+    return;
+  }
+
+  if (msg.type === MSG.BRIDGE_ASK) {
+    showAskCard(msg.id, msg.view || {});
+    return;
+  }
+  if (msg.type === MSG.BRIDGE_ASK_DONE) {
+    settleAskCard(msg.id, msg.answer);
     return;
   }
 
@@ -361,8 +455,11 @@ function refreshAuthUI() {
   const showSignin = !signedIn && !nanoAvailable && !sessionExpired;
   if (el.signinScreen) el.signinScreen.hidden = !showSignin;
 
-  // Account chip only in account mode.
+  // Account chip, chat history and new chat only in account mode.
   if (el.accountChip) el.accountChip.hidden = !account;
+  el.historyBtn.hidden = !account;
+  el.newChatBtn.hidden = !account;
+  if (!account) closeHistory();
   if (account) refreshAccountChip();
 
   // The re-auth banner is driven separately by the session-expiry flow.
@@ -452,7 +549,10 @@ function startSignIn() {
 function clearChatSession() {
   chatConversation = [];
   productConversationId = 0;
+  productConversationUuid = null;
   if (el.messages) el.messages.innerHTML = '';
+  // A question Lexi is still waiting on stays answerable.
+  for (const card of askCards.values()) el.messages.appendChild(card);
 }
 
 function onAuthLost(expired) {
@@ -519,6 +619,139 @@ el.modelPicker.addEventListener('change', () => {
 });
 
 el.settingsBtn.addEventListener('click', () => chrome.runtime.openOptionsPage());
+
+// ---------------------------------------------------------------------------
+// Chats: start a new one, or open one of the user's earlier chats
+// ---------------------------------------------------------------------------
+
+/** Stops an answer in progress and resolves once Lexi is idle (or after 5 s). */
+async function settleChat() {
+  if (!chatBusy()) return true;
+  chatAbortController?.abort();
+  const deadline = Date.now() + 5000;
+  while (chatBusy() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return !chatBusy();
+}
+
+/** A fresh chat: an answer in progress stops, the log empties, and the next
+ * message starts a new conversation. */
+async function startNewChat() {
+  closeHistory();
+  if (!(await settleChat())) return;
+  clearChatSession();
+  el.promptInput.focus();
+}
+
+function closeHistory() {
+  el.historyPanel.hidden = true;
+  el.historyBtn.setAttribute('aria-expanded', 'false');
+}
+
+async function fetchChats(path) {
+  const response = await fetch(`${channelConfig.api_base}${CHATS_PATH}${path}`, {
+    headers: { Authorization: `Bearer ${settings.extensionToken}` },
+  });
+  if (response.status === 401) {
+    const err = new Error('refused');
+    err.name = 'AuthError';
+    throw err;
+  }
+  if (!response.ok) throw new Error(`Lexi returned HTTP ${response.status}.`);
+  return response.json();
+}
+
+/** "14:05" today, "Mon" this week, else "12 Dec". */
+function chatWhen(iso) {
+  const when = new Date(iso);
+  if (Number.isNaN(when.getTime())) return '';
+  const now = new Date();
+  if (when.toDateString() === now.toDateString()) {
+    return when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  if (now - when < 6 * 24 * 60 * 60 * 1000) return when.toLocaleDateString([], { weekday: 'short' });
+  return when.toLocaleDateString([], { day: 'numeric', month: 'short' });
+}
+
+async function openHistory() {
+  el.historyPanel.hidden = false;
+  el.historyBtn.setAttribute('aria-expanded', 'true');
+  el.historyList.textContent = '';
+  el.historyStatus.textContent = 'Loading your chats…';
+  let chats;
+  try {
+    chats = await fetchChats('?limit=40');
+  } catch (err) {
+    el.historyStatus.textContent =
+      err.name === 'AuthError' ? 'Lexi turned this down. Try again in a moment.' : 'Could not load your chats.';
+    if (err.name === 'AuthError') handleRefusedRequest('Lexi didn’t send your chats.');
+    return;
+  }
+  if (el.historyPanel.hidden) return;
+  el.historyStatus.textContent = chats.length ? '' : 'No chats yet.';
+  for (const chat of chats) {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'history-item';
+    if (chat.id === productConversationUuid) btn.setAttribute('aria-current', 'true');
+    const name = document.createElement('span');
+    name.className = 'history-name';
+    name.textContent = chat.name;
+    name.title = chat.name;
+    const when = document.createElement('span');
+    when.className = 'history-when';
+    when.textContent = chat.updated_at ? chatWhen(chat.updated_at) : '';
+    btn.append(name, when);
+    btn.addEventListener('click', () => openChat(chat.id));
+    li.appendChild(btn);
+    el.historyList.appendChild(li);
+  }
+}
+
+/** Shows an earlier chat in the log; the next message goes on with it. */
+async function openChat(id) {
+  closeHistory();
+  if (!(await settleChat())) return;
+  await oneTurn(async () => {
+    let chat;
+    try {
+      chat = await fetchChats(`/${encodeURIComponent(id)}/messages`);
+    } catch (err) {
+      if (err.name === 'AuthError') handleRefusedRequest('Lexi didn’t open that chat.');
+      else renderer.appendSystemNote('Could not open that chat.');
+      return;
+    }
+    clearChatSession();
+    for (const turn of chat.messages) {
+      if (turn.role === 'user') {
+        renderer.appendUser(turn.text);
+      } else {
+        const handle = renderer.startAssistant();
+        handle.pushDelta(turn.text);
+        handle.finalize();
+      }
+    }
+    productConversationId = chat.id;
+    productConversationUuid = chat.id;
+    el.messages.scrollTop = el.messages.scrollHeight;
+    el.promptInput.focus();
+  });
+}
+
+el.newChatBtn.addEventListener('click', startNewChat);
+el.historyBtn.addEventListener('click', () => {
+  if (el.historyPanel.hidden) openHistory();
+  else closeHistory();
+});
+el.historyClose.addEventListener('click', closeHistory);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !el.historyPanel.hidden) {
+    closeHistory();
+    el.historyBtn.focus();
+  }
+});
 
 // Sign-in / re-auth entry points.
 el.signinBtn?.addEventListener('click', () => startSignIn());
@@ -1306,6 +1539,7 @@ async function runProductChat(userMessage, opts = {}) {
     switch (evt.type) {
       case 'stream_start':
         productConversationId = evt.conversationId;
+        if (evt.publicUuid) productConversationUuid = evt.publicUuid;
         break;
       case 'text':
         handle.pushDelta(evt.delta);

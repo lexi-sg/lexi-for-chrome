@@ -24,6 +24,22 @@
            hermetic e2e seam), never surfaced to signed-in lawyers. -->
       <select id="model-picker" aria-label="Model" hidden></select>
 
+      <!-- Signed-in chat: earlier chats, and a fresh one. -->
+      <button id="history-btn" class="header-icon-btn" type="button" aria-label="Chat history" title="Chat history" aria-expanded="false" hidden>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+          <path d="M3 3v5h5" />
+          <path d="M12 7v5l3.5 2" />
+        </svg>
+      </button>
+      <button id="new-chat-btn" class="header-icon-btn" type="button" aria-label="New chat" title="New chat" hidden>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6.9 18.2A8.3 8.3 0 1 0 3.3 14.6L1.6 19.9Z" />
+          <circle class="new-chat-badge" cx="17.6" cy="17.6" r="5.4" fill="currentColor" stroke-width="2" />
+          <path class="new-chat-plus" d="M17.6 15.2v4.8M15.2 17.6h4.8" stroke-width="1.7" />
+        </svg>
+      </button>
+
       <button id="settings-btn" type="button" aria-label="Settings" title="Settings">
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
           <path fill="currentColor" d="M19.14 12.94a7.14 7.14 0 0 0 .05-.94 7.14 7.14 0 0 0-.05-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.3 7.3 0 0 0-1.63-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.5.42l-.36 2.54c-.59.24-1.14.56-1.63.94l-2.39-.96a.5.5 0 0 0-.61.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58a7.14 7.14 0 0 0-.05.94c0 .32.02.63.05.94L2.83 14.5a.5.5 0 0 0-.12.64l1.92 3.32c.14.24.42.32.61.22l2.39-.96c.49.38 1.04.7 1.63.94l.36 2.54a.5.5 0 0 0 .5.42h3.84a.5.5 0 0 0 .5-.42l.36-2.54c.59-.24 1.14-.56 1.63-.94l2.39.96c.24.1.5.02.61-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58ZM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7Z"/>
@@ -71,6 +87,16 @@
         <p id="signin-waiting" hidden>Waiting for sign-in in the new tab…</p>
       </div>
     </div>
+
+    <!-- ================== CHAT HISTORY ================== -->
+    <section id="history-panel" aria-label="Chat history" hidden>
+      <div id="history-head">
+        <span id="history-title">Recent chats</span>
+        <button id="history-close" type="button" aria-label="Close chat history" title="Close">✕</button>
+      </div>
+      <p id="history-status" role="status"></p>
+      <ul id="history-list"></ul>
+    </section>
 
     <!-- ================== MESSAGES LOG ================== -->
     <main id="messages" role="log" aria-live="polite" aria-label="Conversation"></main>

@@ -1,112 +1,182 @@
 // src/background/bridge-ask.js
 //
-// Asks the user, in a small Chrome window, before Lexi chat (the browser
-// bridge) uses a site that is not on their list, and before it does anything
-// Agent Mode would confirm (submit, pay, send, upload, download, delete).
-// Chat runs on the server, so this window is the only place the user can say
-// yes. One window at a time; closing it, or no answer within
-// BRIDGE_ASK_TIMEOUT_MS, is a no.
+// Asks the user before Lexi chat (the browser bridge) uses a site that is not
+// on their list, and before it does anything Agent Mode would confirm
+// (submit, pay, send, upload, download, delete). Chat runs on the server, so
+// this is the only place the user can say yes.
 //
-// Only the ask page itself, in the window opened for that question, can
-// answer it (answerAsk checks the sender), so a content script or a page
-// cannot approve anything.
+// Where: in the side panel, as a card in the chat, when a panel is open (the
+// service worker gives setPanelSurface() a way to post to its panels). With
+// no panel open, in a small Chrome window instead; a panel that closes while
+// it asks moves the question to that window. One question at a time; closing
+// the window, or no answer within BRIDGE_ASK_TIMEOUT_MS, is a no.
+//
+// Only Lexi's own pages can answer: the side panel, or the ask page in the
+// window opened for that question (answerAsk checks the sender), so a content
+// script or a web page cannot approve anything.
 
-import { BRIDGE_ASK_TIMEOUT_MS } from '../config.js';
+import { BRIDGE_ASK_TIMEOUT_MS, BRIDGE_ACTION_LABELS as ACTION_LABELS } from '../config.js';
 
 const ASK_PAGE = 'src/bridge/ask.html';
+const PANEL_PAGE = 'src/sidepanel/sidepanel.html';
 
-// What each action class asks for ("Lexi chat wants to <label> on <site>").
-const ACTION_LABELS = {
-  SUBMIT: 'submit a form',
-  PAY: 'make a payment',
-  SEND_MESSAGE: 'send a message',
-  UPLOAD: 'upload a file',
-  DOWNLOAD: 'download a file',
-  DELETE: 'delete something',
-  NAVIGATE_NEW_DOMAIN: 'go to another site',
-  CLICK: 'click',
-  TYPE: 'type into a field',
-  KEY: 'press a key',
-  KEY_PRESS: 'press a key',
-  SELECT: 'choose an option',
-};
+// Actions the user is asked about every time: no "Always" for them.
+const ASK_EVERY_TIME = new Set(['PAY', 'DELETE']);
 
-// id -> {finish(answer), windowId}
+// id -> {finish(answer), windowId, inPanel, view}
 const pending = new Map();
 let queue = Promise.resolve();
 
-/** A label for the action class, for the ask window and error messages. */
+// {show(id, view) -> boolean, done(id, answer)}: set by the service worker.
+let panelSurface = null;
+
+/** How the service worker reaches its open side panels. */
+export function setPanelSurface(surface) {
+  panelSurface = surface;
+}
+
+/** A label for the action class, for the question and error messages. */
 export function actionLabel(actionClass) {
   return ACTION_LABELS[actionClass] || `do “${String(actionClass || 'this').toLowerCase()}”`;
 }
 
+/** Whether the user may allow this action class on a site for good. */
+export function canAlwaysAllow(actionClass) {
+  return !ASK_EVERY_TIME.has(actionClass);
+}
+
 /**
- * ask(question) -> Promise<'once' | 'always' | 'no'>
+ * What the user sees: {question, element?, typed?, about, choices}. Every
+ * string is shown as text, never HTML (an element's name is the website's).
+ * choices: [{answer: 'once'|'always'|'no', label, primary?}]
+ */
+export function askView(question) {
+  if (question.kind === 'site') {
+    const hosts = (question.hosts || []).join(', ');
+    return {
+      question: `Lexi wants to use ${hosts} in this browser`,
+      about:
+        'It works in a background tab in the “Lexi” tab group, signed in as you are on that site. ' +
+        'It never types passwords, and asks again before it submits, sends, pays, uploads, downloads ' +
+        'or deletes anything. Close the tab to stop it.',
+      choices: [
+        { answer: 'once', label: 'Allow for this task', primary: true },
+        { answer: 'always', label: 'Always allow' },
+        { answer: 'no', label: 'Don’t allow' },
+      ],
+    };
+  }
+  const host = question.host || 'this site';
+  const choices = [{ answer: 'once', label: 'Allow', primary: true }];
+  if (canAlwaysAllow(question.action)) {
+    choices.push({ answer: 'always', label: `Always allow on ${host}` });
+  }
+  choices.push({ answer: 'no', label: 'Don’t allow' });
+  return {
+    question: `Lexi wants to ${actionLabel(question.action)} on ${host}`,
+    element: question.file
+      ? `File: “${String(question.file).slice(0, 120)}”`
+      : question.element
+        ? `On: “${String(question.element).slice(0, 120)}”`
+        : '',
+    typed: question.text ? `Text: “${String(question.text).slice(0, 200)}”` : '',
+    about: 'Check the Lexi tab before you allow it. Nothing happens if you don’t answer.',
+    choices,
+  };
+}
+
+/**
+ * ask(question, {settled}) -> Promise<'once' | 'always' | 'no' | 'settled'>
  *
  * question:
- *   {kind: 'site', hosts: string[]}            — Allow for this task / Always / No
- *   {kind: 'action', host, action, element?, text?, file?} — Allow / No
+ *   {kind: 'site', hosts: string[]}                  — Allow for this task / Always / No
+ *   {kind: 'action', host, action, element?, text?, file?} — Allow / Always (most) / No
+ *
+ * settled: checked when the question's turn comes, so a question queued
+ * behind another that already answered it (an "Always allow") is not asked
+ * again; true resolves 'settled'.
  */
-export function ask(question) {
-  const run = queue.then(() => show(question));
+export function ask(question, { settled = null } = {}) {
+  const run = queue.then(async () => {
+    if (settled && (await settled().catch(() => false))) return 'settled';
+    return show(question);
+  });
   queue = run.catch(() => {});
   return run;
 }
 
 function show(question) {
   const id = crypto.randomUUID();
-  const params = new URLSearchParams({ id, kind: question.kind });
-  if (question.kind === 'site') {
-    params.set('hosts', (question.hosts || []).join(','));
-  } else {
-    params.set('host', question.host || '');
-    params.set('action', actionLabel(question.action));
-    if (question.element) params.set('element', String(question.element).slice(0, 120));
-    if (question.text) params.set('text', String(question.text).slice(0, 200));
-    if (question.file) params.set('file', String(question.file).slice(0, 120));
-  }
+  const view = askView(question);
 
   return new Promise((resolve) => {
     let timer = null;
     const entry = {
       windowId: null,
+      inPanel: false,
+      view,
       finish(answer) {
         if (!pending.has(id)) return;
         pending.delete(id);
         clearTimeout(timer);
         if (entry.windowId !== null) chrome.windows.remove(entry.windowId).catch(() => {});
+        if (entry.inPanel && panelSurface) panelSurface.done(id, answer);
         resolve(answer);
       },
     };
     pending.set(id, entry);
     timer = setTimeout(() => entry.finish('no'), BRIDGE_ASK_TIMEOUT_MS);
-    chrome.windows
-      .create({
-        url: chrome.runtime.getURL(`${ASK_PAGE}?${params}`),
-        type: 'popup',
-        width: 460,
-        height: 360,
-        focused: true,
-      })
-      .then((win) => {
-        entry.windowId = win.id;
-        if (!pending.has(id)) chrome.windows.remove(win.id).catch(() => {});
-      })
-      .catch(() => entry.finish('no'));
+    entry.inPanel = !!(panelSurface && panelSurface.show(id, view));
+    if (!entry.inPanel) openWindow(id, entry);
   });
 }
 
+function openWindow(id, entry) {
+  const params = new URLSearchParams({ id, view: JSON.stringify(entry.view) });
+  chrome.windows
+    .create({
+      url: chrome.runtime.getURL(`${ASK_PAGE}?${params}`),
+      type: 'popup',
+      width: 460,
+      height: 380,
+      focused: true,
+    })
+    .then((win) => {
+      entry.windowId = win.id;
+      if (!pending.has(id)) chrome.windows.remove(win.id).catch(() => {});
+    })
+    .catch(() => entry.finish('no'));
+}
+
+/** The last side panel closed: its open questions move to a window. */
+export function panelsGone() {
+  for (const [id, entry] of pending) {
+    if (!entry.inPanel || entry.windowId !== null) continue;
+    entry.inPanel = false;
+    openWindow(id, entry);
+  }
+}
+
 /**
- * The ask page's answer. Accepted only from the ask page in the window opened
- * for that question; returns whether it was.
+ * An answer. Accepted only from the side panel (for a question shown there)
+ * or from the ask page in the window opened for that question; returns
+ * whether it was.
  */
 export function answerAsk(id, answer, sender) {
   const entry = pending.get(id);
-  if (!entry || !sender || !sender.tab) return false;
-  const page = chrome.runtime.getURL(ASK_PAGE);
-  if (!String(sender.url || '').startsWith(page) || sender.tab.windowId !== entry.windowId) return false;
+  if (!entry || !sender) return false;
+  const url = String(sender.url || '');
+  const fromPanel = entry.inPanel && url.startsWith(chrome.runtime.getURL(PANEL_PAGE));
+  const fromWindow =
+    url.startsWith(chrome.runtime.getURL(ASK_PAGE)) && !!sender.tab && sender.tab.windowId === entry.windowId;
+  if (!fromPanel && !fromWindow) return false;
   entry.finish(['once', 'always'].includes(answer) ? answer : 'no');
   return true;
+}
+
+/** Questions waiting in the side panel, for a panel that opens meanwhile. */
+export function panelQuestions() {
+  return [...pending].filter(([, e]) => e.inPanel).map(([id, e]) => ({ id, view: e.view }));
 }
 
 chrome.windows.onRemoved.addListener((windowId) => {

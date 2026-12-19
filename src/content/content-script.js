@@ -72,10 +72,6 @@
         var index = lexi().domIndex.buildIndex();
         response.elements = index.elements;
         response.signals = index.signals;
-        // Keep the pixel marks in sync with the latest index so a
-        // screenshot taken right after read_page shows the same [eN]
-        // labels the model just read as text (page_perception_design).
-        lexi().overlay.drawMarks(index.elements);
       }
       sendResponse(response);
     } catch (err) {
@@ -90,7 +86,6 @@
   function handleIndex(message, sendResponse) {
     try {
       var index = lexi().domIndex.buildIndex();
-      lexi().overlay.drawMarks(index.elements);
       sendResponse({
         type: MSG.CS_ELEMENTS,
         elements: index.elements,
