@@ -39,7 +39,7 @@ import {
   wasEverAttached,
 } from './cdp-driver.js';
 import { execute as executeTool } from './action-executor.js';
-import { createBridge } from './bridge-client.js';
+import { createBridge, offerTab } from './bridge-client.js';
 import { answerAsk, setPanelSurface, panelsGone, panelQuestions } from './bridge-ask.js';
 
 // Read-only observability of the CDP attach state, for the test harness
@@ -702,6 +702,12 @@ async function handleMessage(message, senderTabIdHint, { fromPort = false } = {}
       // reconnect delay tries again now (status() itself changes nothing).
       if (message.wake) bridge.sync({ now: true }).catch(() => {});
       return bridge.status();
+
+    case MSG.OFFER_PANEL_TAB:
+      // Only the side panel's own port can offer a tab of the user's: a
+      // runtime message could come from a content script.
+      if (fromPort) await offerTab(message.tabId);
+      return { type: MSG.OFFER_PANEL_TAB, ok: fromPort };
 
     default:
       return null;

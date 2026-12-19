@@ -1493,18 +1493,29 @@ function describeError(err) {
 // Lexi chat (account): the real product pipeline (/llm/chat, v2 block-SSE)
 // ---------------------------------------------------------------------------
 
-/** Captures the current page as a <page_context> payload for product chat. */
+/** Captures the current page as a <page_context> payload for product chat.
+ * Its `tab_id` lets Lexi chat work in this tab ("click the next page"); the
+ * service worker is told first, since it lets chat take only a tab the panel
+ * sent. */
 async function capturePageContext() {
   try {
-    const page = await requestExtractPage(currentTab.id);
+    const tabId = currentTab.id;
+    const page = await requestExtractPage(tabId);
+    await offerPanelTab(tabId);
     return {
       url: page.url || currentTab.url || '',
       title: page.title || currentTab.title || '',
       text: sanitize(page.text || ''),
+      tab_id: tabId,
     };
   } catch {
     return null;
   }
+}
+
+function offerPanelTab(tabId) {
+  port?.postMessage({ type: MSG.OFFER_PANEL_TAB, tabId });
+  return waitForPortMessage(MSG.OFFER_PANEL_TAB, { timeoutMs: 3000 }).catch(() => {});
 }
 
 /** Splits a data: URL into the inline-image shape the product chat expects. */
