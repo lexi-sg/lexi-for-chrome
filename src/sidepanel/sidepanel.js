@@ -47,6 +47,7 @@ import { streamProductChat, questionCardText } from './product-chat-client.js';
 
 const el = {
   modelPicker: document.getElementById('model-picker'),
+  chatTitle: document.getElementById('chat-title'),
   historyBtn: document.getElementById('history-btn'),
   newChatBtn: document.getElementById('new-chat-btn'),
   historyPanel: document.getElementById('history-panel'),
@@ -437,6 +438,7 @@ function refreshAuthUI() {
   if (el.signinScreen) el.signinScreen.hidden = !showSignin;
 
   // Chat history and new chat only in account mode.
+  el.chatTitle.hidden = !account;
   el.historyBtn.hidden = !account;
   el.newChatBtn.hidden = !account;
   if (!account) closeHistory();
@@ -487,6 +489,7 @@ function clearChatSession() {
   chatConversation = [];
   productConversationId = 0;
   productConversationUuid = null;
+  setChatTitle('');
   if (el.messages) el.messages.innerHTML = '';
   // A question Lexi is still waiting on stays answerable.
   for (const card of askCards.values()) el.messages.appendChild(card);
@@ -571,6 +574,36 @@ async function startNewChat() {
   if (!(await settleChat())) return;
   clearChatSession();
   el.promptInput.focus();
+}
+
+/** The header's title: the open chat's name, or "New chat" until it has one. */
+function setChatTitle(name) {
+  const named = typeof name === 'string' && !!name.trim() && !/^untitled/i.test(name.trim());
+  el.chatTitle.textContent = named ? name.trim() : 'New chat';
+  el.chatTitle.title = named ? name.trim() : '';
+  el.chatTitle.classList.toggle('is-new', !named);
+  return named;
+}
+
+/**
+ * Lexi names a new chat from its first message, in the background, so the
+ * name may not be there yet when the first answer ends: ask again a couple of
+ * times. Best effort only; a chat opened or started meanwhile wins.
+ */
+async function refreshChatTitle() {
+  const uuid = productConversationUuid;
+  if (!uuid || settings.authMode !== 'account' || el.chatTitle.title) return;
+  for (const wait of [0, 2000, 5000]) {
+    if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+    if (productConversationUuid !== uuid) return;
+    try {
+      const chat = await fetchChats(`/${encodeURIComponent(uuid)}/messages?limit=1`);
+      if (productConversationUuid !== uuid) return;
+      if (setChatTitle(chat.name)) return;
+    } catch {
+      return;
+    }
+  }
 }
 
 function closeHistory() {
@@ -664,6 +697,7 @@ async function openChat(id) {
     }
     productConversationId = chat.id;
     productConversationUuid = chat.id;
+    setChatTitle(chat.name);
     el.messages.scrollTop = el.messages.scrollHeight;
     el.promptInput.focus();
   });
@@ -1525,6 +1559,7 @@ async function runProductChat(userMessage, opts = {}) {
     el.sendBtn.disabled = sessionExpired;
     showChatStop(false);
     applyTabSwitchAfterRun();
+    refreshChatTitle();
   }
 }
 
