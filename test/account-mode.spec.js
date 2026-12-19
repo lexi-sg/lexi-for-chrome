@@ -70,6 +70,9 @@ const HISTORY = [
   },
 ];
 
+// The name Lexi gives a new chat, once it has made one.
+const NEW_CHAT_NAME = 'A fresh question about the lease';
+
 // Markdown an answer may carry: a bold citation around an italic case name,
 // italics holding bold, _underscore_ italics next to a snake_case word, HTML
 // that must stay text, and a quoted passage with a nested quote and a list.
@@ -104,6 +107,8 @@ function startMockBackend() {
   // Flipped by a TRIGGER_DEAD chat message: the token is revoked, so the
   // session endpoint answers 401 too.
   let sessionDead = false;
+  // How often the panel has asked for a new chat's name (see below).
+  let newChatLooks = 0;
 
   function writeSse(res, event, data) {
     res.write(`event: ${event}\n`);
@@ -204,6 +209,15 @@ function startMockBackend() {
     }
     if (req.method === 'GET' && req.url.startsWith('/api/extension/chats')) {
       calls.push({ url: req.url, method: req.method, headers: req.headers, body: '' });
+      // A new chat (the mock's own uuid) is named in the background: the
+      // first look finds no name yet, the next one has it.
+      if (req.url.startsWith('/api/extension/chats/mock-conv-uuid/messages')) {
+        newChatLooks += 1;
+        const name = newChatLooks > 1 ? NEW_CHAT_NAME : 'Untitled chat';
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'mock-conv-uuid', name, messages: [] }));
+        return;
+      }
       const opened = /^\/api\/extension\/chats\/([^/?]+)\/messages/.exec(req.url);
       const chat = opened && HISTORY.find((c) => c.id === decodeURIComponent(opened[1]));
       if (opened && !chat) {
@@ -225,7 +239,7 @@ function startMockBackend() {
     res.end('not found');
   });
 
-  return { server, calls, slow };
+  return { server, calls, slow, resetNewChatLooks: () => (newChatLooks = 0) };
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +313,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
   let mockServer;
   let mockCalls;
   let mockSlow;
+  let resetNewChatLooks;
   let fixturesUrl;
   let mockOrigin;
   let extensionId;
@@ -330,6 +345,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     mockServer = mock.server;
     mockCalls = mock.calls;
     mockSlow = mock.slow;
+    resetNewChatLooks = mock.resetNewChatLooks;
     await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
     mockOrigin = `http://127.0.0.1:${mockServer.address().port}`;
 
@@ -633,6 +649,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await expect(messages.locator('.lexi-msg-user')).toHaveText([HISTORY[0].messages[0].text]);
     await expect(messages.locator('.lexi-msg-assistant strong')).toHaveText('Vishaka v. State of Rajasthan');
     await expect(messages).not.toContainText('auto-renewal'); // the earlier log is gone
+    await expect(panel.locator('#chat-title')).toHaveText(HISTORY[0].name);
 
     await panel.locator('#prompt-input').fill('What did it hold?');
     await panel.locator('#send-btn').click();
@@ -647,16 +664,27 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await expect(panel.locator('#history-panel')).toBeHidden();
   });
 
-  test('new chat empties the log and the next message starts a new conversation', async () => {
+  test('new chat empties the log and the next message starts a new conversation, titled once Lexi names it', async () => {
+    const title = panel.locator('#chat-title');
     await panel.locator('#new-chat-btn').click();
     await expect(panel.locator('#messages .lexi-msg')).toHaveCount(0);
+    await expect(title).toHaveText('New chat');
+    await expect(title).toHaveClass(/is-new/);
 
     mockCalls.length = 0;
+    resetNewChatLooks();
     await panel.locator('#prompt-input').fill('A fresh question.');
     await panel.locator('#send-btn').click();
     await expect(panel.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
     const sent = JSON.parse(mockCalls.find((c) => c.url === '/llm/chat').body);
     expect(sent.conversation_id).toBe(0);
+
+    // Not named yet on the first look; the panel asks again and shows it.
+    await expect(title).toHaveText(NEW_CHAT_NAME, { timeout: 10_000 });
+    await expect(title).not.toHaveClass(/is-new/);
+    const looks = mockCalls.filter((c) => c.url.startsWith('/api/extension/chats/mock-conv-uuid/messages'));
+    expect(looks.length).toBeGreaterThan(1);
+    expect(looks[0].headers.authorization).toBe(`Bearer ${FAKE_TOKEN}`);
   });
 
   test('new chat mid-answer stops the answer first', async () => {

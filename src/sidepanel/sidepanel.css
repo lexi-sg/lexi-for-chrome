@@ -235,6 +235,23 @@ body {
   text-overflow: ellipsis;
 }
 
+/* The open chat's title, top left; "New chat" until Lexi has named it. */
+#chat-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--lexi-text);
+}
+
+#chat-title.is-new {
+  font-weight: 500;
+  color: var(--lexi-muted);
+}
+
 /* History and new chat sit just left of the gear. */
 #history-btn {
   margin-left: auto;
