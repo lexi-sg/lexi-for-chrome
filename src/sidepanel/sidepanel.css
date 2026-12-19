@@ -221,22 +221,6 @@ body {
   background: var(--lexi-bg);
 }
 
-/* The web app's lockup (BrandLockup): the mark and the serif name, inline in
-   currentColor; two SVGs so a narrow panel can drop the name. */
-#lexi-brand {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex: 0 0 auto;
-  color: var(--lexi-text);
-}
-
-#lexi-mark,
-#lexi-logo {
-  display: block;
-  flex: 0 0 auto;
-}
-
 #model-picker {
   flex: 1 1 auto;
   min-width: 0;

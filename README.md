@@ -410,9 +410,9 @@ them from lexi-frontend with:
 ```
 
 16 and 32 copy the web app's favicons; 48 and 128 are scaled from its
-512px icon. The panel and settings page draw the logo inline (the web app's
-`BrandLockup` SVG, in `currentColor`), and `icons/lexi-mark.svg` is the mark
-alone, used as a mask for the teal accent mark in the empty chat.
+512px icon. The side panel draws no logo of its own: Chrome's panel header
+already shows the icon and the name above it. `icons/lexi-mark.svg` is the
+mark alone, used as a mask for the teal accent mark in the empty chat.
 
 ---
 
