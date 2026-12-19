@@ -408,6 +408,9 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
   }
 
   const askPages = () => context.pages().filter((p) => p.url().includes('/src/bridge/ask.html'));
+  // What the extension told the server about the asks a command waited on.
+  const askingFor = (id) =>
+    mock.state.frames.filter((f) => f.type === 'asking' && f.id === id).map(({ type, id: _id, ...rest }) => rest);
 
   // Sends a command that makes Chrome ask the user, and answers the ask
   // window as the user would: `button` is #allow, #always or #deny; null
@@ -691,6 +694,12 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     const refused = await answering('#deny', () => mock.command('open', 's2', kanoon));
     expect(refused.question).toContain('Lexi wants to use indiankanoon.org');
     expect(refused.reply).toMatchObject({ ok: false, code: 'declined' });
+    // The server hears that Chrome is asking, where, and when it is over, so
+    // the chat can tell the user to answer in Chrome.
+    await expect.poll(() => askingFor(refused.reply.id)).toEqual([
+      { waiting: true, where: 'window', question: 'Lexi wants to use indiankanoon.org in this browser' },
+      { waiting: false, answer: 'no' },
+    ]);
 
     const allowed = await answering('#allow', () => mock.command('open', 's2', kanoon));
     expect(allowed.reply.ok, JSON.stringify(allowed.reply)).toBe(true);
@@ -702,6 +711,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     const toScc = await mock.command('tool', 's2', { name: 'navigate', input: { url: `${SCC}/` } });
     expect(toScc.ok, JSON.stringify(toScc)).toBe(true);
     expect(askPages()).toHaveLength(0);
+    expect(askingFor(toScc.id)).toEqual([]);
 
     // Another session asks again; closing the window is a no.
     expect((await mock.command('open', 's3', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] })).ok).toBe(true);
@@ -929,6 +939,10 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     const opened = await opening;
     expect(opened.ok, JSON.stringify(opened)).toBe(true);
     await expect(card.locator('.lexi-ask-outcome')).toHaveText('Allowed');
+    expect(askingFor(opened.id)).toEqual([
+      { waiting: true, where: 'panel', question: 'Lexi wants to use manupatrafast.in in this browser' },
+      { waiting: false, answer: 'once' },
+    ]);
 
     // An action question shows the button as the page names it.
     await mock.command('tool', 's7', { name: 'navigate', input: { url: `${MANUPATRA}/feedback` } });
@@ -938,7 +952,12 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await expect(action).toContainText('Lexi wants to submit a form on manupatrafast.in', { timeout: 15000 });
     await expect(action).toContainText('“Submit feedback”');
     await action.getByRole('button', { name: 'Don’t allow' }).click();
-    expect(await clicking).toMatchObject({ ok: false, code: 'declined' });
+    const clicked = await clicking;
+    expect(clicked).toMatchObject({ ok: false, code: 'declined' });
+    expect(askingFor(clicked.id)).toEqual([
+      { waiting: true, where: 'panel', question: 'Lexi wants to submit a form on manupatrafast.in' },
+      { waiting: false, answer: 'no' },
+    ]);
     await expect(action.locator('.lexi-ask-outcome')).toHaveText('Not allowed');
     expect(askPages()).toHaveLength(0);
 
@@ -953,6 +972,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await ask.locator('#allow').click();
     const allowed = await again;
     expect(allowed.ok, JSON.stringify(allowed)).toBe(true);
+    expect(askingFor(allowed.id).map((a) => a.where || a.answer)).toEqual(['panel', 'window', 'once']);
     await mock.command('close', 's7', {});
     await page.close();
   });

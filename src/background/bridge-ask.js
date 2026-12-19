@@ -14,6 +14,12 @@
 // Only Lexi's own pages can answer: the side panel, or the ask page in the
 // window opened for that question (answerAsk checks the sender), so a content
 // script or a web page cannot approve anything.
+//
+// notify(state), when given, hears where the question is while it waits:
+// {waiting: true, where: 'panel' | 'window', question} when it is shown (again
+// when a closing panel moves it to a window), {waiting: false, answer} when it
+// ends. The bridge passes it on to the server, so the chat that asked can tell
+// the user to answer in Chrome.
 
 import { BRIDGE_ASK_TIMEOUT_MS, BRIDGE_ACTION_LABELS as ACTION_LABELS } from '../config.js';
 
@@ -23,7 +29,7 @@ const PANEL_PAGE = 'src/sidepanel/sidepanel.html';
 // Actions the user is asked about every time: no "Always" for them.
 const ASK_EVERY_TIME = new Set(['PAY', 'DELETE']);
 
-// id -> {finish(answer), windowId, inPanel, view}
+// id -> {finish(answer), windowId, inPanel, view, notify}
 const pending = new Map();
 let queue = Promise.resolve();
 
@@ -95,17 +101,31 @@ export function askView(question) {
  * settled: checked when the question's turn comes, so a question queued
  * behind another that already answered it (an "Always allow") is not asked
  * again; true resolves 'settled'.
+ * notify: see the header; never told about a question that was not shown.
  */
-export function ask(question, { settled = null } = {}) {
+export function ask(question, { settled = null, notify = null } = {}) {
   const run = queue.then(async () => {
     if (settled && (await settled().catch(() => false))) return 'settled';
-    return show(question);
+    return show(question, notify);
   });
   queue = run.catch(() => {});
   return run;
 }
 
-function show(question) {
+function tell(entry, state) {
+  if (typeof entry.notify !== 'function') return;
+  try {
+    entry.notify(state);
+  } catch {
+    // Telling the server is best effort: the question stands either way.
+  }
+}
+
+function shown(entry) {
+  tell(entry, { waiting: true, where: entry.inPanel ? 'panel' : 'window', question: entry.view.question });
+}
+
+function show(question, notify = null) {
   const id = crypto.randomUUID();
   const view = askView(question);
 
@@ -115,12 +135,14 @@ function show(question) {
       windowId: null,
       inPanel: false,
       view,
+      notify,
       finish(answer) {
         if (!pending.has(id)) return;
         pending.delete(id);
         clearTimeout(timer);
         if (entry.windowId !== null) chrome.windows.remove(entry.windowId).catch(() => {});
         if (entry.inPanel && panelSurface) panelSurface.done(id, answer);
+        tell(entry, { waiting: false, answer });
         resolve(answer);
       },
     };
@@ -128,6 +150,7 @@ function show(question) {
     timer = setTimeout(() => entry.finish('no'), BRIDGE_ASK_TIMEOUT_MS);
     entry.inPanel = !!(panelSurface && panelSurface.show(id, view));
     if (!entry.inPanel) openWindow(id, entry);
+    shown(entry);
   });
 }
 
@@ -154,6 +177,7 @@ export function panelsGone() {
     if (!entry.inPanel || entry.windowId !== null) continue;
     entry.inPanel = false;
     openWindow(id, entry);
+    shown(entry);
   }
 }
 

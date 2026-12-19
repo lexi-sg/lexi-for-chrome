@@ -412,7 +412,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
       if (typeof session !== 'string' || !session) throw new BridgeError('bad_request', 'A command needs a session.');
       const a = args && typeof args === 'object' ? args : {};
       let result;
-      if (op === 'open') result = await openSession(session, a);
+      if (op === 'open') result = await openSession(session, a, id);
       else if (op === 'tool') result = await runTool(session, a, id);
       else if (op === 'close') result = await closeSession(session, a);
       else throw new BridgeError('bad_request', `Unknown op: ${op}`);
@@ -429,11 +429,23 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
   }
 
   /**
+   * While Chrome asks the user about a command (a site to allow, an action to
+   * confirm), the server hears it, so the chat that sent the command can say
+   * it is waiting for them and where to answer: `asking` with the command's
+   * id, `waiting: true`, `where` ('panel' | 'window') and the question shown,
+   * then `waiting: false` once it is answered or has timed out.
+   */
+  function askingNotice(commandId) {
+    if (typeof commandId !== 'string' || !commandId) return null;
+    return (state) => send({ type: 'asking', id: commandId, ...state });
+  }
+
+  /**
    * Let session `s` use `hosts`: those on the user's list or already allowed
    * for it pass, Chrome asks about the rest (several at once: one site's
    * hosts). Adds them to its scope; a no throws `declined`.
    */
-  async function allowHosts(s, hosts) {
+  async function allowHosts(s, hosts, commandId) {
     const blocked = hosts.find((host) => isDenylisted(`https://${host}`));
     if (blocked) throw new BridgeError('blocked', `${blocked} is on Lexi's denylist.`);
     const notYetAllowed = async () => {
@@ -445,7 +457,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
       // Queued behind another question, an "Always allow" there may cover these.
       const answer = await ask(
         { kind: 'site', hosts: asking },
-        { settled: async () => !(await notYetAllowed()).length },
+        { settled: async () => !(await notYetAllowed()).length, notify: askingNotice(commandId) },
       );
       if (answer === 'no') {
         throw new BridgeError('declined', `The user did not let Lexi chat use ${asking.join(', ')}.`);
@@ -457,7 +469,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
 
   /** execTool's confirm hook: ask the user about one action that needs it,
    * unless they chose "Always allow" for it on this site. */
-  async function confirmAction({ actionClass, tool, input, origin }) {
+  async function confirmAction({ actionClass, tool, input, origin }, commandId) {
     const download = tool === 'download';
     const host = bareHost(hostOfOrigin(download ? input.url : origin));
     const granted = () => actionAllowed(host, actionClass);
@@ -471,14 +483,14 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
         text: tool === 'type_text' ? (input && input.text) || '' : '',
         file: download ? fileNameOf(input.url) : '',
       },
-      { settled: granted },
+      { settled: granted, notify: askingNotice(commandId) },
     );
     if (answer === 'always' && host && canAlwaysAllow(actionClass)) await allowAction(host, actionClass);
     return answer !== 'no';
   }
 
-  async function openSession(sessionId, { url, allowed_hosts: allowedHosts, tab_id: tabId }) {
-    if (tabId !== undefined && tabId !== null) return useOfferedTab(sessionId, tabId);
+  async function openSession(sessionId, { url, allowed_hosts: allowedHosts, tab_id: tabId }, commandId) {
+    if (tabId !== undefined && tabId !== null) return useOfferedTab(sessionId, tabId, commandId);
     let target;
     try {
       target = new URL(String(url || ''));
@@ -497,7 +509,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     const existing = sessions.get(sessionId);
     const live = !!existing && (await tabExists(existing.tabId));
     const s = live ? existing : { tabId: null, allowedHosts: [] };
-    await allowHosts(s, scope);
+    await allowHosts(s, scope, commandId);
     s.lastUsed = Date.now();
     if (live) {
       sessions.set(sessionId, s);
@@ -526,7 +538,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
    * the acting border while it is Lexi's, and closing the session never
    * closes it. A tab has one session: an earlier one on it is let go.
    */
-  async function useOfferedTab(sessionId, tabId) {
+  async function useOfferedTab(sessionId, tabId, commandId) {
     if (typeof tabId !== 'number' || !(await wasOffered(tabId))) {
       throw new BridgeError('blocked', 'That tab was not sent from Lexi’s side panel.');
     }
@@ -543,7 +555,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     }
     const mine = sessions.get(sessionId);
     const s = mine && mine.tabId === tabId ? mine : { tabId, allowedHosts: [], userTab: true };
-    await allowHosts(s, [bareHost(host)]);
+    await allowHosts(s, [bareHost(host)], commandId);
     s.lastUsed = Date.now();
     sessions.set(sessionId, s);
     await saveSessions();
@@ -584,7 +596,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     if (name === 'navigate' || name === 'download') host = httpHostOf(String(args.url || ''));
     else if (name !== 'go_back') host = httpHostOf((await pageOf(s.tabId).catch(() => ({}))).url || '');
     if (host && !isAllowedHost(host, s.allowedHosts)) {
-      await allowHosts(s, [bareHost(host)]);
+      await allowHosts(s, [bareHost(host)], commandId);
       await saveSessions();
     }
     // Re-assert the session's scope: a side panel closing on this tab clears
@@ -592,7 +604,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     await setRunScope(s.tabId, s.allowedHosts);
     const res = await execTool({ tool: name, input: args, toolUseId: `bridge:${commandId}` }, s.tabId, {
       remote: true,
-      confirm: confirmAction,
+      confirm: (question) => confirmAction(question, commandId),
     });
     if (!res.ok) throw new BridgeError(res.code || 'tool_failed', res.error || `${name} failed.`);
     const result = res.result && typeof res.result === 'object' && !Array.isArray(res.result) ? res.result : { value: res.result };
