@@ -60,6 +60,7 @@ export const MSG = {
   BRIDGE_ASK_ANSWER: 'BRIDGE_ASK_ANSWER', // ask window or side panel -> SW: {id, answer}
   BRIDGE_ASK: 'BRIDGE_ASK', // SW -> side panel: {id, view} a question for the user
   BRIDGE_ASK_DONE: 'BRIDGE_ASK_DONE', // SW -> side panel: {id, answer} it was answered or timed out
+  OFFER_PANEL_TAB: 'OFFER_PANEL_TAB', // side panel -> SW: {tabId} sent with a message, so Lexi chat may work in it
 
   // Content-script channel (SW <-> Content script, via tabs.sendMessage)
   CS_EXTRACT: 'CS_EXTRACT',
@@ -230,9 +231,14 @@ export const BRIDGE_TOOLS = [
   'wait_for',
   'download',
 ];
-// chrome.storage.session key: {[sessionId]: {tabId, allowedHosts}} for the
-// bridge's open sessions, so a service-worker restart keeps them.
+// chrome.storage.session key: {[sessionId]: {tabId, allowedHosts, userTab}}
+// for the bridge's open sessions, so a service-worker restart keeps them.
 export const BRIDGE_SESSIONS_KEY = 'lexi_bridge_sessions';
+// chrome.storage.session key: {[tabId]: offeredAt} for the tabs the side
+// panel sent with a message: the only tabs of the user's own that Lexi chat
+// may work in (`open` with `tab_id`), for PANEL_TAB_OFFER_MS after.
+export const BRIDGE_OFFERED_TABS_KEY = 'lexi_bridge_offered_tabs';
+export const PANEL_TAB_OFFER_MS = 30 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // Anthropic API endpoints — RETAINED for the UI-less BYOK escape hatch (the

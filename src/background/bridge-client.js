@@ -13,7 +13,9 @@
 // session's run scope apply, stored Agent Mode grants don't, and anything
 // Agent Mode would confirm is asked too (in the side panel, else a window).
 // A session's tab is a background tab in a "Lexi" tab group with the red
-// acting border.
+// acting border, or the user's own tab when the side panel offered it with
+// their message (`open` with `tab_id`): then the session works where the user
+// is, with the same asks, and never closes that tab.
 //
 // ES module. createBridge() takes the service-worker helpers it needs, so this
 // file has no import cycle with service-worker.js.
@@ -30,6 +32,8 @@ import {
   BRIDGE_TOOLS,
   BRIDGE_SESSIONS_KEY,
   BRIDGE_HOST_ACCESS,
+  BRIDGE_OFFERED_TABS_KEY,
+  PANEL_TAB_OFFER_MS,
 } from '../config.js';
 import { normalizeAllowedHosts, httpHostOf, isAllowedHost } from '../agent/host-scope.js';
 import { getActiveConfig } from './channel-config.js';
@@ -130,6 +134,29 @@ async function tabExists(tabId) {
   }
 }
 
+async function offeredTabs() {
+  const data = await chrome.storage.session.get(BRIDGE_OFFERED_TABS_KEY).catch(() => ({}));
+  const offers = data && data[BRIDGE_OFFERED_TABS_KEY];
+  return offers && typeof offers === 'object' ? offers : {};
+}
+
+/** The side panel sent this tab with the user's message: Lexi chat may work
+ * in it for a while (PANEL_TAB_OFFER_MS). */
+export async function offerTab(tabId) {
+  if (typeof tabId !== 'number') return;
+  const now = Date.now();
+  const offers = Object.fromEntries(
+    Object.entries(await offeredTabs()).filter(([, at]) => now - at < PANEL_TAB_OFFER_MS),
+  );
+  offers[tabId] = now;
+  await chrome.storage.session.set({ [BRIDGE_OFFERED_TABS_KEY]: offers }).catch(() => {});
+}
+
+async function wasOffered(tabId) {
+  const at = (await offeredTabs())[tabId];
+  return typeof at === 'number' && Date.now() - at < PANEL_TAB_OFFER_MS;
+}
+
 async function pageOf(tabId) {
   const tab = await chrome.tabs.get(tabId);
   return { url: tab.url || tab.pendingUrl || '', title: tab.title || '' };
@@ -204,7 +231,8 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
   let connectionId = null;
   let syncChain = Promise.resolve();
 
-  // sessionId -> {tabId, allowedHosts, lastUsed}; mirrored to session storage.
+  // sessionId -> {tabId, allowedHosts, lastUsed, userTab}; mirrored to session
+  // storage. `userTab`: the user's own tab, offered by the side panel.
   const sessions = new Map();
   let sessionsLoaded = false;
 
@@ -449,7 +477,8 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     return answer !== 'no';
   }
 
-  async function openSession(sessionId, { url, allowed_hosts: allowedHosts }) {
+  async function openSession(sessionId, { url, allowed_hosts: allowedHosts, tab_id: tabId }) {
+    if (tabId !== undefined && tabId !== null) return useOfferedTab(sessionId, tabId);
     let target;
     try {
       target = new URL(String(url || ''));
@@ -487,6 +516,40 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     }
     await startControl(s.tabId).catch(() => {});
     return pageOf(s.tabId);
+  }
+
+  /**
+   * `open` with `tab_id`: work in the user's own tab, one the side panel
+   * offered with their message (no other tab of theirs can be taken). Scoped
+   * to the site the tab is on now, asked about first when it isn't on their
+   * list. The tab stays where it is (not moved into the Lexi group), shows
+   * the acting border while it is Lexi's, and closing the session never
+   * closes it. A tab has one session: an earlier one on it is let go.
+   */
+  async function useOfferedTab(sessionId, tabId) {
+    if (typeof tabId !== 'number' || !(await wasOffered(tabId))) {
+      throw new BridgeError('blocked', 'That tab was not sent from Lexi’s side panel.');
+    }
+    if (!(await tabExists(tabId))) throw new BridgeError('tab_closed', 'The user closed that tab.');
+    const page = await pageOf(tabId);
+    const host = httpHostOf(page.url);
+    if (!host) throw new BridgeError('blocked', 'That tab is not on a website Lexi can use.');
+
+    await loadSessions();
+    const existing = sessions.get(sessionId);
+    if (existing && existing.tabId !== tabId) await releaseSession(sessionId);
+    for (const [id, other] of [...sessions]) {
+      if (id !== sessionId && other.tabId === tabId) sessions.delete(id);
+    }
+    const mine = sessions.get(sessionId);
+    const s = mine && mine.tabId === tabId ? mine : { tabId, allowedHosts: [], userTab: true };
+    await allowHosts(s, [bareHost(host)]);
+    s.lastUsed = Date.now();
+    sessions.set(sessionId, s);
+    await saveSessions();
+    await setRunScope(tabId, s.allowedHosts);
+    await startControl(tabId).catch(() => {});
+    return { ...(await pageOf(tabId)), current_tab: true };
   }
 
   async function sessionTab(sessionId) {
@@ -543,7 +606,8 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     sessions.delete(sessionId);
     await saveSessions();
     await endControl(s.tabId).catch(() => {});
-    if (!keepTab) await chrome.tabs.remove(s.tabId).catch(() => {});
+    // The user's own tab is theirs to close.
+    if (!keepTab && !s.userTab) await chrome.tabs.remove(s.tabId).catch(() => {});
     return { closed: true };
   }
 

@@ -788,6 +788,50 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await page.close();
   });
 
+  test('a tab the side panel did not send cannot be taken', async () => {
+    const page = await context.newPage();
+    await page.goto(`${SCC}/results`, { waitUntil: 'load' });
+    const [tab] = await sw.evaluate(() => chrome.tabs.query({ url: 'https://www.scconline.com/results' }));
+    const reply = await mock.command('open', 'own0', { url: `${SCC}/results`, tab_id: tab.id });
+    expect(reply).toMatchObject({ ok: false, code: 'blocked' });
+    expect(page.url()).toBe(`${SCC}/results`);
+    await page.close();
+  });
+
+  test('a task on the open page works in that tab, which stays put and is never closed by Lexi', async () => {
+    const { page, panel } = await openPanel();
+    const before = mock.state.chats.length;
+    await panel.locator('#prompt-input').fill('Search this site for State of Example v. Rao.');
+    await panel.locator('#send-btn').click();
+    await expect.poll(() => mock.state.chats.length).toBe(before + 1);
+    const tabId = mock.state.chats[before].body.metadata.page_context.tab_id;
+    expect(typeof tabId).toBe('number');
+    await expect(panel.locator('#messages')).toContainText(CHAT_ANSWER, { timeout: 20000 });
+    const tabsBefore = await sessionTabs();
+
+    const opened = await mock.command('open', 'own1', { url: `${SCC}/`, allowed_hosts: ['scconline.com'], tab_id: tabId });
+    expect(opened.ok, JSON.stringify(opened)).toBe(true);
+    expect(opened.result).toMatchObject({ url: `${SCC}/`, current_tab: true });
+    const tabsAfter = await sessionTabs();
+    expect(tabsAfter).toHaveLength(tabsBefore.length); // no new tab
+    expect(tabsAfter.find((t) => t.id === tabId)).toMatchObject({ group: null }); // not moved into the Lexi group
+
+    const box = await refByName('own1', 'Search judgments');
+    const typed = await mock.command('tool', 'own1', {
+      name: 'type_text',
+      input: { ref: box, text: 'State of Example v. Rao', submit: true },
+    });
+    expect(typed.ok, JSON.stringify(typed)).toBe(true);
+    await expect.poll(() => page.url(), { timeout: 15000 }).toContain('/results'); // in the user's own tab
+
+    expect(await mock.command('close', 'own1', { keep_tab: false })).toMatchObject({ ok: true });
+    expect(await sw.evaluate((id) => chrome.tabs.get(id).then((t) => !!t), tabId)).toBe(true);
+    const after = await mock.command('tool', 'own1', { name: 'read_page', input: {} });
+    expect(after).toMatchObject({ ok: false, code: 'no_session' });
+    await panel.close();
+    await page.close();
+  });
+
   test('a question Lexi stops to ask is shown, and the reply goes to the same chat', async () => {
     const { page, panel } = await openPanel();
     await panel.locator('#prompt-input').fill('ASK_TASK find Rao.');

@@ -12,7 +12,10 @@ office's IP.
 A task typed in the side panel runs the same way: the panel sends the user's
 words to Lexi chat (`POST /llm/chat`) with the open page as context, Lexi
 decides whether the task needs the browser, and the panel offers the switch
-below when it is off. The extension has no agent loop of its own.
+below when it is off. The extension has no agent loop of its own. The panel
+sends the open tab's id with the page, so a task on that page ("open the
+second result", "fill in this form") runs in that tab, not a new one
+(`open` with `tab_id`, below).
 
 ```
 web chat → POST /api/chat (Deep Agents turn, any worker)
@@ -117,6 +120,18 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
   then opens a background tab at `url` in the "Lexi" tab group, scoped to
   `allowed_hosts`, and waits for it to load. If the session already has a
   tab, navigates it instead. `result: {url, title}`.
+
+  With `tab_id` (an integer), the session works in the user's own tab
+  instead: the tab the side panel had open when it sent the message, given
+  as `metadata.page_context.tab_id`. Only a tab the panel sent in the last
+  30 minutes can be taken, else `blocked`. Asks the user about the site the
+  tab is on now if it isn't on their list (`url` and `allowed_hosts` are not
+  used), scopes the session to that site, and shows the acting border; the
+  tab is not moved or reloaded, and `close` never closes it (`keep_tab` is
+  ignored). A tab has one session: opening it again from another session
+  lets the earlier one go. `result: {url, title, current_tab: true}`. An
+  extension from before `tab_id` ignores it and opens a new tab at `url`,
+  without `current_tab`, so the server sends the page's `url` too.
 - **`tool`** `args: {name, input}`. Runs one tool on the session's tab.
   `name` is one of `read_page`, `find_text`, `click`, `type_text`,
   `select_option`, `press_key`, `scroll`, `navigate`, `go_back`, `wait_for`,
