@@ -325,17 +325,6 @@ async function tidyPanelChrome(panel, { contextTitle } = {}) {
       forceHide('browser-enable-row');
       forceHide('signin-screen');
 
-      // Signed-in account chip: pinned visible with realistic demo identity —
-      // never a BYOK/API-key card, never "No account".
-      const accountChip = document.getElementById('account-chip');
-      const accountEmail = document.getElementById('account-email');
-      const accountAvatar = document.getElementById('account-avatar');
-      const accountUsage = document.getElementById('account-usage');
-      if (accountChip) accountChip.hidden = false;
-      if (accountEmail) accountEmail.textContent = 'counsel@firm.com';
-      if (accountAvatar) accountAvatar.textContent = 'C';
-      if (accountUsage) accountUsage.textContent = 'Pro · 42 / 500 this month';
-
       const moreBtn = document.getElementById('quick-actions-more');
       if (moreBtn) moreBtn.setAttribute('aria-expanded', 'false');
 

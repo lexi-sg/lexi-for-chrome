@@ -773,7 +773,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await panel.goto(`chrome-extension://${extensionId}/src/sidepanel/sidepanel.html?testTabId=${tabId}`, {
       waitUntil: 'load',
     });
-    await expect(panel.locator('#account-chip')).toBeVisible({ timeout: 10000 });
+    await expect(panel.locator('#new-chat-btn')).toBeVisible({ timeout: 10000 });
     return { page, panel };
   }
 
@@ -1009,7 +1009,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await panel.locator('#browser-enable-later').click();
     await expect(offer).toBeHidden();
     await panel.reload({ waitUntil: 'load' });
-    await expect(panel.locator('#account-chip')).toBeVisible({ timeout: 10000 });
+    await expect(panel.locator('#new-chat-btn')).toBeVisible({ timeout: 10000 });
     await expect(offer).toBeHidden();
     await panel.close();
     await page.close();
