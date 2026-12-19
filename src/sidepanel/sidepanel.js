@@ -62,14 +62,7 @@ const el = {
   keyBanner: document.getElementById('key-banner'),
   keyBannerText: document.getElementById('key-banner-text'),
   keyBannerBtn: document.getElementById('key-banner-btn'),
-  // Account chip + sign-in screen
-  accountChip: document.getElementById('account-chip'),
-  accountChipBtn: document.getElementById('account-chip-btn'),
-  accountAvatar: document.getElementById('account-avatar'),
-  accountEmail: document.getElementById('account-email'),
-  accountMenu: document.getElementById('account-menu'),
-  accountUsage: document.getElementById('account-usage'),
-  accountSignoutBtn: document.getElementById('account-signout-btn'),
+  // Sign-in screen
   signinScreen: document.getElementById('signin-screen'),
   signinBtn: document.getElementById('signin-btn'),
   signinWaiting: document.getElementById('signin-waiting'),
@@ -360,7 +353,6 @@ function handlePortMessage(msg) {
         if (msg.signedIn) {
           sessionExpired = false;
           hideSigninScreen();
-          refreshAccountChip();
         } else if (msg.signedOut || msg.expired) {
           onAuthLost(!!msg.expired);
         }
@@ -405,11 +397,6 @@ function requestSession() {
   return waitForPortMessage(MSG.SESSION);
 }
 
-function requestSignOut() {
-  port?.postMessage({ type: MSG.SIGN_OUT });
-  return waitForPortMessage(MSG.AUTH_CHANGED, { timeoutMs: 10000 }).catch(() => null);
-}
-
 /**
  * Executes one of own-key chat's read-only tool calls through the SW's
  * EXEC_TOOL path. read_page and screenshot only look at the page, so
@@ -443,7 +430,7 @@ function isAuthenticated() {
 /**
  * Reconcile the top-level auth surfaces from `settings`:
  *   - signed out  -> full-panel "Sign in with Lexi" screen
- *   - account     -> account chip pinned top
+ *   - account     -> chat history and new chat in the header
  *   - byok        -> neither (legacy escape-hatch path stays invisible)
  */
 function refreshAuthUI() {
@@ -455,12 +442,10 @@ function refreshAuthUI() {
   const showSignin = !signedIn && !nanoAvailable && !sessionExpired;
   if (el.signinScreen) el.signinScreen.hidden = !showSignin;
 
-  // Account chip, chat history and new chat only in account mode.
-  if (el.accountChip) el.accountChip.hidden = !account;
+  // Chat history and new chat only in account mode.
   el.historyBtn.hidden = !account;
   el.newChatBtn.hidden = !account;
   if (!account) closeHistory();
-  if (account) refreshAccountChip();
 
   // The re-auth banner is driven separately by the session-expiry flow.
   if (!sessionExpired && el.keyBanner) el.keyBanner.hidden = true;
@@ -483,48 +468,6 @@ function composerPlaceholder() {
 function hideSigninScreen() {
   if (el.signinScreen) el.signinScreen.hidden = true;
   if (el.signinWaiting) el.signinWaiting.hidden = true;
-}
-
-/** Populate the account chip (email + initials) and its usage meter. */
-function refreshAccountChip() {
-  const info = settings.accountInfo || {};
-  const email = info.email || 'Signed in';
-  if (el.accountEmail) el.accountEmail.textContent = email;
-  if (el.accountAvatar) el.accountAvatar.textContent = initialsFor(info);
-  // Refresh the live usage meter from the server (chip stays usable meanwhile).
-  requestSession()
-    .then((s) => {
-      if (!s || s.ok === false) return;
-      if (s.account) {
-        settings.accountInfo = s.account;
-        if (el.accountEmail) el.accountEmail.textContent = s.account.email || email;
-        if (el.accountAvatar) el.accountAvatar.textContent = initialsFor(s.account);
-      }
-      renderUsageMeter(s.usage, s.account);
-    })
-    .catch(() => {});
-}
-
-function initialsFor(info) {
-  const base = (info.first_name || info.email || 'L').trim();
-  return base.slice(0, 1).toUpperCase();
-}
-
-function renderUsageMeter(usage, account) {
-  if (!el.accountUsage) return;
-  const tier = (account && account.tier) || (settings.accountInfo && settings.accountInfo.tier) || '';
-  if (!usage) {
-    el.accountUsage.textContent = tier ? `Plan: ${tier}` : '';
-    return;
-  }
-  const used = usage.used ?? 0;
-  const limit = usage.limit;
-  const period = usage.period || 'month';
-  const meter =
-    limit === null || limit === undefined
-      ? `${used} used this ${period}`
-      : `${used} / ${limit} this ${period}`;
-  el.accountUsage.textContent = tier ? `${tier} · ${meter}` : meter;
 }
 
 // ---------------------------------------------------------------------------
@@ -560,8 +503,6 @@ function onAuthLost(expired) {
   settings.authMode = null;
   settings.extensionToken = null;
   settings.accountInfo = null;
-  if (el.accountChip) el.accountChip.hidden = true;
-  if (el.accountMenu) el.accountMenu.hidden = true;
   if (expired) {
     showSessionExpiredBanner();
   } else {
@@ -594,12 +535,6 @@ function showSessionExpiredBanner() {
   if (el.keyBanner) el.keyBanner.hidden = false;
   if (el.signinScreen) el.signinScreen.hidden = true;
   el.sendBtn.disabled = true; // disable the composer until re-auth
-}
-
-async function doSignOut() {
-  if (el.accountMenu) el.accountMenu.hidden = true;
-  await requestSignOut();
-  onAuthLost(false);
 }
 
 function populateModelPicker() {
@@ -762,21 +697,6 @@ el.keyBannerBtn.addEventListener('click', () => {
   el.sendBtn.disabled = false;
   el.keyBanner.hidden = true;
   startSignIn();
-});
-
-// Account chip dropdown (usage + sign out).
-el.accountChipBtn?.addEventListener('click', () => {
-  const willShow = el.accountMenu.hidden;
-  el.accountMenu.hidden = !willShow;
-  el.accountChipBtn.setAttribute('aria-expanded', String(willShow));
-});
-el.accountSignoutBtn?.addEventListener('click', () => doSignOut());
-document.addEventListener('click', (e) => {
-  if (!el.accountMenu || el.accountMenu.hidden) return;
-  if (!el.accountChip.contains(e.target)) {
-    el.accountMenu.hidden = true;
-    el.accountChipBtn.setAttribute('aria-expanded', 'false');
-  }
 });
 
 // ---------------------------------------------------------------------------

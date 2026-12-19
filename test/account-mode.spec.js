@@ -398,22 +398,14 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     }
   });
 
-  test('sign-in state renders the account chip (email + usage from GET_SESSION)', async () => {
-    const chip = panel.locator('#account-chip');
-    await expect(chip, 'account chip stayed hidden in account mode').toBeVisible({ timeout: 10_000 });
-
-    const email = panel.locator('#account-email');
-    await expect
-      .poll(() => email.textContent(), { timeout: 10_000, message: 'account chip never showed the mocked email' })
-      .toContain(MOCK_ACCOUNT.email);
+  test('signed in: chat history and new chat show, and no account email chip', async () => {
+    await expect(panel.locator('#new-chat-btn'), 'new chat stayed hidden in account mode').toBeVisible({ timeout: 10_000 });
+    await expect(panel.locator('#history-btn')).toBeVisible();
+    await expect(panel.locator('#account-chip')).toHaveCount(0);
+    await expect(panel.locator('body')).not.toContainText(MOCK_ACCOUNT.email);
 
     // Sign-in screen must NOT be showing once authenticated.
     await expect(panel.locator('#signin-screen')).toBeHidden();
-
-    // requestSession() must have actually hit the mock GET /api/extension/auth/session.
-    const sessionCalls = mockCalls.filter((c) => c.url.startsWith('/api/extension/auth/session'));
-    expect(sessionCalls.length, 'GET_SESSION never reached the mock backend').toBeGreaterThan(0);
-    expect(sessionCalls[0].headers.authorization).toBe(`Bearer ${FAKE_TOKEN}`);
   });
 
   test('a chat send POSTs /llm/chat with Bearer auth + page_context carrying the fixture lease text', async () => {
@@ -510,7 +502,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     const narrow = await context.newPage();
     await narrow.setViewportSize({ width: 320, height: 720 });
     await narrow.goto(panel.url(), { waitUntil: 'load' });
-    await expect(narrow.locator('#account-chip')).toBeVisible({ timeout: 10_000 });
+    await expect(narrow.locator('#new-chat-btn')).toBeVisible({ timeout: 10_000 });
     await expect(narrow.locator('#context-title')).toHaveText(/Lexi Test Fixtures/);
     await expect(narrow.locator('#context-favicon')).toBeHidden();
     const input = await narrow.locator('#prompt-input').evaluate((n) => ({ sh: n.scrollHeight, ch: n.clientHeight }));
@@ -687,7 +679,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
 
     await expect(panel.locator('#messages')).toContainText('You’re still signed in', { timeout: 15_000 });
     await expect(panel.locator('#key-banner')).toBeHidden();
-    await expect(panel.locator('#account-chip')).toBeVisible();
+    await expect(panel.locator('#new-chat-btn')).toBeVisible();
     await expect(panel.locator('#send-btn')).toBeEnabled();
     const stored = await panel.evaluate(() => chrome.storage.local.get('lexi_extension_token'));
     expect(stored.lexi_extension_token).toBe(FAKE_TOKEN);
