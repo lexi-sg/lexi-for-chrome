@@ -401,61 +401,6 @@ body {
   color: var(--lexi-muted);
 }
 
-/* ============================ CONTEXT CHIP ============================= */
-
-#context-chip {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 8px 12px 0;
-  padding: 6px 10px;
-  background: var(--lexi-surface);
-  border: 1px solid var(--lexi-field-border);
-  border-radius: var(--lexi-r-sm);
-  font-size: 12px;
-  color: var(--lexi-muted);
-}
-
-#context-favicon {
-  border-radius: 3px;
-  flex: 0 0 auto;
-}
-
-#context-favicon:not([src]) {
-  display: none;
-}
-
-#context-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--lexi-text);
-}
-
-#context-toggle {
-  flex: 0 0 auto;
-  background: transparent;
-  border: none;
-  color: var(--lexi-accent);
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 6px;
-  border-radius: 6px;
-  transition: background-color 120ms ease;
-}
-
-#context-toggle:hover {
-  background: var(--lexi-accent-tint);
-}
-
-#context-toggle[aria-pressed="false"] {
-  color: var(--lexi-muted);
-  text-decoration: line-through;
-}
-
 /* ============================ KEY BANNER ================================ */
 
 #key-banner {

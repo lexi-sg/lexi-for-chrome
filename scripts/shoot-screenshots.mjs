@@ -198,9 +198,7 @@ async function main() {
     } else {
       await runLiveExplainClause(panel);
     }
-    await tidyPanelChrome(panel, {
-      contextTitle: 'Residential Lease Agreement (Test Fixture)',
-    });
+    await tidyPanelChrome(panel);
     await composeSplitScene(context, {
       leftPage: fixturesPage,
       rightPage: panel,
@@ -216,9 +214,7 @@ async function main() {
       await clearMessages(panel);
       await runLiveFlagRisk(panel);
     }
-    await tidyPanelChrome(panel, {
-      contextTitle: 'Residential Lease Agreement (Test Fixture)',
-    });
+    await tidyPanelChrome(panel);
     await composeSplitScene(context, {
       leftPage: fixturesPage,
       rightPage: panel,
@@ -234,9 +230,7 @@ async function main() {
       await clearMessages(panel);
       await runLiveKeyDates(panel);
     }
-    await tidyPanelChrome(panel, {
-      contextTitle: 'Residential Lease Agreement (Test Fixture)',
-    });
+    await tidyPanelChrome(panel);
     await composeSplitScene(context, {
       leftPage: fixturesPage,
       rightPage: panel,
@@ -304,18 +298,11 @@ async function clearMessages(panel) {
 // regardless of any other `display` rule on those ids — the older ID-selector
 // bug this function used to work around upstream is fixed. This still forces
 // those chrome-only elements closed so demo screenshots stay clean and deterministic
-// regardless of boot()'s own async settling. It also forces the account chip
-// to its signed-in demo state (email/avatar/usage) so the screenshot never
-// depends on the live GET_SESSION network round-trip (which has no backend to
-// answer it in this sandboxed run and would otherwise leave the usage meter
-// blank), settles the `.lexi-msg { animation: lexi-fade-in 160ms ease; }`
-// entrance animation, and gives the context chip a realistic "reading this
-// page" label instead of a "No page detected" default (harmless cosmetic
-// overrides, no functional state is changed beyond what real sign-in would
-// produce).
-async function tidyPanelChrome(panel, { contextTitle } = {}) {
+// regardless of boot()'s own async settling, and settles the
+// `.lexi-msg { animation: lexi-fade-in 160ms ease; }` entrance animation.
+async function tidyPanelChrome(panel) {
   await panel.evaluate(
-    ({ contextTitle }) => {
+    () => {
       const forceHide = (id) => {
         const el = document.getElementById(id);
         if (el) el.hidden = true;
@@ -327,17 +314,7 @@ async function tidyPanelChrome(panel, { contextTitle } = {}) {
 
       const moreBtn = document.getElementById('quick-actions-more');
       if (moreBtn) moreBtn.setAttribute('aria-expanded', 'false');
-
-      if (contextTitle) {
-        const title = document.getElementById('context-title');
-        const toggle = document.getElementById('context-toggle');
-        const label = document.getElementById('context-toggle-label');
-        if (title) title.textContent = contextTitle;
-        if (toggle) toggle.setAttribute('aria-pressed', 'true');
-        if (label) label.textContent = 'Reading this page';
-      }
     },
-    { contextTitle },
   );
   // Let the .lexi-fade-in 160ms entrance animation on freshly-injected
   // .lexi-msg nodes finish before screenshotting.

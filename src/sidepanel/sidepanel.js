@@ -54,11 +54,6 @@ const el = {
   historyStatus: document.getElementById('history-status'),
   historyList: document.getElementById('history-list'),
   settingsBtn: document.getElementById('settings-btn'),
-  contextChip: document.getElementById('context-chip'),
-  contextFavicon: document.getElementById('context-favicon'),
-  contextTitle: document.getElementById('context-title'),
-  contextToggle: document.getElementById('context-toggle'),
-  contextToggleLabel: document.getElementById('context-toggle-label'),
   keyBanner: document.getElementById('key-banner'),
   keyBannerText: document.getElementById('key-banner-text'),
   keyBannerBtn: document.getElementById('key-banner-btn'),
@@ -116,7 +111,6 @@ let channelConfig = bakedDefaultConfig();
 
 /** The tab Lexi is currently reading (may be a Playwright ?testTabId fixture). */
 let currentTab = null;
-let includePageContext = true;
 
 /** Own-key chat's Anthropic conversation history (Messages API `messages` array). */
 let chatConversation = [];
@@ -767,7 +761,6 @@ function adoptTab(tab) {
   }
   if (switched) tabSwitchPending = false;
   currentTab = tab;
-  renderContextChip();
   // Re-register so the SW knows which tab this panel's requests are about.
   if (switched) port?.postMessage({ type: MSG.PORT_HELLO, tabId: tab.id });
 }
@@ -789,31 +782,6 @@ function watchActiveTab() {
   // back to the panel picks up its url and title.
   window.addEventListener('focus', () => refreshCurrentTab());
 }
-
-function renderContextChip() {
-  if (!currentTab) {
-    el.contextTitle.textContent = 'No page detected';
-    el.contextFavicon.removeAttribute('src');
-    return;
-  }
-  // No title or url means Lexi has no access to the tab yet.
-  el.contextTitle.textContent = currentTab.title || currentTab.url || 'Lexi can’t see this tab yet';
-  if (currentTab.favIconUrl) {
-    el.contextFavicon.src = currentTab.favIconUrl;
-  } else {
-    el.contextFavicon.removeAttribute('src');
-  }
-}
-
-el.contextFavicon.addEventListener('error', () => el.contextFavicon.removeAttribute('src'));
-
-el.contextToggle.addEventListener('click', () => {
-  includePageContext = !includePageContext;
-  el.contextToggle.setAttribute('aria-pressed', String(includePageContext));
-  el.contextToggleLabel.textContent = includePageContext
-    ? 'Reading this page'
-    : 'Not reading';
-});
 
 // ---------------------------------------------------------------------------
 // Quick actions + slash menu
@@ -951,7 +919,7 @@ async function runTextQuickActionTurn(action) {
       return;
     }
 
-    const pageData = includePageContext ? await requestExtractPage(currentTab.id) : null;
+    const pageData = await requestExtractPage(currentTab.id);
     // BYOK: page content is appended (sanitized + <untrusted_page_content>-wrapped)
     // as its own block by buildContentBlocks().
     await runChatCompletion(buildContentBlocks(messageText, pageData));
@@ -1237,7 +1205,7 @@ async function chatSendTurn(text) {
     return;
   }
   try {
-    const pageData = includePageContext ? await requestExtractPage(currentTab.id) : null;
+    const pageData = await requestExtractPage(currentTab.id);
     await runChatCompletion(buildContentBlocks(text, pageData), { userVisibleText: text });
   } catch (err) {
     renderer.appendSystemNote(describeError(err));
@@ -1521,7 +1489,7 @@ async function runProductChat(userMessage, opts = {}) {
   };
 
   try {
-    const pageContext = includePageContext ? await capturePageContext() : null;
+    const pageContext = await capturePageContext();
     await streamProductChat({
       baseUrl: channelConfig.api_base,
       token: settings.extensionToken,
@@ -1617,7 +1585,6 @@ async function boot() {
   refreshAuthUI();
 
   currentTab = resolvedTab;
-  renderContextChip();
 
   // Register this panel's target tab with the SW. Must be the first
   // substantive Port message per the SW's Port contract.

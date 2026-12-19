@@ -498,13 +498,11 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     expect(text).not.toMatch(/^>/m);
   });
 
-  test('a narrow panel: no empty favicon box, a one-line placeholder, a chip fade that lifts at the end; settings keep labels beside their values', async () => {
+  test('a narrow panel: a one-line placeholder, a chip fade that lifts at the end; settings keep labels beside their values', async () => {
     const narrow = await context.newPage();
     await narrow.setViewportSize({ width: 320, height: 720 });
     await narrow.goto(panel.url(), { waitUntil: 'load' });
     await expect(narrow.locator('#new-chat-btn')).toBeVisible({ timeout: 10_000 });
-    await expect(narrow.locator('#context-title')).toHaveText(/Lexi Test Fixtures/);
-    await expect(narrow.locator('#context-favicon')).toBeHidden();
     const input = await narrow.locator('#prompt-input').evaluate((n) => ({ sh: n.scrollHeight, ch: n.clientHeight }));
     expect(input.sh).toBeLessThanOrEqual(input.ch);
     const chips = narrow.locator('#quick-actions');
@@ -513,9 +511,6 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await expect(chips).not.toHaveClass(/has-more/);
     await chips.evaluate((n) => { n.scrollLeft = 0; });
     await expect(chips).toHaveClass(/has-more/);
-    await narrow.locator('#context-favicon').evaluate((n) => { n.src = `${location.origin}/missing-favicon.png`; });
-    await expect(narrow.locator('#context-favicon')).not.toHaveAttribute('src');
-    await expect(narrow.locator('#context-favicon')).toBeHidden();
     await narrow.close();
 
     const settings = await context.newPage();
@@ -562,38 +557,39 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     );
     const follow = await opened;
     await follow.waitForLoadState('load');
-    const chip = follow.locator('#context-title');
+
+    // The page a message carries is the page the panel is reading.
+    const sentUrl = async (page, text) => {
+      mockCalls.length = 0;
+      await page.locator('#prompt-input').fill(text);
+      await page.locator('#send-btn').click();
+      await expect.poll(() => mockCalls.filter((c) => c.url === '/llm/chat').length, { timeout: 15_000 }).toBe(1);
+      const body = JSON.parse(mockCalls.find((c) => c.url === '/llm/chat').body);
+      await expect(page.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
+      return body.metadata.page_context.url;
+    };
+    const reads = (page, url) => expect.poll(() => sentUrl(page, 'Which page is this?'), { timeout: 30_000 }).toBe(url);
 
     await activate(fixturesTab.id);
-    await expect(chip).toHaveText(/Lexi Test Fixtures/);
+    await reads(follow, fixturesUrl);
     await activate(otherTab.id);
-    await expect(chip).toHaveText('Other page one');
+    await reads(follow, `${origin}/other/one`);
     // The pinned (?testTabId=) panel stays on its tab.
-    await expect(panel.locator('#context-title')).toHaveText(/Lexi Test Fixtures/);
+    await reads(panel, fixturesUrl);
 
-    // Navigating the followed tab updates the chip.
+    // Navigating the followed tab moves the panel with it, text and all.
     await tabs(({ id, url }) => chrome.tabs.update(id, { url }), { id: otherTab.id, url: `${origin}/other/two` });
-    await expect(chip).toHaveText('Other page two');
-
-    // Chat reads the tab the user is on.
-    mockCalls.length = 0;
-    await follow.locator('#prompt-input').fill('What is on this page?');
-    await follow.locator('#send-btn').click();
-    await expect.poll(() => mockCalls.filter((c) => c.url === '/llm/chat').length, { timeout: 15_000 }).toBe(1);
+    await reads(follow, `${origin}/other/two`);
     const pageContext = JSON.parse(mockCalls.find((c) => c.url === '/llm/chat').body).metadata.page_context;
-    expect(pageContext.url).toBe(`${origin}/other/two`);
     expect(pageContext.text).toContain('Security deposit schedule for page two');
-    await expect(follow.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
 
-    // A switch made mid-answer waits for the answer to finish.
+    // A switch made mid-answer waits for the answer to finish, then applies.
     await follow.locator('#prompt-input').fill('SLOW_REPLY please.');
     await follow.locator('#send-btn').click();
     await expect(follow.locator('#send-btn')).toBeDisabled();
     await activate(fixturesTab.id);
-    await follow.waitForTimeout(500);
-    await expect(chip).toHaveText('Other page two');
     await expect(follow.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
-    await expect(chip).toHaveText(/Lexi Test Fixtures/);
+    await reads(follow, fixturesUrl);
 
     await follow.close();
     await tabs((id) => chrome.tabs.remove(id), otherTab.id);
