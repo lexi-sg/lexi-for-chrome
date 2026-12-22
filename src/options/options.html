@@ -273,6 +273,41 @@
     accent-color: var(--lexi-accent);
   }
 
+  #bridge-mode-group {
+    gap: 2px;
+  }
+
+  .radio-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin: 0 -10px;
+    padding: 6px 10px;
+    border-radius: var(--lexi-r-sm);
+    cursor: pointer;
+  }
+
+  .radio-row:hover {
+    background: var(--lexi-hover);
+  }
+
+  .radio-row input[type='radio'] {
+    margin: 3px 0 0;
+    accent-color: var(--lexi-accent);
+  }
+
+  .radio-row > div {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-weight: 400;
+  }
+
+  .radio-title {
+    font-weight: 600;
+    font-size: 13px;
+  }
+
   .site-grants-list {
     list-style: none;
     margin: 0;
@@ -435,15 +470,36 @@
               sign-ins and subscriptions &mdash; for example, a judgment's
               SCC citation with its page and paragraph. It works in its own
               tab in a &ldquo;Lexi&rdquo; tab group; close that tab to stop
-              it. Chrome asks you before it uses a site that isn't listed
-              below, and before it submits, sends, pays for, uploads,
-              downloads or deletes anything. It never signs in for you.
+              it. It never signs in for you.
             </p>
           </div>
           <div class="field-row-actions">
             <input type="checkbox" id="bridge-enabled" />
           </div>
         </div>
+        <fieldset class="field-group" id="bridge-mode-group">
+          <legend>Approval mode</legend>
+          <label class="radio-row">
+            <input type="radio" name="bridge-mode" value="ask" checked />
+            <div>
+              <span class="radio-title">Ask once per site (default)</span>
+              <span class="muted small"
+                >One yes covers everything Lexi does on that site, including
+                downloads, payments and deleting.</span
+              >
+            </div>
+          </label>
+          <label class="radio-row">
+            <input type="radio" name="bridge-mode" value="auto" />
+            <div>
+              <span class="radio-title">Auto: never ask</span>
+              <span class="muted small"
+                >Lexi uses any site and does everything there without asking,
+                including payments and deleting.</span
+              >
+            </div>
+          </label>
+        </fieldset>
         <p class="muted small">Sites it can use without asking:</p>
         <ul id="bridge-sites-list" class="site-grants-list"></ul>
         <p id="bridge-status" class="muted small" role="status"></p>
@@ -469,8 +525,8 @@
         this browser keeps a connection open to Lexi while you're signed in.
         Your Lexi chat can then open a tab, read and search it, and send what
         it finds back to your chat. It asks you here before it uses a site
-        that isn't on your list, and before it submits, sends, pays for,
-        uploads, downloads or deletes anything. It never types passwords.
+        that isn't on your list, unless you turn on Auto. It never types
+        passwords.
       </p>
     </section>
   </main>

@@ -15,7 +15,7 @@
 
 import { MSG, LIMITS } from '../config.js';
 import * as cdp from './cdp-driver.js';
-import { isAgentEnabled } from './permission-manager.js';
+import { isAgentEnabled, isDenylisted } from './permission-manager.js';
 import { httpHostOf, isAllowedHost } from '../agent/host-scope.js';
 import {
   executableRefusal,
@@ -590,6 +590,9 @@ function downloadRefusal(item, allowedHosts) {
   if (allowedHosts.length && finalUrl && !isAllowedHost(host, allowedHosts)) {
     const where = host || finalUrl.split(':')[0] || 'another site';
     return `The download was redirected to ${where}, which is not one of the sites this browsing session may use (${allowedHosts.join(', ')}), so Lexi cancelled it and removed it from Chrome.`;
+  }
+  if (host && isDenylisted(`https://${host}`)) {
+    return `The download was redirected to ${host}, which is on Lexi’s denylist, so Lexi cancelled it and removed it from Chrome.`;
   }
   const name = pathBaseName(item.filename) || urlFileName(finalUrl);
   if (isExecutableName(name) || isExecutableName(urlFileName(finalUrl)) || isExecutableMime(item.mime)) {

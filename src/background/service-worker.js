@@ -471,11 +471,11 @@ async function withPageElementName(tabId, tool, input) {
  *
  * remote: the call comes from the browser bridge (Lexi's server-side chat),
  * not the side panel. Stored per-site grants are ignored, and anything short
- * of 'allow' runs only if `confirm({actionClass, tool, input, origin})` (the
- * bridge asking the user in Chrome) resolves true; with no `confirm`, it is
- * refused.
+ * of 'allow' runs only if `approved`: the user said yes to the tab's site when
+ * the bridge asked, or turned Auto on. anySite: the user turned Auto on, so a
+ * download may be redirected to any site not on the denylist.
  */
-async function execTool(message, tabId, { remote = false, confirm = null } = {}) {
+async function execTool(message, tabId, { remote = false, approved = false, anySite = false } = {}) {
   const { toolUseId } = message;
   // The tool name arrives under different keys depending on the caller:
   // sidepanel.js's own-key chat sends `toolName`, the bridge sends `tool`,
@@ -497,44 +497,11 @@ async function execTool(message, tabId, { remote = false, confirm = null } = {})
     return { toolUseId, ok: false, result: null, error: policy.reason, code: 'blocked' };
   }
 
-  // A remote call is confirmed here, by the user in Chrome, for this call only.
-  let confirmed = false;
-  if (remote && policy.decision !== 'allow') {
-    if (!confirm) {
-      return {
-        toolUseId,
-        ok: false,
-        result: null,
-        error: `"${actionClass}" needs the user's confirmation, which Lexi chat can't ask for — not executing.`,
-        code: 'needs_confirmation',
-      };
-    }
-    confirmed = (await confirm({ actionClass, tool, input, origin }).catch(() => false)) === true;
-    if (!confirmed) {
-      return {
-        toolUseId,
-        ok: false,
-        result: null,
-        error: `The user did not allow "${actionClass}" here — not executing.`,
-        code: 'declined',
-      };
-    }
-    // The page may have moved on while the user was deciding.
-    if ((await getTabOrigin(tabId).catch(() => null)) !== origin) {
-      return {
-        toolUseId,
-        ok: false,
-        result: null,
-        error: 'The page changed while the user was deciding — not executing. Read it again.',
-        code: 'tool_failed',
-      };
-    }
-  }
-
-  // A RISKY_CLASSES action MUST carry the user's say-so: a stored grant, or
-  // this call's confirmation in Chrome. Without one (policy is still
-  // 'confirm'), refuse, so an unconfirmed pay/delete/submit never runs.
-  if (RISKY_CLASSES.includes(actionClass) && policy.decision !== 'allow' && !confirmed) {
+  // A remote call runs on the user's yes to the site. From an own page, a
+  // RISKY_CLASSES action MUST carry a stored grant. Without either (policy is
+  // still 'confirm'), refuse, so an unconfirmed pay/delete/submit never runs.
+  const needsYes = remote ? !approved : RISKY_CLASSES.includes(actionClass);
+  if (policy.decision !== 'allow' && needsYes) {
     return {
       toolUseId,
       ok: false,
@@ -550,7 +517,9 @@ async function execTool(message, tabId, { remote = false, confirm = null } = {})
   }
 
   try {
-    const { ok, result, error } = await executeTool(tool, input, tabId, { allowedHosts: context.allowedHosts });
+    const { ok, result, error } = await executeTool(tool, input, tabId, {
+      allowedHosts: anySite ? [] : context.allowedHosts,
+    });
     return { toolUseId, ok: !!ok, result: result ?? null, error: error || null, code: ok ? null : 'tool_failed' };
   } catch (err) {
     return { toolUseId, ok: false, result: null, error: (err && err.message) || String(err), code: 'tool_failed' };
@@ -942,6 +911,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   ) {
     bridge.sync({ now: true }).catch(() => {});
   }
+  if (changes[STORAGE_KEYS.BRIDGE_MODE]) bridge.onModeChanged().catch(() => {});
 });
 if (chrome.permissions) {
   for (const event of [chrome.permissions.onAdded, chrome.permissions.onRemoved]) {

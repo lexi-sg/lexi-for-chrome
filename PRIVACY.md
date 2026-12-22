@@ -118,13 +118,12 @@ While Agent Mode is running:
 - The debugger session is detached the moment a task ends (or the moment
   you hit Stop, or close the panel — closing the panel always stops any
   in-progress agent task).
-- Submitting a form, navigating to a new domain, making a payment, sending
-  a message, uploading a file, downloading a file, or deleting something
-  always requires your explicit confirmation first, no matter what approval
-  mode you've chosen.
-- Typing into password or credit-card fields, creating accounts, completing
-  financial transactions, and permanent deletion are hard-blocked in every
-  mode — Lexi is instructed to stop and ask you instead of attempting these.
+- Lexi asks you once before it uses a site. Your yes covers everything it does
+  there: submitting forms, sending messages, uploading, downloading, making a
+  payment or deleting something. If you turn on **Auto** mode (off by
+  default), Lexi uses any site and does all of these without asking.
+- Typing into password, one-time-code or credit-card fields is hard-blocked in
+  every mode, Auto included.
 - A static built-in denylist keeps Agent Mode from running at all on
   financial/banking/checkout sites, adult sites, and known
   login/credential/2FA pages, regardless of any site grant.

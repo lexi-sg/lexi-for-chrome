@@ -8,10 +8,11 @@
 // Chat may use any site, but a session only acts on the sites the user lets
 // it: those on their list (Options), and others they allow when Lexi asks
 // (bridge-ask.js) as the session opens a site, navigates to one, or finds its
-// tab on one after a link. Every tool call runs through the service worker's
-// execTool in remote mode: the denylist, sensitive-field blocks and the
-// session's run scope apply, stored Agent Mode grants don't, and anything
-// Agent Mode would confirm is asked too (in the side panel, else a window).
+// tab on one after a link (in the side panel, else a window). One yes covers
+// everything on that site. In Auto mode (BRIDGE_MODE) nothing is asked. Every
+// tool call runs through the service worker's execTool in remote mode: the
+// denylist, sensitive-field blocks and the session's run scope apply in both
+// modes, stored Agent Mode grants don't.
 // A session's tab is a background tab in a "Lexi" tab group with the red
 // acting border, or the user's own tab when the side panel offered it with
 // their message (`open` with `tab_id`): then the session works where the user
@@ -30,6 +31,7 @@ import {
   BRIDGE_BACKOFF_MS,
   BRIDGE_OPEN_TIMEOUT_MS,
   BRIDGE_TOOLS,
+  BRIDGE_MODES,
   BRIDGE_SESSIONS_KEY,
   BRIDGE_HOST_ACCESS,
   BRIDGE_OFFERED_TABS_KEY,
@@ -38,7 +40,7 @@ import {
 import { normalizeAllowedHosts, httpHostOf, isAllowedHost } from '../agent/host-scope.js';
 import { getActiveConfig } from './channel-config.js';
 import { isDenylisted } from './permission-manager.js';
-import { ask, canAlwaysAllow } from './bridge-ask.js';
+import { ask, settleAsks } from './bridge-ask.js';
 import { executableRefusal, isExecutableName, urlFileName } from './download-policy.js';
 
 const TAB_GROUP_TITLE = 'Lexi';
@@ -76,45 +78,15 @@ async function trustSites(hosts) {
   await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_SITES]: [...new Set([...sites, ...hosts])] });
 }
 
-/** The actions the user lets Lexi chat do on each site without asking
- * ("Always allow on <site>"): {host: [actionClass]}. */
-async function actionGrants() {
-  const data = await chrome.storage.local.get(STORAGE_KEYS.BRIDGE_ACTION_GRANTS);
-  const grants = data[STORAGE_KEYS.BRIDGE_ACTION_GRANTS];
-  return grants && typeof grants === 'object' ? grants : {};
-}
-
-/** Whether `actionClass` on `host` (or a site it is a subdomain of) is
- * always allowed. Never for an action asked about every time. */
-async function actionAllowed(host, actionClass) {
-  if (!host || !canAlwaysAllow(actionClass)) return false;
-  const grants = await actionGrants();
-  return Object.entries(grants).some(
-    ([site, classes]) => isAllowedHost(host, [site]) && Array.isArray(classes) && classes.includes(actionClass),
-  );
-}
-
-async function allowAction(host, actionClass) {
-  const grants = await actionGrants();
-  grants[host] = [...new Set([...(grants[host] || []), actionClass])];
-  await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_ACTION_GRANTS]: grants });
+/** Whether the user turned Auto on: nothing is asked. */
+async function autoMode() {
+  const data = await chrome.storage.local.get(STORAGE_KEYS.BRIDGE_MODE);
+  return data[STORAGE_KEYS.BRIDGE_MODE] === BRIDGE_MODES.AUTO;
 }
 
 /** "www.example.com" -> "example.com": a site covers its subdomains. */
 function bareHost(host) {
   return String(host || '').replace(/^www\./, '');
-}
-
-function hostOfOrigin(origin) {
-  try {
-    return new URL(origin).hostname;
-  } catch {
-    return '';
-  }
-}
-
-function fileNameOf(url) {
-  return urlFileName(url) || hostOfOrigin(url);
 }
 
 async function accountToken() {
@@ -210,10 +182,10 @@ function cleanInput(input) {
 }
 
 /**
- * createBridge(deps) -> {sync, status, onTabRemoved, onTabStopped}
+ * createBridge(deps) -> {sync, status, onModeChanged, onTabRemoved, onTabStopped}
  *
  * deps (service-worker helpers):
- *   execTool(message, tabId, {remote})  -> {ok, result, error, code}
+ *   execTool(message, tabId, {remote, approved, anySite})  -> {ok, result, error, code}
  *   setRunScope(tabId, allowedHosts)
  *   startControl(tabId)  - acting overlay + debugger attach where allowed
  *   endControl(tabId)    - clear scope, overlay off, debugger detached
@@ -429,8 +401,8 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
   }
 
   /**
-   * While Chrome asks the user about a command (a site to allow, an action to
-   * confirm), the server hears it, so the chat that sent the command can say
+   * While Chrome asks the user about a command's site, the server hears it,
+   * so the chat that sent the command can say
    * it is waiting for them and where to answer: `asking` with the command's
    * id, `waiting: true`, `where` ('panel' | 'window') and the question shown,
    * then `waiting: false` once it is answered or has timed out.
@@ -442,13 +414,15 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
 
   /**
    * Let session `s` use `hosts`: those on the user's list or already allowed
-   * for it pass, Chrome asks about the rest (several at once: one site's
-   * hosts). Adds them to its scope; a no throws `declined`.
+   * for it pass, and in Auto mode so does every other; else Chrome asks about
+   * the rest (several at once: one site's hosts). Adds them to its scope; a no
+   * throws `declined`.
    */
   async function allowHosts(s, hosts, commandId) {
     const blocked = hosts.find((host) => isDenylisted(`https://${host}`));
     if (blocked) throw new BridgeError('blocked', `${blocked} is on Lexi's denylist.`);
     const notYetAllowed = async () => {
+      if (await autoMode()) return [];
       const trusted = await trustedSites();
       return hosts.filter((host) => !isAllowedHost(host, trusted) && !isAllowedHost(host, s.allowedHosts));
     };
@@ -456,7 +430,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     if (asking.length) {
       // Queued behind another question, an "Always allow" there may cover these.
       const answer = await ask(
-        { kind: 'site', hosts: asking },
+        { hosts: asking },
         { settled: async () => !(await notYetAllowed()).length, notify: askingNotice(commandId) },
       );
       if (answer === 'no') {
@@ -465,28 +439,6 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
       if (answer === 'always') await trustSites(asking);
     }
     s.allowedHosts = normalizeAllowedHosts([...(s.allowedHosts || []), ...hosts]);
-  }
-
-  /** execTool's confirm hook: ask the user about one action that needs it,
-   * unless they chose "Always allow" for it on this site. */
-  async function confirmAction({ actionClass, tool, input, origin }, commandId) {
-    const download = tool === 'download';
-    const host = bareHost(hostOfOrigin(download ? input.url : origin));
-    const granted = () => actionAllowed(host, actionClass);
-    if (await granted()) return true;
-    const answer = await ask(
-      {
-        kind: 'action',
-        host,
-        action: actionClass,
-        element: download ? '' : (input && input.elementName) || '',
-        text: tool === 'type_text' ? (input && input.text) || '' : '',
-        file: download ? fileNameOf(input.url) : '',
-      },
-      { settled: granted, notify: askingNotice(commandId) },
-    );
-    if (answer === 'always' && host && canAlwaysAllow(actionClass)) await allowAction(host, actionClass);
-    return answer !== 'no';
   }
 
   async function openSession(sessionId, { url, allowed_hosts: allowedHosts, tab_id: tabId }, commandId) {
@@ -604,7 +556,9 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     await setRunScope(s.tabId, s.allowedHosts);
     const res = await execTool({ tool: name, input: args, toolUseId: `bridge:${commandId}` }, s.tabId, {
       remote: true,
-      confirm: (question) => confirmAction(question, commandId),
+      // The user's yes to the site (allowHosts), or Auto, covers the action.
+      approved: s.allowedHosts.length > 0,
+      anySite: await autoMode(),
     });
     if (!res.ok) throw new BridgeError(res.code || 'tool_failed', res.error || `${name} failed.`);
     const result = res.result && typeof res.result === 'object' && !Array.isArray(res.result) ? res.result : { value: res.result };
@@ -653,6 +607,19 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
 
   // -- events from the service worker --------------------------------------
 
+  /** The user turned Auto on or off. On: a question on screen is answered. Off:
+   * sessions keep none of the sites Auto let them use, so each is asked about
+   * unless it is on the user's list. */
+  async function onModeChanged() {
+    if (await autoMode()) {
+      settleAsks();
+      return;
+    }
+    await loadSessions();
+    for (const s of sessions.values()) s.allowedHosts = [];
+    await saveSessions();
+  }
+
   /** The user closed a tab; if it was a session's, tell the server. */
   async function onTabRemoved(tabId) {
     const sessionId = await sessionIdForTab(tabId);
@@ -679,5 +646,5 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     };
   }
 
-  return { sync, status, onTabRemoved, onTabStopped };
+  return { sync, status, onModeChanged, onTabRemoved, onTabStopped };
 }
