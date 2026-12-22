@@ -747,6 +747,49 @@ body {
   background: var(--lexi-accent-strong);
 }
 
+/* Under the message box: whether Lexi asks before it acts in the browser. */
+#browser-mode-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--lexi-muted);
+}
+
+#browser-mode {
+  flex: 0 0 auto;
+  padding: 2px 4px;
+  background: transparent;
+  color: var(--lexi-chip-text);
+  border: 1px solid transparent;
+  border-radius: var(--lexi-r-sm);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#browser-mode:hover {
+  background: var(--lexi-hover);
+}
+
+#browser-mode-row.is-auto #browser-mode {
+  color: var(--lexi-accent-strong);
+  background: var(--lexi-accent-tint);
+}
+
+#browser-mode option {
+  background: var(--lexi-surface);
+  color: var(--lexi-text);
+}
+
+#browser-mode-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ============================ QUICK ACTIONS ============================= */
 
 #quick-actions-wrap {
@@ -1326,7 +1369,7 @@ body {
   display: none !important;
 }
 
-/* ===================== LEXI ASKING (use a site, submit) ==================== */
+/* ===================== LEXI ASKING (use a site) ============================ */
 
 .lexi-ask-card {
   display: flex;
@@ -1341,13 +1384,6 @@ body {
 
 .lexi-ask-question {
   font-weight: 600;
-  color: var(--lexi-text);
-  overflow-wrap: anywhere;
-}
-
-.lexi-ask-quote {
-  padding: 4px 8px;
-  border-left: 2px solid var(--lexi-border);
   color: var(--lexi-text);
   overflow-wrap: anywhere;
 }

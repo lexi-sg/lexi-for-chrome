@@ -25,7 +25,7 @@ web chat → POST /api/chat (Deep Agents turn, any worker)
               ▲
               │ whichever worker holds the socket
    wss /api/extension/bridge/ws ⇄ extension service worker
-                                   → ask the user in Chrome (new site, risky action)
+                                   → ask the user in Chrome (a new site; not in Auto)
                                    → execTool (policy, run scope, denylist)
                                    → a background tab in the "Lexi" tab group
 ```
@@ -37,6 +37,17 @@ web chat → POST /api/chat (Deep Agents turn, any worker)
   remote run has no click to grant `activeTab`). The bridge connects only
   while the user is signed in, the switch is on and Chrome still grants that
   access. Turning it off closes the connection.
+- **The mode.** Under the side panel's message box, and in Options:
+  - **Ask once per site** (the default). One yes to a site covers everything
+    Lexi does there: submitting, sending, uploading, downloading, paying,
+    deleting.
+  - **Auto.** Nothing is asked, on any site. A download may be redirected to
+    another site. The "Never" list below still holds, and programs and
+    scripts are still refused. Sites used in Auto don't join the list.
+    Switching Auto on answers the question on screen; switching it off makes
+    open sessions ask about any site that isn't on the list.
+
+  Only the user can change it, in Lexi's own pages: no command sets it.
 - **Sites it can use without asking.** A list under the switch: SCC Online
   and Manupatra (off until ticked), plus every site the user picked "Always
   allow" for. Any other site is asked about first.
@@ -44,23 +55,16 @@ web chat → POST /api/chat (Deep Agents turn, any worker)
   chat; with no panel open, a small Lexi window pops up instead (a panel
   closed mid-question moves it there):
   - before a session uses a site that isn't on the list (when it opens it,
-    navigates to it, or finds its tab there after a link): "Allow for this
-    task", "Always allow" (adds the site to the list) or "Don't allow";
-  - before anything that changes something for real: submitting a form
-    (a search doesn't count), paying, sending a message, uploading,
-    downloading or deleting. It names the element and any text to type
-    (for a download, the file): "Allow", "Always allow on <site>" (that
-    action on that site stops asking; not for paying or deleting) or
-    "Don't allow". Settings lists those with "Ask again" to take one back.
-    Reading, searching, clicking, typing into fields and scrolling on a
-    site the user let it use don't ask.
+    navigates to it, or finds its tab there after a link): "Always allow"
+    (adds the site to the list), "Only this task" or "Don't allow".
 
   Closing the window, or no answer within 45 s, is a no. One question at a
   time; later ones wait their turn, and one an earlier "Always allow"
   already covers isn't asked. Only the side panel, or the ask page in its
   own window, can answer.
 - **Run scope.** A session's tab is scoped to the sites the user let it use.
-  Everything outside them is asked about again, navigation included.
+  Everything outside them is asked about, navigation included (in Auto it is
+  let through).
 - **Never.** Lexi's denylist (payment, checkout and credential pages) is
   refused outright, as are password and payment fields. Stored "always
   allow" grants from earlier versions do not apply to remote sessions.
@@ -137,17 +141,15 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
   `select_option`, `press_key`, `scroll`, `navigate`, `go_back`, `wait_for`,
   `download`; `input` is that tool's input as defined in `src/agent/tools.js`
   (`download`'s below). A `navigate` elsewhere, or a tab that a link took
-  elsewhere, asks about the new site first; an action that needs a
-  confirmation asks too.
+  elsewhere, asks about the new site first. Nothing else is asked.
   `result` is the tool's result plus `page: {url, title}` (where the tab is
   after the call).
 - **`download`** (a `tool`) `input: {url?}`. Saves a file into the user's
   Chrome Downloads folder with `chrome.downloads`, so it is fetched with
   their cookies: `url` (absolute http(s)), or by default the page the tab
   shows (a PDF open in it). A `url` on a site the session doesn't use yet asks
-  about that site first; then Lexi asks "Lexi wants to download
-  a file on <site>", naming the file (unless the user chose "Always allow"
-  for downloads there), and a no is `declined`. Waits up to
+  about that site first, and a no is `declined`; downloads on a site the user
+  allowed aren't asked about. Waits up to
   20 s for the download to finish. `result: {filename, bytes, state, url}`:
   `filename` is the saved file's name without its folder, `bytes` what was
   received, `state` `complete`, or `in_progress` when it is still going
@@ -158,7 +160,8 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
   name or its MIME type) is cancelled, its file deleted and erased from
   Chrome's list, and the call is `tool_failed`. So is a download that Chrome
   follows through a redirect to a host off the session's sites: it is
-  cancelled and erased, never asked about. Both checks keep watching a
+  cancelled and erased, never asked about (in Auto, only when that host is on
+  the denylist). Both checks keep watching a
   download that is still going after the reply. A download Chrome refuses or
   that fails is `tool_failed`; a `url` (or tab page) that isn't http(s) is
   `bad_request`, asked about nowhere. Needs the `downloads` permission; an

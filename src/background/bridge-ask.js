@@ -1,9 +1,9 @@
 // src/background/bridge-ask.js
 //
 // Asks the user before Lexi chat (the browser bridge) uses a site that is not
-// on their list, and before it does anything Agent Mode would confirm
-// (submit, pay, send, upload, download, delete). Chat runs on the server, so
-// this is the only place the user can say yes.
+// on their list. One yes to a site covers everything Lexi does there. In Auto
+// mode the bridge asks nothing. Chat runs on the server, so this is the only
+// place the user can say yes.
 //
 // Where: in the side panel, as a card in the chat, when a panel is open (the
 // service worker gives setPanelSurface() a way to post to its panels). With
@@ -21,13 +21,10 @@
 // ends. The bridge passes it on to the server, so the chat that asked can tell
 // the user to answer in Chrome.
 
-import { BRIDGE_ASK_TIMEOUT_MS, BRIDGE_ACTION_LABELS as ACTION_LABELS } from '../config.js';
+import { BRIDGE_ASK_TIMEOUT_MS } from '../config.js';
 
 const ASK_PAGE = 'src/bridge/ask.html';
 const PANEL_PAGE = 'src/sidepanel/sidepanel.html';
-
-// Actions the user is asked about every time: no "Always" for them.
-const ASK_EVERY_TIME = new Set(['PAY', 'DELETE']);
 
 // id -> {finish(answer), windowId, inPanel, view, notify}
 const pending = new Map();
@@ -41,66 +38,30 @@ export function setPanelSurface(surface) {
   panelSurface = surface;
 }
 
-/** A label for the action class, for the question and error messages. */
-export function actionLabel(actionClass) {
-  return ACTION_LABELS[actionClass] || `do “${String(actionClass || 'this').toLowerCase()}”`;
-}
-
-/** Whether the user may allow this action class on a site for good. */
-export function canAlwaysAllow(actionClass) {
-  return !ASK_EVERY_TIME.has(actionClass);
-}
-
-/**
- * What the user sees: {question, element?, typed?, about, choices}. Every
- * string is shown as text, never HTML (an element's name is the website's).
- * choices: [{answer: 'once'|'always'|'no', label, primary?}]
- */
-export function askView(question) {
-  if (question.kind === 'site') {
-    const hosts = (question.hosts || []).join(', ');
-    return {
-      question: `Lexi wants to use ${hosts} in this browser`,
-      about:
-        'It works in a background tab in the “Lexi” tab group, signed in as you are on that site. ' +
-        'It never types passwords, and asks again before it submits, sends, pays, uploads, downloads ' +
-        'or deletes anything. Close the tab to stop it.',
-      choices: [
-        { answer: 'once', label: 'Allow for this task', primary: true },
-        { answer: 'always', label: 'Always allow' },
-        { answer: 'no', label: 'Don’t allow' },
-      ],
-    };
-  }
-  const host = question.host || 'this site';
-  const choices = [{ answer: 'once', label: 'Allow', primary: true }];
-  if (canAlwaysAllow(question.action)) {
-    choices.push({ answer: 'always', label: `Always allow on ${host}` });
-  }
-  choices.push({ answer: 'no', label: 'Don’t allow' });
+/** What the user sees: {question, about, choices}, shown as text, never HTML.
+ * choices: [{answer: 'once'|'always'|'no', label, primary?}] */
+export function askView({ hosts = [] }) {
   return {
-    question: `Lexi wants to ${actionLabel(question.action)} on ${host}`,
-    element: question.file
-      ? `File: “${String(question.file).slice(0, 120)}”`
-      : question.element
-        ? `On: “${String(question.element).slice(0, 120)}”`
-        : '',
-    typed: question.text ? `Text: “${String(question.text).slice(0, 200)}”` : '',
-    about: 'Check the Lexi tab before you allow it. Nothing happens if you don’t answer.',
-    choices,
+    question: `Lexi wants to use ${hosts.join(', ')} in this browser`,
+    about:
+      'Lexi asks once per site. Your yes covers everything it does there, signed in as you are: submitting, ' +
+      'sending, uploading, downloading, paying and deleting. It never types passwords. Close its tab to stop it.',
+    choices: [
+      { answer: 'always', label: 'Always allow', primary: true },
+      { answer: 'once', label: 'Only this task' },
+      { answer: 'no', label: 'Don’t allow' },
+    ],
   };
 }
 
 /**
  * ask(question, {settled}) -> Promise<'once' | 'always' | 'no' | 'settled'>
  *
- * question:
- *   {kind: 'site', hosts: string[]}                  — Allow for this task / Always / No
- *   {kind: 'action', host, action, element?, text?, file?} — Allow / Always (most) / No
+ * question: {hosts: string[]}, the site Lexi wants to use.
  *
  * settled: checked when the question's turn comes, so a question queued
- * behind another that already answered it (an "Always allow") is not asked
- * again; true resolves 'settled'.
+ * behind another that already answered it (an "Always allow", Auto turned on)
+ * is not asked again; true resolves 'settled'.
  * notify: see the header; never told about a question that was not shown.
  */
 export function ask(question, { settled = null, notify = null } = {}) {
@@ -169,6 +130,11 @@ function openWindow(id, entry) {
       if (!pending.has(id)) chrome.windows.remove(win.id).catch(() => {});
     })
     .catch(() => entry.finish('no'));
+}
+
+/** The user turned Auto on: the question on screen needs no answer. */
+export function settleAsks() {
+  for (const entry of [...pending.values()]) entry.finish('settled');
 }
 
 /** The last side panel closed: its open questions move to a window. */

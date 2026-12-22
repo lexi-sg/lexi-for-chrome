@@ -19,6 +19,7 @@ import {
   STORAGE_KEYS,
   AGENT_MODE_AVAILABLE,
   BRIDGE_HOST_ACCESS,
+  BRIDGE_MODES,
   CHAT_PATH,
   CHATS_PATH,
   LEXI_CHANNEL_CONFIG,
@@ -67,6 +68,9 @@ const el = {
   browserEnableRow: document.getElementById('browser-enable-row'),
   browserEnableBtn: document.getElementById('browser-enable-btn'),
   browserEnableLater: document.getElementById('browser-enable-later'),
+  browserModeRow: document.getElementById('browser-mode-row'),
+  browserMode: document.getElementById('browser-mode'),
+  browserModeHint: document.getElementById('browser-mode-hint'),
   quickActions: document.getElementById('quick-actions'),
   quickActionsMore: document.getElementById('quick-actions-more'),
   secondaryMenu: document.getElementById('secondary-actions-menu'),
@@ -230,7 +234,7 @@ function waitForPortMessage(type, { timeoutMs = 20000 } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Lexi chat asking the user (use a site, submit a form): a card in the chat
+// Lexi chat asking the user to let it use a site: a card in the chat
 // ---------------------------------------------------------------------------
 
 /** id -> card element, for the questions shown in this panel. */
@@ -243,8 +247,7 @@ const ASK_OUTCOMES = {
   settled: 'Allowed',
 };
 
-/** Shows the service worker's question as a card with its choices. Every
- * string is set as text: an element's name comes from the website. */
+/** Shows the service worker's question as a card with its choices. */
 function showAskCard(id, view) {
   if (!id || askCards.has(id)) return;
   const card = document.createElement('div');
@@ -255,13 +258,6 @@ function showAskCard(id, view) {
   question.textContent = view.question || 'Lexi is asking';
   card.setAttribute('aria-label', question.textContent);
   card.appendChild(question);
-  for (const key of ['element', 'typed']) {
-    if (!view[key]) continue;
-    const quote = document.createElement('div');
-    quote.className = 'lexi-ask-quote';
-    quote.textContent = view[key];
-    card.appendChild(quote);
-  }
   if (view.about) {
     const about = document.createElement('div');
     about.className = 'lexi-ask-about';
@@ -1135,27 +1131,44 @@ async function sendToLexiChat(text, opts) {
   await runProductChat(text, opts);
 }
 
-/** Offers browser use until the user turns it on or says not now. */
+/** Offers browser use until the user turns it on or says not now; once on,
+ * shows the mode it works in instead. */
 async function refreshBrowserEnableRow() {
   if (!lexiDrivesBrowser()) {
     el.browserEnableRow.hidden = true;
+    el.browserModeRow.hidden = true;
     return;
   }
-  const data = await chrome.storage.local.get(STORAGE_KEYS.BROWSER_OFFER_DISMISSED);
-  el.browserEnableRow.hidden = !!data[STORAGE_KEYS.BROWSER_OFFER_DISMISSED] || (await browserUseAllowed());
+  const data = await chrome.storage.local.get([STORAGE_KEYS.BROWSER_OFFER_DISMISSED, STORAGE_KEYS.BRIDGE_MODE]);
+  const allowed = await browserUseAllowed();
+  el.browserEnableRow.hidden = !!data[STORAGE_KEYS.BROWSER_OFFER_DISMISSED] || allowed;
+  el.browserModeRow.hidden = !allowed;
+  showBrowserMode(data[STORAGE_KEYS.BRIDGE_MODE]);
 }
+
+function showBrowserMode(mode) {
+  const auto = mode === BRIDGE_MODES.AUTO;
+  el.browserMode.value = auto ? BRIDGE_MODES.AUTO : BRIDGE_MODES.ASK;
+  el.browserModeRow.classList.toggle('is-auto', auto);
+  el.browserModeHint.textContent = auto ? 'On any site' : 'Then it doesn’t ask there again';
+}
+
+el.browserMode.addEventListener('change', () => {
+  showBrowserMode(el.browserMode.value);
+  chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_MODE]: el.browserMode.value });
+});
 
 el.browserEnableBtn.addEventListener('click', async () => {
   // Ask first, while the click's user gesture is still live. Lexi works in a
   // tab the user did not click on, so it needs host access to all sites;
-  // which sites it may actually use is still asked site by site.
+  // which sites it may actually use is still asked site by site (not in Auto).
   const granted = await chrome.permissions.request(BRIDGE_HOST_ACCESS).catch(() => false);
   if (!granted) {
     renderer.appendSystemNote('Lexi can’t use this browser yet: Chrome’s permission request was declined.');
     return;
   }
   await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_ENABLED]: true });
-  el.browserEnableRow.hidden = true;
+  await refreshBrowserEnableRow();
   el.promptInput.focus();
 });
 
@@ -1640,8 +1653,8 @@ async function boot() {
 if (chrome.storage && chrome.storage.onChanged) {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
-    // The browser-use switch also lives in Lexi's settings page.
-    if (changes[STORAGE_KEYS.BRIDGE_ENABLED]) refreshBrowserEnableRow();
+    // The browser-use switch and its mode also live in Lexi's settings page.
+    if (changes[STORAGE_KEYS.BRIDGE_ENABLED] || changes[STORAGE_KEYS.BRIDGE_MODE]) refreshBrowserEnableRow();
     if (!changes[LEXI_CHANNEL_CONFIG]) return;
     getActiveConfig()
       .then((cfg) => {

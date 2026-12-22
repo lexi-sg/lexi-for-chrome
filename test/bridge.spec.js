@@ -34,7 +34,7 @@ const STORAGE_KEYS = {
   SITE_GRANTS: 'lexi_site_grants',
   BRIDGE_ENABLED: 'lexi_bridge_enabled',
   BRIDGE_SITES: 'lexi_bridge_sites',
-  BRIDGE_ACTION_GRANTS: 'lexi_bridge_action_grants',
+  BRIDGE_MODE: 'lexi_bridge_mode',
 };
 const KANOON = 'https://indiankanoon.org';
 // Serves the same pages as SCC Online (any host but Indian Kanoon does).
@@ -79,7 +79,8 @@ const SCC_PAGES = {
 <label>Your name <input name="name"></label>
 <label>Comment <textarea name="comment"></textarea></label>
 <button type="submit">Submit feedback</button>
-</form></body></html>`,
+</form>
+<button type="button" onclick="document.title = 'Draft deleted'">Delete draft</button></body></html>`,
   '/thanks': `<!doctype html><html><head><meta charset="utf-8"><title>Thanks</title></head>
 <body><p>Thanks for your feedback.</p></body></html>`,
   '/login': `<!doctype html><html><head><meta charset="utf-8"><title>Sign in</title></head>
@@ -509,60 +510,29 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect(read.result.text).toContain('(2019) 4 SCC 123');
   });
 
-  test('anything needing a confirmation asks in Chrome first, even with a stored grant or a disguised name', async () => {
-    await setStorage({
-      [STORAGE_KEYS.SITE_GRANTS]: {
-        [SCC]: { agentEnabled: false, classes: ['SUBMIT', 'CLICK', 'TYPE'], onceGrants: [], expiresAt: null },
-      },
-    });
-    const nav = await mock.command('tool', 's1', { name: 'navigate', input: { url: `${SCC}/feedback` } });
+  const submitFeedback = async (session) => {
+    const nav = await mock.command('tool', session, { name: 'navigate', input: { url: `${SCC}/feedback` } });
     expect(nav.ok, JSON.stringify(nav)).toBe(true);
-    const button = await refByName('s1', 'Submit feedback');
-    const refused = await answering('#deny', () =>
-      mock.command('tool', 's1', { name: 'click', input: { ref: button, elementName: 'Read more' } }),
-    );
-    // The window names the button as the page shows it, not as chat named it.
-    expect(refused.question).toContain('scconline.com');
-    expect(refused.question).toContain('“Submit feedback”');
-    expect(refused.question).not.toContain('Read more');
-    expect(refused.reply).toMatchObject({ ok: false, code: 'declined' });
+    const button = await refByName(session, 'Submit feedback');
+    return mock.command('tool', session, { name: 'click', input: { ref: button } });
+  };
+  const deleteDraft = async (session) => {
+    const nav = await mock.command('tool', session, { name: 'navigate', input: { url: `${SCC}/feedback` } });
+    expect(nav.ok, JSON.stringify(nav)).toBe(true);
+    const button = await refByName(session, 'Delete draft');
+    return mock.command('tool', session, { name: 'click', input: { ref: button } });
+  };
 
-    const field = await refByName('s1', 'Your name');
-    const allowed = await answering('#allow', () =>
-      mock.command('tool', 's1', { name: 'type_text', input: { ref: field, text: 'A', submit: true } }),
-    );
-    expect(allowed.question).toContain('“A”');
-    expect(allowed.reply.ok, JSON.stringify(allowed.reply)).toBe(true);
+  test('on a site the user allowed, nothing is asked again: submitting, deleting', async () => {
+    const submitted = await submitFeedback('s1');
+    expect(submitted.ok, JSON.stringify(submitted)).toBe(true);
     const landed = await mock.command('tool', 's1', { name: 'wait_for', input: { text: 'Thanks for your feedback' } });
     expect(landed.result.matched).toBe(true);
-  });
-
-  test('"Always allow on" a site stops asking about that action there, and the settings can take it back', async () => {
-    const submit = async () => {
-      await mock.command('tool', 's1', { name: 'navigate', input: { url: `${SCC}/feedback` } });
-      const button = await refByName('s1', 'Submit feedback');
-      return mock.command('tool', 's1', { name: 'click', input: { ref: button } });
-    };
-    const always = await answering('#always', submit);
-    expect(always.question).toContain('Always allow on scconline.com');
-    expect(always.reply.ok, JSON.stringify(always.reply)).toBe(true);
-    const grants = () =>
-      sw.evaluate((k) => chrome.storage.local.get(k).then((d) => d[k]), STORAGE_KEYS.BRIDGE_ACTION_GRANTS);
-    await expect.poll(grants).toEqual({ 'scconline.com': ['SUBMIT'] });
-
-    const again = await submit();
-    expect(again.ok, JSON.stringify(again)).toBe(true);
+    const deleted = await deleteDraft('s1');
+    expect(deleted.ok, JSON.stringify(deleted)).toBe(true);
+    expect(deleted.result.page.title).toBe('Draft deleted');
     expect(askPages()).toHaveLength(0);
-
-    // Settings list it with "Ask again", which takes it back.
-    const options = await context.newPage();
-    await options.goto(`chrome-extension://${extensionId}/src/options/options.html`);
-    await expect(options.locator('#bridge-sites-list')).toContainText('Always allowed: submit a form');
-    await options.getByRole('button', { name: 'Ask again before acting on scconline.com' }).click();
-    await expect.poll(grants).toEqual({});
-    await options.close();
-    const asked = await answering('#deny', submit);
-    expect(asked.reply).toMatchObject({ ok: false, code: 'declined' });
+    for (const reply of [submitted, deleted]) expect(askingFor(reply.id)).toEqual([]);
   });
 
   test('a password field is refused', async () => {
@@ -578,31 +548,29 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
       chrome.downloads.search({}).then((items) => items.map(({ url, state, bytesReceived }) => ({ url, state, bytesReceived }))),
     );
 
-  test('download asks in Chrome, naming the file, and saves it to Downloads; a no saves nothing', async () => {
+  test('downloads on an allowed site are saved without asking, however many; another site asks first', async () => {
     const file = `${SCC}${ORDER_PDF_PATH}`;
     const download = (input) => mock.command('tool', 's1', { name: 'download', input });
 
-    const refused = await answering('#deny', () => download({ url: file }));
-    expect(refused.question).toContain('Lexi wants to download a file on scconline.com');
-    expect(refused.question).toContain('File: “order.pdf”');
-    expect(refused.reply).toMatchObject({ ok: false, code: 'declined' });
-    expect(await downloads()).toEqual([]);
-
-    const allowed = await answering('#allow', () => download({ url: file }));
-    expect(allowed.reply.ok, JSON.stringify(allowed.reply)).toBe(true);
-    expect(allowed.reply.result).toMatchObject({
-      state: 'complete',
-      bytes: Buffer.byteLength(ORDER_PDF),
-      url: file,
-      page: { url: `${SCC}/login` },
-    });
-    expect(allowed.reply.result.filename).toMatch(/^[^\\/]+$/);
-    expect(await downloads()).toEqual([{ url: file, state: 'complete', bytesReceived: Buffer.byteLength(ORDER_PDF) }]);
+    for (let n = 1; n <= 3; n += 1) {
+      const saved = await download({ url: file });
+      expect(saved.ok, JSON.stringify(saved)).toBe(true);
+      expect(saved.result).toMatchObject({
+        state: 'complete',
+        bytes: Buffer.byteLength(ORDER_PDF),
+        url: file,
+        page: { url: `${SCC}/login` },
+      });
+      expect(saved.result.filename).toMatch(/^[^\\/]+$/);
+      expect(askingFor(saved.id)).toEqual([]);
+      expect(await downloads()).toHaveLength(n);
+    }
+    expect(askPages()).toHaveLength(0);
 
     const offList = await answering('#deny', () => download({ url: `${KANOON}/judgment.pdf` }));
     expect(offList.question).toContain('Lexi wants to use indiankanoon.org');
     expect(offList.reply).toMatchObject({ ok: false, code: 'declined' });
-    expect(await downloads()).toHaveLength(1);
+    expect(await downloads()).toHaveLength(3);
   });
 
   test('download with no url saves the page the tab shows, a PDF open in it', async () => {
@@ -611,10 +579,9 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect(opened.ok, JSON.stringify(opened)).toBe(true);
     const before = (await downloads()).length;
 
-    const saved = await answering('#allow', () => mock.command('tool', 'pdf', { name: 'download', input: {} }));
-    expect(saved.question).toContain('File: “order.pdf”');
-    expect(saved.reply.ok, JSON.stringify(saved.reply)).toBe(true);
-    expect(saved.reply.result).toMatchObject({ state: 'complete', url: file, bytes: Buffer.byteLength(ORDER_PDF) });
+    const saved = await mock.command('tool', 'pdf', { name: 'download', input: {} });
+    expect(saved.ok, JSON.stringify(saved)).toBe(true);
+    expect(saved.result).toMatchObject({ state: 'complete', url: file, bytes: Buffer.byteLength(ORDER_PDF) });
     expect((await downloads()).length).toBe(before + 1);
     expect(await mock.command('close', 'pdf', {})).toMatchObject({ ok: true });
   });
@@ -658,18 +625,15 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
   test('a download redirected off the session\'s sites is cancelled and erased, never asked about', async () => {
     const before = (await downloads()).length;
     await recordDownloads();
-    const moved = await answering('#allow', () =>
-      mock.command('tool', 's1', { name: 'download', input: { url: `${SCC}${MOVED_PDF_PATH}` } }),
-    );
-    expect(moved.question).toContain('File: “moved.pdf”');
-    expect(moved.reply).toMatchObject({ ok: false, code: 'tool_failed' });
-    expect(moved.reply.error).toContain('redirected to indiankanoon.org');
+    const moved = await mock.command('tool', 's1', { name: 'download', input: { url: `${SCC}${MOVED_PDF_PATH}` } });
+    expect(moved).toMatchObject({ ok: false, code: 'tool_failed' });
+    expect(moved.error).toContain('redirected to indiankanoon.org');
     expect(askPages()).toHaveLength(0);
     await expectDiscarded();
     expect((await downloads()).length).toBe(before);
   });
 
-  test('a program or script is refused: by its name before asking, by its type once Chrome has it', async () => {
+  test('a program or script is refused: by its name at once, by its type once Chrome has it', async () => {
     const before = (await downloads()).length;
     for (const name of ['setup.exe', 'Install.MSI', 'run.ps1', 'payload.js', 'app.apk', 'tool.sh']) {
       const reply = await mock.command('tool', 's1', { name: 'download', input: { url: `${SCC}/files/${name}` } });
@@ -680,11 +644,9 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect((await downloads()).length).toBe(before);
 
     await recordDownloads();
-    const typed = await answering('#allow', () =>
-      mock.command('tool', 's1', { name: 'download', input: { url: `${SCC}${REPORT_PATH}` } }),
-    );
-    expect(typed.reply).toMatchObject({ ok: false, code: 'tool_failed' });
-    expect(typed.reply.error).toContain('program or script');
+    const typed = await mock.command('tool', 's1', { name: 'download', input: { url: `${SCC}${REPORT_PATH}` } });
+    expect(typed).toMatchObject({ ok: false, code: 'tool_failed' });
+    expect(typed.error).toContain('program or script');
     await expectDiscarded();
     expect((await downloads()).length).toBe(before);
   });
@@ -740,6 +702,55 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect(again.ok, JSON.stringify(again)).toBe(true);
     expect(askPages()).toHaveLength(0);
     for (const session of ['s4', 's5']) await mock.command('close', session, {});
+  });
+
+  test('Auto asks nothing: a new site, a submit, a delete, a redirected download; the denylist still holds', async () => {
+    await setStorage({ [STORAGE_KEYS.BRIDGE_SITES]: [], [STORAGE_KEYS.BRIDGE_MODE]: 'auto' });
+    const asksBefore = mock.state.frames.filter((f) => f.type === 'asking').length;
+    const opened = await mock.command('open', 'auto', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] });
+    expect(opened.ok, JSON.stringify(opened)).toBe(true);
+    for (const act of [submitFeedback, deleteDraft]) {
+      const reply = await act('auto');
+      expect(reply.ok, JSON.stringify(reply)).toBe(true);
+    }
+    // The file comes from another site by a redirect.
+    const before = (await downloads()).length;
+    const moved = await mock.command('tool', 'auto', { name: 'download', input: { url: `${SCC}${MOVED_PDF_PATH}` } });
+    expect(moved.ok, JSON.stringify(moved)).toBe(true);
+    expect(moved.result.url).toBe(`${KANOON}/files/order.pdf`);
+    expect((await downloads()).length).toBe(before + 1);
+    const away = await mock.command('tool', 'auto', { name: 'navigate', input: { url: `${KANOON}/` } });
+    expect(away.ok, JSON.stringify(away)).toBe(true);
+
+    const bank = await mock.command('tool', 'auto', { name: 'navigate', input: { url: 'https://www.paypal.com/' } });
+    expect(bank).toMatchObject({ ok: false, code: 'blocked' });
+    const program = await mock.command('tool', 'auto', { name: 'download', input: { url: `${SCC}/files/setup.exe` } });
+    expect(program).toMatchObject({ ok: false, code: 'blocked' });
+    expect(askPages()).toHaveLength(0);
+    expect(mock.state.frames.filter((f) => f.type === 'asking')).toHaveLength(asksBefore);
+    // Nothing is remembered as the user's own choice.
+    const listed = await sw.evaluate((k) => chrome.storage.local.get(k).then((d) => d[k]), STORAGE_KEYS.BRIDGE_SITES);
+    expect(listed).toEqual([]);
+  });
+
+  test('switching Auto off asks again, in a session it had already let through; switching it on answers an open question', async () => {
+    await setStorage({ [STORAGE_KEYS.BRIDGE_MODE]: 'ask' });
+    const asked = await answering('#deny', () =>
+      mock.command('tool', 'auto', { name: 'navigate', input: { url: `${KANOON}/` } }),
+    );
+    expect(asked.question).toContain('Lexi wants to use indiankanoon.org');
+    expect(asked.reply).toMatchObject({ ok: false, code: 'declined' });
+
+    const opened = context.waitForEvent('page', { timeout: 15000 });
+    const waiting = mock.command('tool', 'auto', { name: 'navigate', input: { url: `${KANOON}/` } });
+    await (await opened).waitForURL(/\/src\/bridge\/ask\.html/);
+    await setStorage({ [STORAGE_KEYS.BRIDGE_MODE]: 'auto' });
+    const reply = await waiting;
+    expect(reply.ok, JSON.stringify(reply)).toBe(true);
+    await expect.poll(() => askPages().length).toBe(0);
+
+    await setStorage({ [STORAGE_KEYS.BRIDGE_MODE]: 'ask', [STORAGE_KEYS.BRIDGE_SITES]: ['scconline.com', 'indiankanoon.org'] });
+    expect(await mock.command('close', 'auto', {})).toMatchObject({ ok: true });
   });
 
   test('close ends the session and closes its tab; later calls say no_session', async () => {
@@ -935,7 +946,8 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     const card = panel.locator('.lexi-ask-card').last();
     await expect(card).toContainText('Lexi wants to use manupatrafast.in', { timeout: 15000 });
     expect(askPages()).toHaveLength(0);
-    await card.getByRole('button', { name: 'Allow for this task' }).click();
+    await expect(card.locator('.lexi-ask-primary')).toHaveText('Always allow');
+    await card.getByRole('button', { name: 'Only this task' }).click();
     const opened = await opening;
     expect(opened.ok, JSON.stringify(opened)).toBe(true);
     await expect(card.locator('.lexi-ask-outcome')).toHaveText('Allowed');
@@ -944,36 +956,55 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
       { waiting: false, answer: 'once' },
     ]);
 
-    // An action question shows the button as the page names it.
-    await mock.command('tool', 's7', { name: 'navigate', input: { url: `${MANUPATRA}/feedback` } });
-    const button = await refByName('s7', 'Submit feedback');
-    const clicking = mock.command('tool', 's7', { name: 'click', input: { ref: button } });
-    const action = panel.locator('.lexi-ask-card').last();
-    await expect(action).toContainText('Lexi wants to submit a form on manupatrafast.in', { timeout: 15000 });
-    await expect(action).toContainText('“Submit feedback”');
-    await action.getByRole('button', { name: 'Don’t allow' }).click();
-    const clicked = await clicking;
-    expect(clicked).toMatchObject({ ok: false, code: 'declined' });
-    expect(askingFor(clicked.id)).toEqual([
-      { waiting: true, where: 'panel', question: 'Lexi wants to submit a form on manupatrafast.in' },
-      { waiting: false, answer: 'no' },
-    ]);
-    await expect(action.locator('.lexi-ask-outcome')).toHaveText('Not allowed');
+    // Another session asks for itself, as only that task was allowed.
+    const manupatra = { url: `${MANUPATRA}/`, allowed_hosts: ['manupatrafast.in'] };
+    const refusing = mock.command('open', 's8', manupatra);
+    const second = panel.locator('.lexi-ask-card:not(.lexi-ask-settled)');
+    await second.getByRole('button', { name: 'Don’t allow' }).click({ timeout: 15000 });
+    const refused = await refusing;
+    expect(refused).toMatchObject({ ok: false, code: 'declined' });
+    expect(askingFor(refused.id).pop()).toEqual({ waiting: false, answer: 'no' });
+    await expect(panel.locator('.lexi-ask-outcome').last()).toHaveText('Not allowed');
     expect(askPages()).toHaveLength(0);
 
     // The panel closing mid-question moves it to a window.
-    const again = mock.command('tool', 's7', { name: 'click', input: { ref: button } });
-    await expect(panel.locator('.lexi-ask-card').last()).toContainText('submit a form', { timeout: 15000 });
+    const again = mock.command('open', 's8', manupatra);
+    await expect(second).toContainText('manupatrafast.in', { timeout: 15000 });
     const opened2 = context.waitForEvent('page', { timeout: 15000 });
     await panel.close();
     const ask = await opened2;
     await ask.waitForURL(/\/src\/bridge\/ask\.html/);
-    await expect(ask.locator('#question')).toHaveText('Lexi wants to submit a form on manupatrafast.in');
+    await expect(ask.locator('#question')).toHaveText('Lexi wants to use manupatrafast.in in this browser');
     await ask.locator('#allow').click();
     const allowed = await again;
     expect(allowed.ok, JSON.stringify(allowed)).toBe(true);
     expect(askingFor(allowed.id).map((a) => a.where || a.answer)).toEqual(['panel', 'window', 'once']);
+    await mock.command('close', 's8', {});
     await mock.command('close', 's7', {});
+    await page.close();
+  });
+
+  test('the panel and the settings switch Auto on and off, and follow each other', async () => {
+    const { page, panel } = await openPanel();
+    const options = await context.newPage();
+    await options.goto(`chrome-extension://${extensionId}/src/options/options.html`);
+    const stored = () => sw.evaluate((k) => chrome.storage.local.get(k).then((d) => d[k]), STORAGE_KEYS.BRIDGE_MODE);
+    const inPanel = panel.locator('#browser-mode');
+    const inSettings = (mode) => options.locator(`input[name="bridge-mode"][value="${mode}"]`);
+    await expect(inPanel).toBeVisible();
+    await expect(inPanel).toHaveValue('ask');
+    await expect(inSettings('ask')).toBeChecked();
+
+    await inPanel.selectOption('auto');
+    await expect.poll(stored).toBe('auto');
+    await expect(inSettings('auto')).toBeChecked();
+    await expect(panel.locator('#browser-mode-hint')).toHaveText('On any site');
+
+    await inSettings('ask').check();
+    await expect.poll(stored).toBe('ask');
+    await expect(inPanel).toHaveValue('ask');
+    await options.close();
+    await panel.close();
     await page.close();
   });
 
@@ -989,6 +1020,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     const { page, panel } = await openPanel();
     const offer = panel.locator('#browser-enable-row');
     await expect(offer).toBeVisible();
+    await expect(panel.locator('#browser-mode-row')).toBeHidden();
     await expect(panel.locator('#browser-enable-btn')).toHaveText('Let Lexi use this browser');
     const before = mock.state.chats.length;
     await panel.locator('#prompt-input').fill('What does this page say?');

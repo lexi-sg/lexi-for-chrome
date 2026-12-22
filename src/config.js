@@ -177,10 +177,8 @@ export const REVOKE_PATH = '/api/extension/auth/revoke';
 // ---------------------------------------------------------------------------
 // Browser bridge — Lexi's server-side chat drives a tab in this browser once
 // the user lets it (src/background/bridge-client.js; protocol in
-// docs/browser-bridge.md). Chrome asks the user before chat uses a site not on
-// their list, and before anything that submits, sends, pays, uploads,
-// downloads or deletes
-// (src/background/bridge-ask.js).
+// docs/browser-bridge.md). Chrome asks the user once per site chat uses; in
+// Auto mode it asks nothing (src/background/bridge-ask.js).
 // ---------------------------------------------------------------------------
 export const BRIDGE_TICKET_PATH = '/api/extension/bridge/ticket';
 export const BRIDGE_WS_PATH = '/api/extension/bridge/ws';
@@ -192,21 +190,9 @@ export const BRIDGE_BACKOFF_MS = [1000, 2000, 5000, 10000, 30000];
 export const BRIDGE_OPEN_TIMEOUT_MS = 30000;
 // How long Lexi chat's question waits for the user; no answer is a no.
 export const BRIDGE_ASK_TIMEOUT_MS = 45000;
-// What each action class asks for ("Lexi wants to <label> on <site>").
-export const BRIDGE_ACTION_LABELS = {
-  SUBMIT: 'submit a form',
-  PAY: 'make a payment',
-  SEND_MESSAGE: 'send a message',
-  UPLOAD: 'upload a file',
-  DOWNLOAD: 'download a file',
-  DELETE: 'delete something',
-  NAVIGATE_NEW_DOMAIN: 'go to another site',
-  CLICK: 'click',
-  TYPE: 'type into a field',
-  KEY: 'press a key',
-  KEY_PRESS: 'press a key',
-  SELECT: 'choose an option',
-};
+// STORAGE_KEYS.BRIDGE_MODE: 'ask' (the default, also when unset) asks once per
+// site; 'auto' never asks.
+export const BRIDGE_MODES = { ASK: 'ask', AUTO: 'auto' };
 // The host access the bridge needs: chat may open any site, and a remote run
 // has no click to grant activeTab. The settings switch asks Chrome for it.
 export const BRIDGE_HOST_ACCESS = { origins: ['<all_urls>'] };
@@ -307,7 +293,7 @@ export const STORAGE_KEYS = {
   PROVIDER: 'lexi_provider',
   BRIDGE_ENABLED: 'lexi_bridge_enabled', // the user lets Lexi chat use this browser
   BRIDGE_SITES: 'lexi_bridge_sites', // hosts Lexi chat may use without asking
-  BRIDGE_ACTION_GRANTS: 'lexi_bridge_action_grants', // {host: [actionClass]} Lexi chat may do there without asking
+  BRIDGE_MODE: 'lexi_bridge_mode', // one of BRIDGE_MODES
   BROWSER_OFFER_DISMISSED: 'lexi_browser_offer_dismissed', // "Not now" on the panel's offer
 };
 

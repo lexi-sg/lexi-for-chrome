@@ -99,9 +99,9 @@ Productivity
 > **OPTIONAL AGENT MODE:** for power users, Lexi can also take actions in
 > the browser (click, type, fill forms) to help with tasks like completing
 > a filing. This is OFF by default, must be enabled per-site, shows a clear
-> "Lexi is acting" indicator plus Chrome's own debugging banner, and always
-> asks before anything risky (submitting a form, navigating away, sending a
-> message). It will never enter passwords or make payments. Model access
+> "Lexi is acting" indicator plus Chrome's own debugging banner, and asks
+> once before it uses a site, unless you turn on Auto mode. It will never
+> enter passwords or card details. Model access
 > for Agent Mode follows your Lexi plan's tier, same as the rest of the
 > product.
 >
@@ -183,14 +183,12 @@ top.
 > this is deliberately embraced as the primary transparency signal — and
 > Lexi additionally shows its own red "Lexi is acting — `<intent>`" bar
 > with a persistent Stop button, plus a pulsing red border drawn on the
-> page itself. Any of the following always require your explicit
-> confirmation before Lexi proceeds, regardless of your chosen approval
-> mode: submitting a form, navigating to a new domain, making a payment,
-> sending a message, uploading a file, downloading a file, or deleting
-> something. The following are hard-blocked in every mode — Lexi will stop
-> and ask you instead: typing into password or payment-card fields,
-> creating an account, completing a financial transaction, or permanently
-> deleting something. Revoking a site's grant (from the options page) is
+> page itself. Lexi asks you once before it uses a site; your yes covers
+> everything it does there: submitting forms, sending messages, uploading,
+> downloading, making a payment or deleting something. If you turn on Auto
+> mode (off by default), Lexi uses any site and does all of these without
+> asking. Typing into password or payment-card fields is hard-blocked in
+> every mode, Auto included. Revoking a site's grant (from the options page) is
 > immediate and also removes the associated Chrome permission if no other
 > site still needs it.
 
@@ -284,8 +282,8 @@ justification fields.
 > when the user turns on "Let Lexi chat use this browser" (off by default),
 > so Lexi chat can read pages such as judgments through the user's own
 > subscriptions. Even then, Chrome shows the user a Lexi window asking
-> before chat uses any site that isn't on the user's own list, and before
-> it submits, pays, sends, uploads, downloads or deletes anything.
+> before chat uses any site that isn't on the user's own list, unless the
+> user turned on Auto mode.
 
 ### Cross-origin messaging
 

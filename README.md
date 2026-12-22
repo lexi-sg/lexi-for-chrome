@@ -121,8 +121,8 @@ See [PRIVACY.md](./PRIVACY.md) for the full plain-language policy. In short:
   your normal Lexi chat history. There is no separate analytics or tracking
   layer beyond the usage metering your plan already has.
 - **Lexi acting in your browser is opt-in and reversible.** It is off until
-  you switch it on, Chrome asks you before a new site and before anything
-  that changes a page, and it never touches password or payment fields.
+  you switch it on, it asks you once for each site (unless you turn on Auto,
+  which never asks), and it never touches password or payment fields.
 
 ---
 
@@ -204,9 +204,8 @@ Lexi does nothing in the browser until the user switches on **Let Lexi use
 this browser**. From then on its chat agent works in a tab of its own, and
 every command passes the service worker's `execTool` gate:
 
-- Anything in `RISKY_CLASSES` (`SUBMIT`, `NAVIGATE_NEW_DOMAIN`, `PAY`,
-  `SEND_MESSAGE`, `UPLOAD`, `DOWNLOAD`, `DELETE`) is asked about in Chrome
-  first, every time — except a site's own search (below).
+- Each site is asked about once, and a yes covers everything there. In
+  **Auto** mode nothing is asked. The blocks below hold in both.
 - Reading and browsing never ask: read, find, screenshot, scroll, wait, a
   site's own search (typing the query and running it, when the form holds
   nothing but search boxes), following a plain link (by click or Enter), an
@@ -244,13 +243,12 @@ paragraph through the user's own SCC Online or Manupatra subscription.
 Turning it on requests host access to all sites; while the user is signed in
 and it's on, the service worker keeps a WebSocket open to Lexi
 (`src/background/bridge-client.js`). Before chat uses a site that isn't on
-the user's "use without asking" list, and before it submits, pays, sends,
-uploads, downloads or deletes anything, Lexi asks the user in the side panel's
+the user's "use without asking" list, Lexi asks the user in the side panel's
 chat, or in a small Lexi window when no panel is open
 (`src/background/bridge-ask.js`, `src/bridge/ask.html`); no answer is a no.
-"Always allow" puts a site on the list, or lets one action (not paying or
-deleting) run on that site without asking again; Settings can take either
-back. Chat's commands run through the `execTool` gate above, in a
+"Always allow" puts a site on the list; Settings can take it off. **Auto**,
+under the side panel's message box and in Settings, turns the asking off
+altogether. Chat's commands run through the `execTool` gate above, in a
 background tab in a green "Lexi" tab group, scoped to the sites the user
 allowed. Stored Agent Mode grants don't apply. A task typed in the side panel
 runs the same way as one typed on app.getlexi.io. Closing the tab ends the
@@ -385,7 +383,8 @@ ANTHROPIC_API_KEY=sk-ant-...  npx playwright test
   (`test/bridge.spec.js`): a mock Lexi backend (ticket endpoint + bridge
   WebSocket) drives the real extension through open → search → `find_text` →
   close on a loopback-served "SCC Online", and checks the asks in Chrome (a new
-  site, a form submit: allow, always allow, don't allow, closing the window),
+  site: only this task, always allow, don't allow, closing the window), that
+  nothing is asked on an allowed site or in Auto,
   the password-field refusal and the connection lifecycle.
 - Where Playwright's own Chromium can't start (managed Windows machines that
   block unsigned binaries), `LEXI_BROWSER_CHANNEL=msedge` runs the bridge
