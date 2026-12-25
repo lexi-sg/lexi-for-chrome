@@ -137,7 +137,7 @@ export const QUICK_ACTIONS = [
 // action row / slash menu.
 // ---------------------------------------------------------------------------
 
-export const SECONDARY = [
+const SECONDARY_ALL = [
   {
     id: 'draft-redline',
     label: 'Draft a redline',
@@ -156,6 +156,10 @@ export const SECONDARY = [
     label: 'Compare with the other tab',
     slash: '/compare-tabs',
     needs: 'page',
+    // Hidden (task 2174, QA P1-6): only the active tab is ever sent, so this
+    // could not work. Bring it back once the panel can pick and send a
+    // second tab's text as its own page context.
+    hidden: true,
     prompt(ctx) {
       const q = (ctx && ctx.userQuestion) ? ctx.userQuestion.trim() : '';
       return [
@@ -197,3 +201,6 @@ export const SECONDARY = [
     },
   },
 ];
+
+/** The secondary actions the panel offers (hidden ones left out). */
+export const SECONDARY = SECONDARY_ALL.filter((action) => !action.hidden);

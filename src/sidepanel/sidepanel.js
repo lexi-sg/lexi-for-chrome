@@ -41,6 +41,20 @@ import {
 import { QUICK_ACTIONS, SECONDARY } from '../prompts/quick-action-templates.js';
 import { createRenderer } from './chat-render.js';
 import { streamProductChat, questionCardText, blocksText } from './product-chat-client.js';
+import {
+  capturePage,
+  captureNote,
+  pageContextFor,
+  requestSiteAccess,
+  withSelection,
+  getLastCapture,
+  onCaptureChange,
+  chipContext,
+  setPageExcluded,
+  isPageExcluded,
+  clearExclusionOnNavigation,
+  updateSelection,
+} from './page-capture.js';
 
 // ---------------------------------------------------------------------------
 // DOM handles
@@ -371,6 +385,14 @@ function handlePortMessage(msg) {
 function requestExtractPage(tabId, mode = 'both') {
   port?.postMessage({ type: MSG.EXTRACT_PAGE, tabId, mode });
   return waitForPortMessage(MSG.PAGE_CONTENT);
+}
+
+/** The chat's full page capture (page-capture.js): whole text + selection
+ * and scroll offsets, or a PDF's bytes. Rejects with Chrome's error when the
+ * tab can't be scripted. */
+function requestFullPage(tabId, opts = {}) {
+  port?.postMessage({ type: MSG.EXTRACT_PAGE, tabId, mode: 'text', full: true, noPdfBytes: !!opts.noPdfBytes });
+  return waitForPortMessage(MSG.PAGE_CONTENT, { timeoutMs: 60000 });
 }
 
 function requestScreenshot(tabId, fullPage = false) {
@@ -790,6 +812,8 @@ function adoptTab(tab) {
     return;
   }
   if (switched) tabSwitchPending = false;
+  // "Don't send this page" holds for one page: following another tab ends it.
+  if (switched) clearExclusionOnNavigation();
   currentTab = tab;
   // Re-register so the SW knows which tab this panel's requests are about.
   if (switched) port?.postMessage({ type: MSG.PORT_HELLO, tabId: tab.id });
@@ -806,7 +830,15 @@ function watchActiveTab() {
   });
   chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
     if (!currentTab || tabId !== currentTab.id) return;
+    // A navigation ends "Don't send this page" (status shows even when Chrome
+    // hides the URL).
+    if (change.url || change.status === 'loading') clearExclusionOnNavigation(tabId);
     if (change.url || change.title || change.favIconUrl) adoptTab(tab);
+  });
+  // The tab's selection, live from the content script, for the context line.
+  chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (!msg || msg.type !== 'LEXI_CS_SELECTION' || !sender || sender.id !== chrome.runtime.id) return;
+    if (sender.tab && currentTab && sender.tab.id === currentTab.id) updateSelection(sender.tab.id, msg.selection);
   });
   // A toolbar click grants access to a tab without firing a tab event; coming
   // back to the panel picks up its url and title.
@@ -1127,6 +1159,10 @@ async function browserReady() {
 
 /** A signed-in user's message to Lexi chat, once the browser is ready for it. */
 async function sendToLexiChat(text, opts) {
+  // Re-read the active tab before the message is read for it: a tab event
+  // can be missed (panel booting, worker restart), and a stale tab means the
+  // message goes without the page the user is looking at.
+  await refreshCurrentTab();
   await browserReady();
   return runProductChat(text, opts);
 }
@@ -1500,27 +1536,68 @@ function describeError(err, { draftKept = false } = {}) {
 // Lexi chat (account): the real product pipeline (/llm/chat, v2 block-SSE)
 // ---------------------------------------------------------------------------
 
-/** Captures the current page as a <page_context> payload for product chat.
- * Its `tab_id` lets Lexi chat work in this tab ("click the next page"); the
+/** Reads the current tab for a chat turn (page-capture.js) and returns its
+ * <page_context> payload. A tab that can't be read is still sent, flagged with
+ * the reason, and the panel says why (never silently). A readable page's
+ * `tab_id` lets Lexi chat work in this tab ("click the next page"); the
  * service worker is told first, since it lets chat take only a tab the panel
- * sent. */
-let lastCaptureError = null;
+ * sent. The full state stays in getLastCapture() for the panel UI. */
+async function capturePageContext(query = '') {
+  const capture = await captureCurrentTab('send', query);
+  if (capture.ok) await offerPanelTab(capture.tabId);
+  showCaptureNote(capture);
+  return pageContextFor(capture);
+}
 
-async function capturePageContext() {
-  lastCaptureError = null;
-  try {
-    const tabId = currentTab.id;
-    const page = await requestExtractPage(tabId);
-    await offerPanelTab(tabId);
-    return {
-      url: page.url || currentTab.url || '',
-      title: page.title || currentTab.title || '',
-      text: sanitize(page.text || ''),
-      tab_id: tabId,
-    };
-  } catch (err) {
-    lastCaptureError = err;
-    return null;
+/** Captures the tab the panel reads. Safe to call any time (e.g. on a tab
+ * switch, for a context chip); listeners get the state via onCaptureChange. */
+function captureCurrentTab(cause = 'probe', query = '') {
+  return capturePage(currentTab, { extract: requestFullPage, cause, query });
+}
+
+/** Notes already shown per page, so "long page" and "little text" are said
+ * once per page, not on every message. Access problems are said every time. */
+const shownCaptureNotes = new Set();
+
+// Read-only hook for the panel UI (a context chip) and tests: the last
+// capture, a way to re-capture, and change events. An extension page global,
+// not reachable from web pages.
+//   probe()            pre-send read of the current tab -> PageCapture
+//   last()             the last capture (probe, send, selection or exclude)
+//   context(opts)      chipContext(last(), opts): the A6 render ctx
+//   onChange(fn)       fn(capture, cause); returns unsubscribe
+//   requestAccess()    asks Chrome for the last capture's site; call it
+//                      straight from a click (user gesture), no await first
+//   exclude(bool)      "Don't send this page" for the current page
+//   isExcluded()
+globalThis.lexiPageCapture = {
+  probe: () => captureCurrentTab('probe'),
+  last: getLastCapture,
+  context: (opts) => chipContext(getLastCapture(), opts),
+  onChange: onCaptureChange,
+  requestAccess: () => requestSiteAccess(getLastCapture()),
+  exclude: (on = true) => setPageExcluded(currentTab, on),
+  isExcluded: () => isPageExcluded(currentTab),
+};
+
+function showCaptureNote(capture) {
+  const note = captureNote(capture);
+  if (!note) return;
+  // No host access: the turn ends with the "Lexi couldn't read this tab" card
+  // (appendPagePermissionNote), one surface with the Allow action.
+  if (note.kind === 'no_access') return;
+  if (note.kind === 'truncated' || note.kind === 'little_text') {
+    const key = `${note.kind}|${capture.url}|${capture.percentRead}`;
+    if (shownCaptureNotes.has(key)) return;
+    shownCaptureNotes.add(key);
+  }
+  const noteEl = renderer.appendSystemNote(note.text);
+  noteEl.dataset.captureNote = note.kind;
+  // Keep the note above the answer it explains.
+  const answers = el.messages.querySelectorAll('.lexi-msg-assistant');
+  const answer = answers[answers.length - 1];
+  if (answer && answer.compareDocumentPosition(noteEl) & Node.DOCUMENT_POSITION_FOLLOWING) {
+    el.messages.insertBefore(noteEl, answer);
   }
 }
 
@@ -1563,6 +1640,7 @@ async function runProductChat(userMessage, opts = {}) {
   // Lexi's own error event for this turn (shown with Retry once the stream ends).
   let streamError = null;
   let outcome = 'done';
+  let sentCapture = null;
 
   const onEvent = (evt) => {
     switch (evt.type) {
@@ -1659,12 +1737,13 @@ async function runProductChat(userMessage, opts = {}) {
   chatAbortController.signal.addEventListener('abort', stopWhileWaiting, { once: true });
 
   try {
-    const pageContext = await capturePageContext();
+    const pageContext = await capturePageContext(userMessage);
+    sentCapture = getLastCapture();
     await streamProductChat({
       baseUrl: channelConfig.api_base,
       token: settings.extensionToken,
       conversationId: productConversationId,
-      userMessage,
+      userMessage: withSelection(userMessage, getLastCapture()),
       pageContext,
       inlineImages: opts.inlineImages || [],
       sources: [],
@@ -1684,8 +1763,8 @@ async function runProductChat(userMessage, opts = {}) {
     } else if (streamError) {
       outcome = 'failed';
       appendFailureNote(noteFor(null, { streamMessage: streamError }), handle, userMessage, opts);
-    } else if (lastCaptureError && isPermissionError(lastCaptureError)) {
-      appendPagePermissionNote();
+    } else if (sentCapture && !sentCapture.ok && !sentCapture.excluded && sentCapture.reason === 'no_access') {
+      appendPagePermissionNote(sentCapture);
     }
   } catch (err) {
     handle.finalize();
@@ -1808,27 +1887,26 @@ function withdrawTurn(handle, opts) {
   return 'withdrawn';
 }
 
-function isPermissionError(err) {
-  return /cannot access contents of the page|must request permission/i.test(err?.message || '');
-}
-
 /** The turn went without the page because Chrome would not let Lexi read the
- * tab: offer to allow this site. */
-function appendPagePermissionNote() {
-  let origin = '';
-  try {
-    const u = new URL(currentTab?.url || '');
-    if (/^https?:$/.test(u.protocol)) origin = u.origin;
-  } catch {
-    /* not a web page */
-  }
-  const actions = origin
+ * tab: offer to allow this site. On the store build Chrome hides a blocked
+ * tab's URL, so a per-site ask is only possible when the URL is known;
+ * otherwise the card says to click the Lexi icon on the tab. */
+function appendPagePermissionNote(capture) {
+  const canAsk = !!(capture.access && capture.access.canRequest && capture.access.scope === 'site');
+  const actions = canAsk
     ? [
         {
           label: 'Allow on this site',
-          onClick: async () => {
-            const granted = await chrome.permissions.request({ origins: [`${origin}/*`] }).catch(() => false);
-            if (granted) card.remove();
+          onClick: () => {
+            // Straight from the click: Chrome needs the user gesture.
+            requestSiteAccess(capture).then(async (granted) => {
+              if (!granted) return;
+              card.remove();
+              if (currentTab && currentTab.id === capture.tabId) {
+                await refreshCurrentTab();
+                captureCurrentTab().catch(() => {});
+              }
+            });
           },
         },
       ]
@@ -1836,10 +1914,13 @@ function appendPagePermissionNote() {
   const card = appendNoteCard({
     dot: 'warn',
     title: 'Lexi couldn’t read this tab.',
-    sub: 'Your message was sent without the page.',
+    sub: canAsk
+      ? 'Your message was sent without the page.'
+      : 'Your message was sent without the page. Click the Lexi icon in the toolbar on that tab, then ask again.',
     actions,
   });
   card.dataset.state = 'page-permission';
+  card.dataset.captureNote = 'no_access';
 }
 
 /** Tells Lexi to stop the turn. Closing the stream alone leaves the server's
@@ -1906,6 +1987,9 @@ async function boot() {
     port?.postMessage({ type: MSG.PORT_HELLO, tabId: currentTab.id });
   }
   watchActiveTab();
+  // A switch made while boot was still resolving fired before the listeners
+  // existed; look once more now that they do.
+  refreshCurrentTab();
 }
 
 // Keep this already-open panel's cached channel config LIVE across a server-
