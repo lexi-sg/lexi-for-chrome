@@ -163,7 +163,8 @@
   }
 
   // ---------------------------------------------------------------------
-  // CS_FIELD_INFO{ref?} -> CS_FIELD{found, isSearch, isLink, nothingFocused, name, sensitive}
+  // CS_FIELD_INFO{ref?} -> CS_FIELD{found, isSearch, isLink, nothingFocused, name, sensitive,
+  //                                 linkUrl, submitUrl, submitsOnClick}
   // ---------------------------------------------------------------------
   function handleFieldInfo(message, sendResponse) {
     try {
@@ -176,6 +177,9 @@
         nothingFocused: !!info.nothingFocused,
         name: info.name || '',
         sensitive: !!info.sensitive,
+        linkUrl: info.linkUrl || '',
+        submitUrl: info.submitUrl || '',
+        submitsOnClick: !!info.submitsOnClick,
       });
     } catch (err) {
       sendResponse({ type: MSG.CS_FIELD, found: false, isSearch: false, isLink: false, error: errMessage(err) });

@@ -63,11 +63,12 @@ export function askView({ hosts = [] }) {
  * behind another that already answered it (an "Always allow", Auto turned on)
  * is not asked again; true resolves 'settled'.
  * notify: see the header; never told about a question that was not shown.
+ * owner: the bridge session asking, so dropAsks() can withdraw it on Stop.
  */
-export function ask(question, { settled = null, notify = null } = {}) {
+export function ask(question, { settled = null, notify = null, owner = null } = {}) {
   const run = queue.then(async () => {
     if (settled && (await settled().catch(() => false))) return 'settled';
-    return show(question, notify);
+    return show(question, notify, owner);
   });
   queue = run.catch(() => {});
   return run;
@@ -86,7 +87,7 @@ function shown(entry) {
   tell(entry, { waiting: true, where: entry.inPanel ? 'panel' : 'window', question: entry.view.question });
 }
 
-function show(question, notify = null) {
+function show(question, notify = null, owner = null) {
   const id = crypto.randomUUID();
   const view = askView(question);
 
@@ -97,6 +98,7 @@ function show(question, notify = null) {
       inPanel: false,
       view,
       notify,
+      owner,
       finish(answer) {
         if (!pending.has(id)) return;
         pending.delete(id);
@@ -135,6 +137,15 @@ function openWindow(id, entry) {
 /** The user turned Auto on: the question on screen needs no answer. */
 export function settleAsks() {
   for (const entry of [...pending.values()]) entry.finish('settled');
+}
+
+/** The user stopped the sessions in `owners` (side panel Stop): their
+ * questions on screen are withdrawn, as a no. */
+export function dropAsks(owners) {
+  const set = owners instanceof Set ? owners : new Set(owners || []);
+  for (const entry of [...pending.values()]) {
+    if (entry.owner !== null && set.has(entry.owner)) entry.finish('no');
+  }
 }
 
 /** The last side panel closed: its open questions move to a window. */

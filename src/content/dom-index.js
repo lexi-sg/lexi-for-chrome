@@ -10,7 +10,8 @@
 // window.__lexi.domIndex.resolveRef(ref)   -> {found, element, bbox, sensitive}
 // window.__lexi.domIndex.diffNew(prevRefs) -> string[] refs new since prevRefs
 // window.__lexi.domIndex.refFor(el)        -> ref for any element (scroll target)
-// window.__lexi.domIndex.fieldInfo(ref?)   -> {found, isSearch, isLink, nothingFocused}
+// window.__lexi.domIndex.fieldInfo(ref?)   -> {found, isSearch, isLink, nothingFocused, name, sensitive,
+//                                              linkUrl, submitUrl, submitsOnClick}
 // window.__lexi.domIndex.detectSignals()   -> {loginWall, captcha} ({reason, blocking} | null each)
 // window.__lexi.domIndex.captchaElements() -> [{el, kind}] every visible CAPTCHA (frame, widget, code input/image)
 // window.__lexi.domIndex.isSensitive(el)    -> password / OTP / CAPTCHA / payment control?
@@ -642,7 +643,47 @@
       nothingFocused: nothingFocused,
       name: nothingFocused ? '' : accessibleName(el),
       sensitive: ref ? isSensitive(el) : focusedSensitive(),
+      linkUrl: nothingFocused ? '' : linkUrlOf(el),
+      submitUrl: nothingFocused ? '' : submitUrlOf(el),
+      submitsOnClick: !nothingFocused && isSubmitControl(el),
     };
+  }
+
+  // Where a click or Enter on `el` would take the tab, so the bridge can ask
+  // about another site BEFORE acting. linkUrlOf: the absolute http(s) address
+  // of the link `el` is in ('' for none, or a link to a spot on this page).
+  // submitUrlOf: where the form `el` belongs to is sent ('' when none, or a
+  // form that is not sent anywhere). isSubmitControl: clicking `el` sends it.
+  function linkUrlOf(el) {
+    var link = el && el.closest ? el.closest('a[href]') : null;
+    if (!link || !/^https?:$/.test(link.protocol || '')) return '';
+    var raw = (link.getAttribute('href') || '').trim();
+    if (!raw || raw.charAt(0) === '#') return '';
+    return String(link.href || '');
+  }
+
+  function isSubmitControl(el) {
+    var btn = el && el.closest ? el.closest('button, input[type="submit"], input[type="image"]') : null;
+    if (!btn) return false;
+    if (btn.tagName === 'BUTTON') return (btn.getAttribute('type') || 'submit').toLowerCase() === 'submit';
+    return true;
+  }
+
+  function submitUrlOf(el) {
+    var control = el && el.closest ? el.closest('button, input, select, textarea') : null;
+    var form = control ? control.form : el && el.closest ? el.closest('form') : null;
+    if (!form) return '';
+    if ((form.getAttribute('method') || '').toLowerCase() === 'dialog') return '';
+    // A submit button's own formaction wins; its IDL property reads the
+    // page's address when the attribute is missing, so check the attribute.
+    var own = control && isSubmitControl(control) ? (control.getAttribute('formaction') || '').trim() : '';
+    var action = own || form.getAttribute('action') || location.href;
+    try {
+      var url = new URL(action, location.href);
+      return /^https?:$/.test(url.protocol) ? url.href : '';
+    } catch (e) {
+      return '';
+    }
   }
 
   var NON_TEXT_INPUT_TYPES = ['hidden', 'submit', 'button', 'image', 'reset', 'checkbox', 'radio'];

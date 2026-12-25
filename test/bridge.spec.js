@@ -112,6 +112,14 @@ const SCC_PAGES = {
   '/captcha-top': captchaHtml('/captcha-done', 'submit', { top: true }),
   '/captcha-done': `<!doctype html><html><head><meta charset="utf-8"><title>Case status: result</title></head>
 <body><h1>Case status</h1><p>WP 123/2026 is listed on 2 January 2027.</p></body></html>`,
+  // Ways off the site: a link, a form sent elsewhere, and a script that moves
+  // the tab (no href or form to see before the click).
+  '/external': `<!doctype html><html><head><meta charset="utf-8"><title>Links out</title></head>
+<body><p><a href="https://manupatrafast.in/">Other site</a></p>
+<p><a href="/results">Same site</a></p>
+<form action="https://manupatrafast.in/results" method="get"><input type="search" name="q" aria-label="Search elsewhere"></form>
+<button type="button" onclick="location.href = 'https://manupatrafast.in/results'">Go elsewhere</button>
+</body></html>`,
   '/thanks': `<!doctype html><html><head><meta charset="utf-8"><title>Thanks</title></head>
 <body><p>Thanks for your feedback.</p></body></html>`,
   '/login': `<!doctype html><html><head><meta charset="utf-8"><title>Sign in</title></head>
@@ -789,6 +797,64 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect(tool).toMatchObject({ ok: false, code: 'bad_request' });
   });
 
+  // Case 091: a click must not reach a site the user did not allow before
+  // they are asked.
+  test('a click or submit that leaves for a site not allowed asks first; no leaves the tab where it was', async () => {
+    const stored = await sw.evaluate((k) => chrome.storage.local.get(k), [STORAGE_KEYS.BRIDGE_SITES, STORAGE_KEYS.BRIDGE_MODE]);
+    await setStorage({ [STORAGE_KEYS.BRIDGE_SITES]: ['scconline.com'], [STORAGE_KEYS.BRIDGE_MODE]: 'ask' });
+    const tabUrl = () =>
+      sw.evaluate(async () => {
+        const { lexi_bridge_sessions: all } = await chrome.storage.session.get('lexi_bridge_sessions');
+        const tab = await chrome.tabs.get(all.nav1.tabId);
+        return tab.pendingUrl || tab.url;
+      });
+    try {
+      const opened = await mock.command('open', 'nav1', { url: `${SCC}/external`, allowed_hosts: ['scconline.com'] });
+      expect(opened.ok, JSON.stringify(opened)).toBe(true);
+
+      // A link to another site: asked BEFORE the click; no stays put.
+      const link = await refByName('nav1', 'Other site');
+      const denied = await answering('#deny', () => mock.command('tool', 'nav1', { name: 'click', input: { ref: link } }));
+      expect(denied.question).toContain('Lexi wants to use manupatrafast.in');
+      expect(denied.reply).toMatchObject({ ok: false, code: 'declined' });
+      await new Promise((r) => setTimeout(r, 800));
+      expect(await tabUrl()).toBe(`${SCC}/external`);
+
+      // A form sent to another site (type, then Enter): asked first too.
+      const box = await refByName('nav1', 'Search elsewhere');
+      const submit = await answering('#deny', () =>
+        mock.command('tool', 'nav1', { name: 'type_text', input: { ref: box, text: 'Rao', submit: true } }),
+      );
+      expect(submit.reply).toMatchObject({ ok: false, code: 'declined' });
+      await new Promise((r) => setTimeout(r, 800));
+      expect(await tabUrl()).toBe(`${SCC}/external`);
+
+      // A same-site link asks nothing.
+      const same = await mock.command('tool', 'nav1', { name: 'click', input: { ref: await refByName('nav1', 'Same site') } });
+      expect(same.ok, JSON.stringify(same)).toBe(true);
+      await expect.poll(tabUrl).toBe(`${SCC}/results`);
+      expect(askPages()).toHaveLength(0);
+      expect((await mock.command('tool', 'nav1', { name: 'navigate', input: { url: `${SCC}/external` } })).ok).toBe(true);
+
+      // A script that moves the tab can't be seen before the click: Lexi asks
+      // as soon as it lands, and a no takes the tab back.
+      const button = await refByName('nav1', 'Go elsewhere');
+      const moved = await answering('#deny', () => mock.command('tool', 'nav1', { name: 'click', input: { ref: button } }));
+      expect(moved.reply).toMatchObject({ ok: false, code: 'declined' });
+      expect(moved.reply.error).toContain('went back');
+      await expect.poll(tabUrl, { timeout: 10000 }).toBe(`${SCC}/external`);
+
+      // Allowed for this task, the link is followed.
+      const again = await refByName('nav1', 'Other site');
+      const allowed = await answering('#allow', () => mock.command('tool', 'nav1', { name: 'click', input: { ref: again } }));
+      expect(allowed.reply.ok, JSON.stringify(allowed.reply)).toBe(true);
+      await expect.poll(tabUrl, { timeout: 10000 }).toBe(`${MANUPATRA}/`);
+    } finally {
+      await mock.command('close', 'nav1', {});
+      await setStorage(stored);
+    }
+  });
+
   test('"Always allow" puts the site on the list, and Lexi tells the server', async () => {
     const always = await answering('#always', () =>
       mock.command('open', 's4', { url: `${KANOON}/`, allowed_hosts: ['indiankanoon.org'] }),
@@ -873,7 +939,38 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
       .poll(() => mock.state.frames.find((f) => f.type === 'ended'), { timeout: 10000 })
       .toMatchObject({ session: 's1', reason: 'tab_closed' });
     const after = await mock.command('tool', 's1', { name: 'read_page', input: {} });
-    expect(after).toMatchObject({ ok: false, code: 'no_session' });
+    expect(after).toMatchObject({ ok: false, code: 'tab_closed' });
+  });
+
+  // Case 105: the user closing Lexi's tab is the end of it.
+  test('a tab the user closed is not opened again for that session; the spare list drops it', async () => {
+    const opened = await mock.command('open', 'cl1', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] });
+    expect(opened.ok, JSON.stringify(opened)).toBe(true);
+    const tabId = await sw.evaluate(() =>
+      chrome.storage.session.get('lexi_bridge_sessions').then((d) => d.lexi_bridge_sessions.cl1.tabId),
+    );
+    await sw.evaluate((id) => chrome.tabs.remove(id), tabId);
+    await expect
+      .poll(() => mock.state.frames.filter((f) => f.type === 'ended' && f.session === 'cl1').map((f) => f.reason), {
+        timeout: 10000,
+      })
+      .toEqual(['tab_closed']);
+    const spares = await sw.evaluate(() =>
+      chrome.storage.session.get('lexi_bridge_lexi_tabs').then((d) => Object.keys(d.lexi_bridge_lexi_tabs || {}).map(Number)),
+    );
+    expect(spares).not.toContain(tabId);
+
+    const tabCount = () => sw.evaluate(() => chrome.tabs.query({}).then((t) => t.length));
+    const count = await tabCount();
+    // The server retrying the same session gets tab_closed, and no tab opens.
+    const reopen = await mock.command('open', 'cl1', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] });
+    expect(reopen).toMatchObject({ ok: false, code: 'tab_closed' });
+    expect(reopen.error).toContain('will not open it again');
+    expect(await mock.command('tool', 'cl1', { name: 'read_page', input: {} })).toMatchObject({ ok: false, code: 'tab_closed' });
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(await tabCount()).toBe(count);
+    // Only one `ended` for it.
+    expect(mock.state.frames.filter((f) => f.type === 'ended' && f.session === 'cl1')).toHaveLength(1);
   });
 
   // -- reusing tabs (1.4.1) ---------------------------------------------
@@ -1388,6 +1485,82 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await page.close();
   });
 
+  const sessionsNow = () => sw.evaluate(() => chrome.storage.session.get('lexi_bridge_sessions').then((d) => d.lexi_bridge_sessions || {}));
+  const endedFor = (session) => mock.state.frames.filter((f) => f.type === 'ended' && f.session === session).map((f) => f.reason);
+
+  // Case 104: Stop in the panel also stops Lexi in the browser.
+  test('Stop also ends Lexi in the browser: scope, acting border and a wait end at once; the tab stays; the server hears', async () => {
+    const { page, panel } = await openPanel();
+    await panel.locator('#prompt-input').fill('SLOW_TASK fill in the case form.');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#chat-stop-btn')).toBeVisible({ timeout: 20000 });
+    const opened = await mock.command('open', 'stop1', { url: `${SCC}/captcha`, allowed_hosts: ['scconline.com'] });
+    expect(opened.ok, JSON.stringify(opened)).toBe(true);
+    const tabId = (await sessionsNow()).stop1.tabId;
+    const lexiPage = await pageForTab(tabId);
+    await expect(lexiPage.locator('#lexi-overlay-host .lexi-acting-border.lexi-on')).toHaveCount(1);
+    const waiting = mock.command('tool', 'stop1', { name: 'wait_for_user', input: { timeout_ms: 60000 } });
+    await expect(lexiPage.locator('#lexi-overlay-host .lexi-wait-card')).toBeVisible();
+
+    await panel.locator('#chat-stop-btn').click();
+    expect(await waiting).toMatchObject({ ok: false, code: 'user_stopped' });
+    await expect.poll(() => endedFor('stop1')).toEqual(['user_stopped']);
+    await expect(lexiPage.locator('#lexi-overlay-host .lexi-wait-card')).toBeHidden();
+    await expect(lexiPage.locator('#lexi-overlay-host .lexi-acting-border.lexi-on')).toHaveCount(0);
+    // ... and it stays off: the wait's end does not bring the border back.
+    await new Promise((r) => setTimeout(r, 1500));
+    await expect(lexiPage.locator('#lexi-overlay-host .lexi-acting-border.lexi-on')).toHaveCount(0);
+    expect((await sessionsNow()).stop1).toBeUndefined();
+    const scopes = await sw.evaluate(() => chrome.storage.session.get('lexi_run_scopes').then((d) => d.lexi_run_scopes || {}));
+    expect(scopes[tabId]).toBeUndefined();
+    expect(await sw.evaluate((id) => chrome.tabs.get(id).then(() => true, () => false), tabId)).toBe(true);
+    // Nothing more runs there for that turn.
+    expect(await mock.command('tool', 'stop1', { name: 'read_page', input: {} })).toMatchObject({ ok: false, code: 'user_stopped' });
+    expect(await mock.command('open', 'stop1', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] })).toMatchObject({
+      ok: false,
+      code: 'user_stopped',
+    });
+
+    // The next message lets Lexi use the browser again.
+    await panel.locator('#prompt-input').fill('What does this page say?');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#messages')).toContainText(CHAT_ANSWER, { timeout: 20000 });
+    const again = await mock.command('open', 'stop1', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] });
+    expect(again.ok, JSON.stringify(again)).toBe(true);
+    await mock.command('close', 'stop1', {});
+    await panel.close();
+    await page.close();
+  });
+
+  test('during an answer, a tab the user closed is not reopened on that site by another session either', async () => {
+    const { page, panel } = await openPanel();
+    await panel.locator('#prompt-input').fill('SLOW_TASK open the judgment.');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#chat-stop-btn')).toBeVisible({ timeout: 20000 });
+    const opened = await mock.command('open', 'cl2', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] });
+    expect(opened.ok, JSON.stringify(opened)).toBe(true);
+    await sw.evaluate((id) => chrome.tabs.remove(id), (await sessionsNow()).cl2.tabId);
+    await expect.poll(() => endedFor('cl2')).toEqual(['tab_closed']);
+    const retry = await mock.command('open', 'cl3', { url: `${SCC}/results`, allowed_hosts: ['scconline.com'] });
+    expect(retry).toMatchObject({ ok: false, code: 'tab_closed' });
+    expect((await sessionsNow()).cl3).toBeUndefined();
+    await panel.locator('#chat-stop-btn').click();
+    await expect(panel.locator('#messages')).toContainText('Stopped.');
+    // A session the user already ended is not told again.
+    await new Promise((r) => setTimeout(r, 500));
+    expect(endedFor('cl2')).toEqual(['tab_closed']);
+
+    // The user's next message: the site and the session can be used again.
+    await panel.locator('#prompt-input').fill('Open it again please.');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#messages')).toContainText(CHAT_ANSWER, { timeout: 20000 });
+    const back = await mock.command('open', 'cl2', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] });
+    expect(back.ok, JSON.stringify(back)).toBe(true);
+    await mock.command('close', 'cl2', {});
+    await panel.close();
+    await page.close();
+  });
+
   test('while a message waits for the browser a second one stays in the box, and a lost connection is said', async () => {
     const { page, panel } = await openPanel();
     const messages = panel.locator('#messages');
@@ -1554,6 +1727,36 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await panel.locator('#quick-actions-more').click();
     await expect(menuOffer).toBeVisible();
     await setStorage({ lexi_browser_offer_dismissed: false });
+    await panel.close();
+    await page.close();
+  });
+
+  test('Escape closes +more and gives focus back; an open settings page follows the switch the panel turns on', async () => {
+    await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
+    const options = await context.newPage();
+    await options.goto(`chrome-extension://${extensionId}/src/options/options.html`);
+    const settingsSwitch = options.locator('#bridge-enabled');
+    await expect(settingsSwitch).not.toBeChecked();
+    const { page, panel } = await openPanel();
+
+    const more = panel.locator('#quick-actions-more');
+    const menu = panel.locator('#secondary-actions-menu');
+    await more.click();
+    await expect(menu).toBeVisible();
+    await expect(more).toHaveAttribute('aria-expanded', 'true');
+    await panel.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
+    await expect(more).toHaveAttribute('aria-expanded', 'false');
+    await expect(more).toBeFocused();
+
+    // Turned on from the panel's +more, the settings page already open shows ON.
+    await more.click();
+    await panel.locator('#secondary-actions-menu .lexi-menu-sep button').click();
+    await expect.poll(() => !!mock.state.socket, { timeout: 15000 }).toBe(true);
+    await expect(settingsSwitch).toBeChecked();
+    await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
+    await expect(settingsSwitch).not.toBeChecked();
+    await options.close();
     await panel.close();
     await page.close();
   });

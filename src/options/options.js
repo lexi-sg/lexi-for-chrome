@@ -68,12 +68,19 @@ async function init() {
       radio.addEventListener('change', () => chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_MODE]: radio.value }));
     }
     // "Always allow" when Lexi asks adds a site, and the side panel can change
-    // the mode, while this page is open.
+    // the mode or turn browser use on, while this page is open.
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
       if (changes[STORAGE_KEYS.BRIDGE_SITES]) renderBridgeSites();
       if (changes[STORAGE_KEYS.BRIDGE_MODE]) renderBridgeMode();
+      if (changes[STORAGE_KEYS.BRIDGE_ENABLED]) renderBridgeSwitch();
     });
+    // The switch also needs Chrome's host access, which the panel can grant.
+    if (chrome.permissions) {
+      for (const event of [chrome.permissions.onAdded, chrome.permissions.onRemoved]) {
+        if (event) event.addListener(() => renderBridgeSwitch());
+      }
+    }
     await renderBridgeMode();
     await renderBridgeSites();
     setInterval(refreshBridgeStatus, BRIDGE_STATUS_POLL_MS);
@@ -424,6 +431,13 @@ async function renderBridgeSites() {
     });
     bridgeSitesList.appendChild(siteRow(null, host, '', remove));
   }
+  await refreshBridgeStatus();
+}
+
+/** The switch shows what is stored now (another page may have changed it),
+ * unless the user is in the middle of flipping it here. */
+async function renderBridgeSwitch() {
+  if (!bridgeEnabledToggle.disabled) bridgeEnabledToggle.checked = await isBridgeOn();
   await refreshBridgeStatus();
 }
 

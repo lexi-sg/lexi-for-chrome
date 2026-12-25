@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.2
+
+- Stop in the side panel now also stops Lexi in the browser: the sessions that answer used end at once (scope cleared, the acting border and any waiting card off, debugger detached, the tab kept), a question on screen for them is withdrawn, and the server is told (`ended`, reason `user_stopped`). Later commands for them answer `user_stopped` until the next message.
+- Closing Lexi's tab ends that session for good: the server hears `tab_closed` (also when the socket was down at the time), and Lexi does not open a tab for that session again for 2 minutes or until the next message; during the same side panel answer it does not reopen that site in another session either. A tool that was running when the tab closed says `tab_closed`.
+- A click on a link to another site, or Enter / a submit that sends a form there, asks about that site before it runs; a no leaves the tab where it was. When a script moves the tab somewhere not allowed, Lexi asks as soon as it lands and a no takes the tab back.
+- Signed out, the side panel shows only the sign-in screen: no composer, quick actions or Send.
+- An open Settings page follows the browser switch when it is turned on from the side panel.
+- Escape closes the +more menu and gives focus back to its button.
+
 ## 1.4.1
 
 - Lexi chat works in the tab you are on when it shows nothing you would miss (a new tab, Lexi's "Connected!" sign-in page), and reuses a tab it opened earlier instead of opening a new one for every site.

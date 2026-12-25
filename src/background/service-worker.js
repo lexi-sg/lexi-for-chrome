@@ -579,12 +579,15 @@ const bridge = createBridge({
   },
   // wait_for_user: the banner on the page, and what the page shows now.
   waitPoll: (tabId, text) => sendToContentScript(tabId, { type: MSG.CS_WAIT_POLL, text }),
-  // The wait is over and the session goes on: banner off, acting border on
-  // (also on a page the user reached meanwhile).
-  waitEnd: async (tabId) => {
+  // The wait is over: banner off, and when the session goes on the acting
+  // border on (also on a page the user reached meanwhile). After Stop or the
+  // session's end (overlay false) the border stays off.
+  waitEnd: async (tabId, { overlay = true } = {}) => {
     await sendToContentScript(tabId, { type: MSG.CS_WAIT_END });
-    await sendToContentScript(tabId, { type: MSG.CS_OVERLAY, show: true });
+    await sendToContentScript(tabId, { type: MSG.CS_OVERLAY, show: !!overlay });
   },
+  // Where a click / Enter on an element would take the tab (link, form).
+  fieldInfo: (tabId, ref) => sendToContentScript(tabId, { type: MSG.CS_FIELD_INFO, ref: ref || null }),
   onAuthExpired: async () => {
     await clearAccountKeys();
     broadcast({ type: MSG.AUTH_CHANGED, expired: true });
@@ -694,6 +697,23 @@ async function handleMessage(message, senderTabIdHint, { fromPort = false } = {}
       // reconnect delay tries again now (status() itself changes nothing).
       if (message.wake) bridge.sync({ now: true }).catch(() => {});
       return bridge.status();
+
+    // The user sent a message from the side panel / its answer ended. Only
+    // the panel's own port: a content script must not reopen a closed tab.
+    case MSG.BRIDGE_TURN_START:
+      if (fromPort) await bridge.turnStarted();
+      return { type: MSG.BRIDGE_TURN_START, ok: fromPort };
+
+    case MSG.BRIDGE_TURN_END:
+      if (fromPort) bridge.turnEnded();
+      return null;
+
+    case MSG.BRIDGE_STOP_TURN: {
+      // Stop in the side panel: end the browser sessions this turn used.
+      if (!fromPort) return { type: MSG.BRIDGE_STOP_TURN, ok: false, stopped: [] };
+      const { stopped } = await bridge.stopTurn(message.since);
+      return { type: MSG.BRIDGE_STOP_TURN, ok: true, stopped };
+    }
 
     case MSG.OFFER_PANEL_TAB:
       // Only the side panel's own port can offer a tab of the user's: a

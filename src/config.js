@@ -61,6 +61,9 @@ export const MSG = {
   BRIDGE_ASK: 'BRIDGE_ASK', // SW -> side panel: {id, view} a question for the user
   BRIDGE_ASK_DONE: 'BRIDGE_ASK_DONE', // SW -> side panel: {id, answer} it was answered or timed out
   OFFER_PANEL_TAB: 'OFFER_PANEL_TAB', // side panel -> SW: {tabId} sent with a message, so Lexi chat may work in it
+  BRIDGE_TURN_START: 'BRIDGE_TURN_START', // side panel -> SW: the user sent a message (a tab they closed may open again)
+  BRIDGE_STOP_TURN: 'BRIDGE_STOP_TURN', // side panel -> SW: {since} Stop: end the bridge sessions this turn used
+  BRIDGE_TURN_END: 'BRIDGE_TURN_END', // side panel -> SW: the answer ended (done, stopped or failed)
 
   // Content-script channel (SW <-> Content script, via tabs.sendMessage)
   CS_EXTRACT: 'CS_EXTRACT',
@@ -238,6 +241,13 @@ export const PANEL_TAB_OFFER_MS = 30 * 60 * 1000;
 // opened itself. One no session holds is a spare: a new session reuses it
 // instead of opening another tab.
 export const BRIDGE_LEXI_TABS_KEY = 'lexi_bridge_lexi_tabs';
+// chrome.storage.session key: {[sessionId]: {reason, at, hosts}} for the
+// sessions the user ended (closed the tab: 'tab_closed'; pressed Stop in the
+// side panel: 'user_stopped'). For BRIDGE_USER_ENDED_MS after, or until the
+// user sends the next message from the side panel, the bridge refuses to
+// open a tab for them again (nor for a closed tab's site in a new session).
+export const BRIDGE_USER_ENDED_KEY = 'lexi_bridge_user_ended';
+export const BRIDGE_USER_ENDED_MS = 5 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // Anthropic API endpoints — RETAINED for the UI-less BYOK escape hatch (the

@@ -40,6 +40,8 @@ import {
   BRIDGE_HOST_ACCESS,
   BRIDGE_OFFERED_TABS_KEY,
   BRIDGE_LEXI_TABS_KEY,
+  BRIDGE_USER_ENDED_KEY,
+  BRIDGE_USER_ENDED_MS,
   BRIDGE_WAIT_USER_DEFAULT_MS,
   BRIDGE_WAIT_USER_MAX_MS,
   PANEL_TAB_OFFER_MS,
@@ -48,7 +50,7 @@ import { isTabNotInUse } from '../agent/tab-reuse.js';
 import { normalizeAllowedHosts, httpHostOf, isAllowedHost } from '../agent/host-scope.js';
 import { getActiveConfig } from './channel-config.js';
 import { isDenylisted } from './permission-manager.js';
-import { ask, settleAsks } from './bridge-ask.js';
+import { ask, settleAsks, dropAsks } from './bridge-ask.js';
 import { executableRefusal, isExecutableName, urlFileName } from './download-policy.js';
 
 const TAB_GROUP_TITLE = 'Lexi';
@@ -64,6 +66,11 @@ const WAIT_POLL_MS = 1000;
 // ... and writes the session's lastUsed to storage this often (the idle sweep
 // reads it after a service-worker restart).
 const WAIT_SAVE_MS = 15000;
+// After a click, Enter or a submit, how long the tab gets to start moving to
+// another page before the bridge looks where it went.
+const NAV_COMMIT_MS = 5000;
+// Tools whose action can take the tab to another page (a link, a form sent).
+const NAVIGATING_TOOLS = new Set(['click', 'press_key', 'type_text', 'select_option']);
 
 class BridgeError extends Error {
   constructor(code, message) {
@@ -222,7 +229,8 @@ function cleanInput(input) {
 }
 
 /**
- * createBridge(deps) -> {sync, status, onModeChanged, onTabRemoved, onTabStopped}
+ * createBridge(deps) -> {sync, status, onModeChanged, onTabRemoved, onTabStopped,
+ *                        turnStarted, turnEnded, stopTurn}
  *
  * deps (service-worker helpers):
  *   execTool(message, tabId, {remote, approved, anySite})  -> {ok, result, error, code}
@@ -230,10 +238,21 @@ function cleanInput(input) {
  *   startControl(tabId)  - acting overlay + debugger attach where allowed
  *   endControl(tabId)    - clear scope, overlay off, debugger detached
  *   waitPoll(tabId, text) - show the waiting banner, -> {signals, url, submitted, changedAfterSubmit}
- *   waitEnd(tabId)       - banner off, acting border back
+ *   waitEnd(tabId, {overlay}) - banner off; the acting border back unless overlay is false
+ *   fieldInfo(tabId, ref) - what a click / Enter on the element (ref, or the
+ *                          focused one when null) would do: {linkUrl, submitUrl, submitsOnClick}
  *   onAuthExpired()      - the ticket endpoint rejected the session token
  */
-export function createBridge({ execTool, setRunScope, startControl, endControl, waitPoll, waitEnd, onAuthExpired }) {
+export function createBridge({
+  execTool,
+  setRunScope,
+  startControl,
+  endControl,
+  waitPoll,
+  waitEnd,
+  fieldInfo = async () => null,
+  onAuthExpired,
+}) {
   /** @type {WebSocket|null} */
   let ws = null;
   let wsApiBase = null;
@@ -254,6 +273,22 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
   // sessionIds whose tab is the user's right now (wait_for_user): no other
   // tool runs there until the wait ends.
   const waiting = new Set();
+  // sessionId -> {reason, at, hosts}: sessions the user ended, by
+  // closing the tab ('tab_closed') or with the side panel's Stop
+  // ('user_stopped'). Lexi does not open a tab for them again, nor run a tool,
+  // for BRIDGE_USER_ENDED_MS or until the user sends the next message from
+  // the side panel (mirrored to session storage).
+  const userEnded = new Map();
+  // sessionId -> when its latest command came in (memory only): the sessions
+  // a side panel turn used, for its Stop, also one whose `open` is still
+  // running (no tab yet).
+  const commandAt = new Map();
+  // The side panel turn in progress: {since} from the user's send to the end
+  // of the answer, else null. While it runs, a new session is not opened on
+  // the site of a tab the user closed during it.
+  let panelTurn = null;
+  // `ended` frames sent while the socket was down: they go after the next hello.
+  const unsentEnded = [];
   let sessionsLoaded = false;
   // Picking a tab to reuse and claiming it for a session run one at a time,
   // so two sessions opening at once never get the same tab.
@@ -266,12 +301,17 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
 
   async function loadSessions() {
     if (sessionsLoaded) return;
-    const data = await chrome.storage.session.get([BRIDGE_SESSIONS_KEY, BRIDGE_LEXI_TABS_KEY]).catch(() => ({}));
+    const data = await chrome.storage.session
+      .get([BRIDGE_SESSIONS_KEY, BRIDGE_LEXI_TABS_KEY, BRIDGE_USER_ENDED_KEY])
+      .catch(() => ({}));
     for (const [id, s] of Object.entries((data && data[BRIDGE_SESSIONS_KEY]) || {})) {
       if (!sessions.has(id)) sessions.set(id, s);
     }
     for (const [tabId, at] of Object.entries((data && data[BRIDGE_LEXI_TABS_KEY]) || {})) {
       if (!lexiTabs.has(Number(tabId))) lexiTabs.set(Number(tabId), Number(at) || 0);
+    }
+    for (const [id, e] of Object.entries((data && data[BRIDGE_USER_ENDED_KEY]) || {})) {
+      if (!userEnded.has(id) && e && typeof e === 'object') userEnded.set(id, e);
     }
     sessionsLoaded = true;
   }
@@ -281,8 +321,64 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
       .set({
         [BRIDGE_SESSIONS_KEY]: Object.fromEntries(sessions),
         [BRIDGE_LEXI_TABS_KEY]: Object.fromEntries(lexiTabs),
+        [BRIDGE_USER_ENDED_KEY]: Object.fromEntries([...userEnded].filter(([id]) => endedEntry(id))),
       })
       .catch(() => {});
+  }
+
+  /** The user ended this session lately (closed its tab, or Stop): the
+   * entry, else null. */
+  function endedEntry(sessionId) {
+    const e = userEnded.get(sessionId);
+    if (!e) return null;
+    if (!(Date.now() - (Number(e.at) || 0) < BRIDGE_USER_ENDED_MS)) {
+      userEnded.delete(sessionId);
+      return null;
+    }
+    return e;
+  }
+
+  function endedError(e) {
+    if (e.reason === 'tab_closed') {
+      return new BridgeError(
+        'tab_closed',
+        'The user closed this session’s tab, so Lexi stopped there. It will not open it again until they send a new message.',
+      );
+    }
+    return new BridgeError(
+      'user_stopped',
+      'The user pressed Stop, so Lexi stopped in this browser. Nothing more runs here until they send a new message.',
+    );
+  }
+
+  /** Throws when the user ended the session: nothing more runs for it. */
+  function refuseEnded(sessionId) {
+    const e = endedEntry(sessionId);
+    if (e) throw endedError(e);
+  }
+
+  /** While a side panel turn runs: the first of `hosts` whose tab the user
+   * closed during that turn, else null. */
+  function closedInTurn(hosts) {
+    if (!panelTurn) return null;
+    for (const [id, e] of userEnded) {
+      if (!endedEntry(id) || e.reason !== 'tab_closed' || !(e.at >= panelTurn.since)) continue;
+      const hit = hosts.find((h) => isAllowedHost(h, e.hosts || []));
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  /** The user ended `sessionId`: remember it and tell the server (now, or
+   * after the next hello when the socket is down). */
+  function markEnded(sessionId, reason, hosts = []) {
+    userEnded.set(sessionId, { reason, at: Date.now(), hosts: normalizeAllowedHosts(hosts) });
+    sendEnded(sessionId, reason);
+  }
+
+  function sendEnded(session, reason) {
+    const frame = { type: 'ended', session, reason };
+    if (!send(frame)) unsentEnded.push(frame);
   }
 
   function heldTabIds() {
@@ -426,6 +522,9 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
         sites,
         any_site: true,
       });
+      for (const frame of unsentEnded.splice(0)) {
+        if (Date.now() - ((userEnded.get(frame.session) || {}).at || 0) < BRIDGE_USER_ENDED_MS) send(frame);
+      }
       pingTimer = setInterval(() => {
         send({ type: 'ping' });
         sweepIdleSessions().catch(() => {});
@@ -499,6 +598,11 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     try {
       if (typeof session !== 'string' || !session) throw new BridgeError('bad_request', 'A command needs a session.');
       const a = args && typeof args === 'object' ? args : {};
+      if (op !== 'close') {
+        commandAt.set(session, Date.now());
+        await loadSessions();
+        refuseEnded(session);
+      }
       let result;
       if (op === 'open') result = await openSession(session, a, id);
       else if (op === 'tool') result = await runTool(session, a, id);
@@ -534,7 +638,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
    * the rest (several at once: one site's hosts). Adds them to its scope; a no
    * throws `declined`.
    */
-  async function allowHosts(s, hosts, commandId) {
+  async function allowHosts(s, hosts, commandId, sessionId = null) {
     const blocked = hosts.find((host) => isDenylisted(`https://${host}`));
     if (blocked) throw new BridgeError('blocked', `${blocked} is on Lexi's denylist.`);
     const notYetAllowed = async () => {
@@ -547,8 +651,14 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
       // Queued behind another question, an "Always allow" there may cover these.
       const answer = await ask(
         { hosts: asking },
-        { settled: async () => !(await notYetAllowed()).length, notify: askingNotice(commandId) },
+        {
+          settled: async () => (sessionId && endedEntry(sessionId)) || !(await notYetAllowed()).length,
+          notify: askingNotice(commandId),
+          owner: sessionId,
+        },
       );
+      // Stopped while asking: the question was withdrawn.
+      if (sessionId) refuseEnded(sessionId);
       if (answer === 'no') {
         throw new BridgeError('declined', `The user did not let Lexi chat use ${asking.join(', ')}.`);
       }
@@ -576,8 +686,24 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     await loadSessions();
     const existing = sessions.get(sessionId);
     const live = !!existing && (await tabExists(existing.tabId));
+    if (existing && !live) {
+      // Its tab is gone and Lexi did not close it: the user did (while this
+      // worker was not listening). Say so, and do not open another.
+      sessions.delete(sessionId);
+      markEnded(sessionId, 'tab_closed', existing.allowedHosts);
+      await saveSessions();
+      refuseEnded(sessionId);
+    }
+    const closedHost = closedInTurn(scope);
+    if (closedHost) {
+      throw new BridgeError(
+        'tab_closed',
+        `The user closed Lexi’s ${closedHost} tab during this answer, so Lexi does not open it again until they send a new message.`,
+      );
+    }
     const s = live ? existing : { tabId: null, allowedHosts: [] };
-    await allowHosts(s, scope, commandId);
+    await allowHosts(s, scope, commandId, sessionId);
+    refuseEnded(sessionId);
     s.lastUsed = Date.now();
     let reused = null;
     if (live) {
@@ -590,6 +716,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
       // Picked after the ask: the user may have switched tabs meanwhile, and
       // a declined site leaves every tab as it was.
       const spare = await claimSerially(async () => {
+        refuseEnded(sessionId);
         const found = await reusableTab();
         if (found) {
           s.tabId = found.tab.id;
@@ -616,8 +743,27 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
         await waitForLoad(s.tabId, BRIDGE_OPEN_TIMEOUT_MS);
       }
     }
+    await stillMine(sessionId, s);
     await startControl(s.tabId).catch(() => {});
     return { ...(await pageOf(s.tabId)), reused };
+  }
+
+  /**
+   * After an await that let other events in: the user may have closed the
+   * session's tab or pressed Stop meanwhile. Then the tab is given back (scope
+   * off, overlay off, debugger detached) and the call fails with why.
+   */
+  async function stillMine(sessionId, s) {
+    const e = endedEntry(sessionId);
+    if (e) {
+      if (sessions.get(sessionId) === s) sessions.delete(sessionId);
+      await saveSessions();
+      if (typeof s.tabId === 'number' && (await tabExists(s.tabId))) await endControl(s.tabId).catch(() => {});
+      throw endedError(e);
+    }
+    if (typeof s.tabId === 'number' && !(await tabExists(s.tabId))) {
+      throw new BridgeError('tab_closed', 'The user closed this session’s tab.');
+    }
   }
 
   /**
@@ -645,21 +791,25 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     }
     const mine = sessions.get(sessionId);
     const s = mine && mine.tabId === tabId ? mine : { tabId, allowedHosts: [], userTab: true };
-    await allowHosts(s, [bareHost(host)], commandId);
+    await allowHosts(s, [bareHost(host)], commandId, sessionId);
+    refuseEnded(sessionId);
     s.lastUsed = Date.now();
     sessions.set(sessionId, s);
     await saveSessions();
     await setRunScope(tabId, s.allowedHosts);
+    await stillMine(sessionId, s);
     await startControl(tabId).catch(() => {});
     return { ...(await pageOf(tabId)), current_tab: true };
   }
 
   async function sessionTab(sessionId) {
     await loadSessions();
+    refuseEnded(sessionId);
     const s = sessions.get(sessionId);
     if (!s) throw new BridgeError('no_session', 'This browsing session has no tab. Open one first.');
     if (!(await tabExists(s.tabId))) {
       sessions.delete(sessionId);
+      markEnded(sessionId, 'tab_closed', s.allowedHosts);
       await saveSessions();
       throw new BridgeError('tab_closed', 'The user closed this session’s tab.');
     }
@@ -694,22 +844,104 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     if (name === 'navigate' || name === 'download') host = httpHostOf(String(args.url || ''));
     else if (name !== 'go_back') host = httpHostOf((await pageOf(s.tabId).catch(() => ({}))).url || '');
     if (host && !isAllowedHost(host, s.allowedHosts)) {
-      await allowHosts(s, [bareHost(host)], commandId);
+      await allowHosts(s, [bareHost(host)], commandId, sessionId);
       await saveSessions();
     }
+    // A click on a link to another site, or Enter / a submit that sends a
+    // form there, is asked about BEFORE it runs: a no leaves the tab where
+    // it is.
+    const auto = await autoMode();
+    if (!auto && NAVIGATING_TOOLS.has(name)) {
+      const dest = httpHostOf(await destinationOf(s.tabId, name, args));
+      if (dest && !isAllowedHost(dest, s.allowedHosts)) {
+        await allowHosts(s, [bareHost(dest)], commandId, sessionId);
+        await saveSessions();
+      }
+    }
+    await stillMine(sessionId, s);
     // Re-assert the session's scope: a side panel closing on this tab clears
     // whatever scope the tab had.
     await setRunScope(s.tabId, s.allowedHosts);
+    const before = NAVIGATING_TOOLS.has(name) ? (await pageOf(s.tabId).catch(() => ({ url: '' }))).url : '';
     const res = await execTool({ tool: name, input: args, toolUseId: `bridge:${commandId}` }, s.tabId, {
       remote: true,
       // The user's yes to the site (allowHosts), or Auto, covers the action.
       approved: s.allowedHosts.length > 0,
-      anySite: await autoMode(),
+      anySite: auto,
     });
+    // Closed or stopped while the tool ran: say that, not the tool's error.
+    await stillMine(sessionId, s);
     if (!res.ok) throw new BridgeError(res.code || 'tool_failed', res.error || `${name} failed.`);
+    if (!auto && NAVIGATING_TOOLS.has(name)) await checkLanding(sessionId, s, before, commandId);
     const result = res.result && typeof res.result === 'object' && !Array.isArray(res.result) ? res.result : { value: res.result };
     return { ...result, page: await pageOf(s.tabId).catch(() => null) };
   }
+
+  /** Where a click / Enter / submit would take the tab, '' when nowhere new:
+   * a link's address, or the address the element's form is sent to. */
+  async function destinationOf(tabId, name, args) {
+    const enter = name === 'press_key' && /\b(enter|return)\b/i.test(String(args.keys || args.key || ''));
+    const submit = name === 'type_text' && !!args.submit;
+    if (!(name === 'click' || enter || submit)) return '';
+    if ((name === 'click' || submit) && !args.ref) return '';
+    const info = await fieldInfo(tabId, enter ? args.ref || null : args.ref).catch(() => null);
+    if (!info || info.found === false) return '';
+    if (submit) return info.submitUrl || '';
+    if (name === 'click') return info.linkUrl || (info.submitsOnClick ? info.submitUrl || '' : '');
+    return info.linkUrl || info.submitUrl || '';
+  }
+
+  /**
+   * After an action that can move the tab (a script, a redirect, a link the
+   * check above could not see): when the tab went to a site the session may
+   * not use, ask now; a no takes the tab back and fails `declined`.
+   */
+  async function checkLanding(sessionId, s, before, commandId) {
+    const deadline = Date.now() + NAV_COMMIT_MS;
+    let tab = await chrome.tabs.get(s.tabId).catch(() => null);
+    // A navigation the action started shows up as pendingUrl / loading.
+    while (tab && tab.status !== 'complete' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      tab = await chrome.tabs.get(s.tabId).catch(() => null);
+    }
+    if (!tab) return;
+    const url = tab.pendingUrl || tab.url || '';
+    const host = httpHostOf(url);
+    if (!host || isAllowedHost(host, s.allowedHosts) || url === before) return;
+    try {
+      await allowHosts(s, [bareHost(host)], commandId, sessionId);
+      await saveSessions();
+    } catch (err) {
+      if (err && err.code === 'declined') {
+        await goBackFrom(s.tabId, host, before);
+        throw new BridgeError('declined', `${err.message} The action led there, so Lexi went back.`);
+      }
+      throw err;
+    }
+  }
+
+  /** Take the tab back off `host`: history back, and when that does not
+   * leave it (Chrome skips an entry a script added without a gesture), load
+   * the page the tab was on before the action. */
+  async function goBackFrom(tabId, host, before) {
+    const offHost = async () => {
+      const deadline = Date.now() + NAV_COMMIT_MS;
+      for (;;) {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (!tab) return true;
+        const now = httpHostOf(tab.pendingUrl || tab.url || '');
+        if (tab.status === 'complete' && now !== host) return true;
+        if (Date.now() >= deadline) return false;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    };
+    const back = await chrome.tabs.goBack(tabId).then(() => true, () => false);
+    if (back && (await offHost())) return;
+    if (!httpHostOf(before)) return;
+    await chrome.tabs.update(tabId, { url: before }).catch(() => {});
+    await offHost();
+  }
+
 
   /** Make the tab the active tab of its window and focus that window. */
   async function focusTab(tabId) {
@@ -772,6 +1004,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
       await focusTab(tabId).catch(() => {});
       for (;;) {
         if (closed || !(await tabExists(tabId))) throw new BridgeError('tab_closed', 'The user closed this session’s tab.');
+        if (endedEntry(sessionId)) throw endedError(endedEntry(sessionId));
         if (!sessions.has(sessionId)) throw new BridgeError('no_session', 'The session ended while Lexi was waiting.');
         s.lastUsed = Date.now();
         if (Date.now() - lastSave > WAIT_SAVE_MS) {
@@ -807,7 +1040,8 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
       waiting.delete(sessionId);
       s.lastUsed = Date.now();
       if (sessions.has(sessionId)) await saveSessions();
-      if (!closed) await waitEnd(tabId).catch(() => {});
+      // The acting border comes back only when the session goes on.
+      if (!closed) await waitEnd(tabId, { overlay: sessions.has(sessionId) }).catch(() => {});
     }
     return { done: how !== 'timeout', how, signals, page: await pageOf(tabId).catch(() => null) };
   }
@@ -881,9 +1115,12 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     if (lexiTabs.delete(tabId)) await saveSessions();
     const sessionId = await sessionIdForTab(tabId);
     if (!sessionId) return;
+    const s = sessions.get(sessionId);
     sessions.delete(sessionId);
+    // Lexi will not open a tab for this session again for a while (see
+    // userEnded), so a retry does not bring back the tab the user closed.
+    markEnded(sessionId, 'tab_closed', s && s.allowedHosts);
     await saveSessions();
-    send({ type: 'ended', session: sessionId, reason: 'tab_closed' });
   }
 
   /** The user stopped control of a tab (Chrome's debugging infobar Cancel). */
@@ -891,7 +1128,54 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     const sessionId = await sessionIdForTab(tabId);
     if (!sessionId) return;
     await releaseSession(sessionId);
-    send({ type: 'ended', session: sessionId, reason: 'user_stopped' });
+    sendEnded(sessionId, 'user_stopped');
+  }
+
+  /** The user sent a message from the side panel: a session they ended
+   * before may be used again (they asked anew), and this turn starts. */
+  async function turnStarted() {
+    await loadSessions();
+    userEnded.clear();
+    panelTurn = { since: Date.now() };
+    for (const [id, at] of commandAt) if (Date.now() - at > BRIDGE_USER_ENDED_MS) commandAt.delete(id);
+    await saveSessions();
+  }
+
+  /** The side panel's answer ended (done, stopped or failed). */
+  function turnEnded() {
+    panelTurn = null;
+  }
+
+  /**
+   * The user pressed Stop in the side panel: every session the turn started
+   * or used (a command since `since`), and any wait_for_user, ends at once:
+   * scope cleared, acting border and waiting card off, debugger detached, the
+   * tab kept. A question on screen for one of them is withdrawn. The server
+   * hears `ended` with reason user_stopped, and later commands for those
+   * sessions are refused (until the next message). -> {stopped: [sessionId]}
+   */
+  async function stopTurn(since) {
+    await loadSessions();
+    const from = Number(since) || 0;
+    const ids = new Set();
+    for (const [id, at] of commandAt) if (at >= from) ids.add(id);
+    for (const [id, s] of sessions) if ((s.lastUsed || 0) >= from) ids.add(id);
+    for (const id of waiting) ids.add(id);
+    // One the user already ended (closed its tab) was told so already.
+    for (const id of [...ids]) if (endedEntry(id)) ids.delete(id);
+    for (const id of ids) {
+      const s = sessions.get(id);
+      userEnded.set(id, { reason: 'user_stopped', at: Date.now(), hosts: [] });
+      if (s) {
+        await releaseSession(id);
+        if (waiting.has(id)) await waitEnd(s.tabId, { overlay: false }).catch(() => {});
+      }
+      sendEnded(id, 'user_stopped');
+    }
+    dropAsks(ids);
+    panelTurn = null;
+    await saveSessions();
+    return { stopped: [...ids] };
   }
 
   function status() {
@@ -903,5 +1187,5 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     };
   }
 
-  return { sync, status, onModeChanged, onTabRemoved, onTabStopped };
+  return { sync, status, onModeChanged, onTabRemoved, onTabStopped, turnStarted, turnEnded, stopTurn };
 }
