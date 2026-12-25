@@ -59,7 +59,13 @@ const HISTORY = [
     updated_at: new Date().toISOString(),
     messages: [
       { role: 'user', text: 'Find Vishaka v. State of Rajasthan.' },
-      { role: 'assistant', text: 'Found it: **Vishaka v. State of Rajasthan**, (1997) 6 SCC 241.' },
+      {
+        role: 'assistant',
+        text: 'Found it: **Vishaka v. State of Rajasthan**, (1997) 6 SCC 241 [WS1]. The case note is in the card below.',
+        // Not sent by the backend today (saved messages are text only); the
+        // panel shows them when it is.
+        artifacts: [{ title: 'Vishaka_Case_Note.docx', kind: 'docx' }],
+      },
     ],
   },
   {
@@ -91,6 +97,47 @@ const MARKDOWN_ANSWER = [
   '> 1. one',
   '',
   'After the quote.',
+].join('\n');
+
+// A Key dates answer: a four-column table with 14 rows (one empty cell, one
+// citation), then a two-column table.
+const KEY_DATES_ROWS = [
+  ['Customer', 'Must cease accessing Cloud Products and delete copies', 'On termination or expiry', 'Section 14.5'],
+  ['Atlassian', 'Must delete Customer Data', 'Following expiration or termination', 'Unless prohibited by Law'],
+  ['Customer', 'Must notify Atlassian of unauthorized access [WS1]', 'Promptly on becoming aware', '-'],
+  ...Array.from({ length: 11 }, (_, i) => ['Both Parties', `Obligation ${i + 4}`, `Within ${i + 4} days`, 'None stated']),
+];
+const TABLE_ANSWER = [
+  'Key dates and obligations:',
+  '',
+  '| Party | Obligation | Deadline / trigger | Condition |',
+  '|---|---|---|---|',
+  ...KEY_DATES_ROWS.map((r) => `| ${r.join(' | ')} |`),
+  '',
+  '| Term | Meaning |',
+  '|---|---|',
+  '| Effective date | October 1, 2026 |',
+  '| Notice period | 30 days |',
+].join('\n');
+
+// A web-search answer: the tool's stop carries the sources, the text cites
+// them out of order and repeats one; "[2020] SGCA 1" is not a source tag.
+const WEB_SOURCES = [
+  { marker: 'WS3', type: 'ws', title: 'Sexual Harassment of Women at Workplace Act, 2013', url: 'https://www.indiacode.nic.in/handle/123456789/2104' },
+  { marker: 'WS4', type: 'ws', title: 'Vishaka v. State of Rajasthan', url: 'https://indiankanoon.org/doc/1031794/' },
+];
+const WEB_RESULT_SOURCES = [
+  { id: 'WS5', title: 'Workplace harassment law in India', url: 'https://www.livelaw.in/top-stories/posh-act-explained' },
+  { id: 'WS4', title: 'Duplicate that must not win', url: 'https://example.com/dup' },
+];
+const CITE_ANSWER = [
+  'The Act came out of the Vishaka guidelines [WS5][WS3][WS4].',
+  '',
+  '---',
+  '',
+  'Courts still read it with *Vishaka* in mind [WS3], as in [2020] SGCA 1 and `13 August 1997`.',
+  '',
+  'Full text (see https://indiankanoon.org/doc/1031794/).',
 ].join('\n');
 
 // ---------------------------------------------------------------------------
@@ -172,6 +219,29 @@ function startMockBackend() {
       });
     }
 
+    if (/CITE_SAMPLE/.test(userMessage)) {
+      // Seqs below the answer's (2), so the client's seq gate keeps the text.
+      writeSse(res, 'block_start', {
+        seq: 1.1,
+        block_index: 1,
+        block: { type: 'tool_use', id: 'ws-1', name: 'web_search', status: 'running' },
+      });
+      writeSse(res, 'block_stop', {
+        seq: 1.2,
+        block_index: 1,
+        final: { status: 'ok', result: { content: '…', sources: WEB_RESULT_SOURCES }, citations_lookup: WEB_SOURCES },
+      });
+    }
+
+    if (/ARTIFACT_SAMPLE/.test(userMessage)) {
+      writeSse(res, 'block_start', {
+        seq: 1.1,
+        block_index: 1,
+        block: { type: 'artifact', artifact_id: 'art-1', kind: 'docx', title: 'Vishaka_Case_Note.docx', version: 1 },
+      });
+      writeSse(res, 'block_stop', { seq: 1.2, block_index: 1, final: null });
+    }
+
     if (/SLOW_STREAM/.test(userMessage)) {
       writeSse(res, 'block_delta', { seq: 2, block_index: 0, delta: { kind: 'text', text: 'The lease runs for' } });
       res.on('close', () => {
@@ -184,7 +254,18 @@ function startMockBackend() {
       writeSse(res, 'block_delta', {
         seq: 2,
         block_index: 0,
-        delta: { kind: 'text', text: /MARKDOWN_SAMPLE/.test(userMessage) ? MARKDOWN_ANSWER : ANSWER_TEXT },
+        delta: {
+          kind: 'text',
+          text: /MARKDOWN_SAMPLE/.test(userMessage)
+            ? MARKDOWN_ANSWER
+            : /TABLE_SAMPLE/.test(userMessage)
+              ? TABLE_ANSWER
+              : /CITE_SAMPLE/.test(userMessage)
+                ? CITE_ANSWER
+                : /ARTIFACT_SAMPLE/.test(userMessage)
+                  ? 'I drafted the case note. Open it in Lexi from the card below.'
+                  : ANSWER_TEXT,
+        },
       });
       writeSse(res, 'block_stop', { seq: 3, block_index: 0, final: { status: 'done' } });
       writeSse(res, 'follow_up_questions', { follow_up_questions: FOLLOW_UPS });
@@ -514,6 +595,165 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     expect(text).not.toMatch(/^>/m);
   });
 
+  /** Records what the Copy buttons put on the clipboard (both flavours). */
+  async function stubClipboard(page) {
+    await page.evaluate(() => {
+      window.__clip = [];
+      navigator.clipboard.write = async (items) => {
+        for (const item of items) {
+          const out = {};
+          for (const type of item.types) out[type] = await (await item.getType(type)).text();
+          window.__clip.push(out);
+        }
+      };
+    });
+  }
+  const lastClip = (page) => page.evaluate(() => window.__clip[window.__clip.length - 1]);
+
+  test('tables: four columns read as records at 400px, two stay a grid; long tables open on 8 rows; Copy table gives TSV + HTML', async () => {
+    const size = panel.viewportSize();
+    await panel.setViewportSize({ width: 400, height: 900 });
+    await stubClipboard(panel);
+    await panel.locator('#prompt-input').fill('TABLE_SAMPLE please.');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
+
+    const msg = panel.locator('.lexi-msg-assistant').last();
+    const wide = msg.locator('.lexi-table[data-cols="4"]');
+    const narrow = msg.locator('.lexi-table[data-cols="2"]');
+    await expect(wide).toHaveCount(1);
+    await expect(narrow).toHaveCount(1);
+    await expect(wide.locator('.lexi-table-count')).toHaveText('Table, 14 rows');
+
+    // Records: no sideways scroll, the cells of a row stacked, each labelled.
+    const fits = await wide.evaluate((n) => n.scrollWidth <= n.clientWidth + 1);
+    expect(fits, 'the 4-column table scrolls sideways').toBe(true);
+    const firstRow = wide.locator('tbody tr').first();
+    const cells = firstRow.locator('td');
+    const boxes = await Promise.all([0, 1, 2, 3].map((i) => cells.nth(i).boundingBox()));
+    for (let i = 1; i < 4; i++) expect(boxes[i].y).toBeGreaterThan(boxes[i - 1].y);
+    expect(await cells.nth(2).getAttribute('data-label')).toBe('Deadline / trigger');
+    expect(await cells.nth(2).evaluate((n) => getComputedStyle(n, '::before').content)).toBe('"Deadline / trigger"');
+    await expect(cells.nth(2)).toBeVisible();
+    // The empty "-" cell is left out of its record.
+    await expect(wide.locator('tbody tr').nth(2).locator('td').nth(3)).toBeHidden();
+    // The citation in a cell is a marker, not raw text.
+    await expect(wide).not.toContainText('[WS1]');
+
+    // Two columns: a real grid.
+    expect(await narrow.locator('td').first().evaluate((n) => getComputedStyle(n).display)).toBe('table-cell');
+    const r = await narrow.locator('tbody tr').first().locator('td').evaluateAll((ns) => ns.map((n) => n.getBoundingClientRect().y));
+    expect(Math.abs(r[0] - r[1])).toBeLessThan(2);
+
+    // 14 rows: 8 shown, then "Show all".
+    const rows = wide.locator('tbody tr');
+    await expect(rows.nth(7)).toBeVisible();
+    await expect(rows.nth(8)).toBeHidden();
+    const more = wide.locator('.lexi-table-more');
+    await expect(more).toHaveText('Show all 14 rows');
+
+    // Copy table copies every row, hidden ones too.
+    await wide.locator('.lexi-copy-table').click();
+    await expect(wide.locator('.lexi-copy-table')).toContainText('Copied');
+    const clip = await lastClip(panel);
+    const tsv = clip['text/plain'].split('\n');
+    expect(tsv).toHaveLength(15);
+    expect(tsv[0]).toBe('Party\tObligation\tDeadline / trigger\tCondition');
+    expect(tsv[1]).toBe(KEY_DATES_ROWS[0].join('\t'));
+    expect(tsv[3]).toBe('Customer\tMust notify Atlassian of unauthorized access [1]\tPromptly on becoming aware\t-');
+    expect(tsv[14]).toBe(KEY_DATES_ROWS[13].join('\t'));
+    expect(clip['text/html']).toContain('<table><thead><tr><th>Party</th>');
+    expect(clip['text/html']).toContain('<td>Section 14.5</td>');
+
+    await more.click();
+    await expect(rows.nth(13)).toBeVisible();
+    await expect(more).toHaveCount(0);
+    await expect(rows.nth(8)).toBeFocused();
+
+    await panel.setViewportSize(size);
+  });
+
+  test('web sources: [WS] markers become numbered links in order, a Sources list follows; rules, bare links and Copy answer work', async () => {
+    await stubClipboard(panel);
+    await panel.locator('#prompt-input').fill('CITE_SAMPLE please.');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
+
+    const msg = panel.locator('.lexi-msg-assistant').last();
+    const body = msg.locator('.lexi-msg-body');
+    await expect(body).not.toContainText('[WS');
+    await expect(body).toContainText('[2020] SGCA 1');
+    const cites = body.locator('.lexi-cite');
+    // [WS5][WS3][WS4] then [WS3] again: 1 2 3 2.
+    await expect(cites).toHaveText(['1', '2', '3', '2']);
+    await expect(cites.nth(0)).toHaveAttribute('href', WEB_RESULT_SOURCES[0].url);
+    await expect(cites.nth(1)).toHaveAttribute('href', WEB_SOURCES[0].url);
+    // The citation entry wins over a web result with the same id.
+    await expect(cites.nth(2)).toHaveAttribute('href', WEB_SOURCES[1].url);
+    await expect(cites.nth(2)).toHaveAttribute('aria-label', 'Source 3: Vishaka v. State of Rajasthan');
+    await expect(cites.nth(0)).toHaveAttribute('target', '_blank');
+
+    const sources = msg.locator('details.lexi-sources');
+    await expect(sources).toHaveAttribute('open', '');
+    await expect(sources.locator('summary')).toHaveText('Sources3');
+    await expect(sources.locator('.lexi-src-title')).toHaveText([
+      WEB_RESULT_SOURCES[0].title,
+      WEB_SOURCES[0].title,
+      WEB_SOURCES[1].title,
+    ]);
+    await expect(sources.locator('.lexi-src-host')).toHaveText(['livelaw.in', 'indiacode.nic.in', 'indiankanoon.org']);
+    // Order inside the message: body, then sources, then the Copy row.
+    const order = await msg.evaluate((n) => [...n.children].map((c) => c.className));
+    expect(order.slice(-3)).toEqual(['lexi-msg-body', 'lexi-sources', 'lexi-msg-actions']);
+
+    // A rule and a bare link (trailing ")." outside it); inline code stays code.
+    await expect(body.locator('hr.lexi-hr')).toHaveCount(1);
+    const auto = body.locator('a', { hasText: 'indiankanoon.org/doc/1031794' });
+    await expect(auto).toHaveAttribute('href', 'https://indiankanoon.org/doc/1031794/');
+    await expect(auto).toHaveText('indiankanoon.org/doc/1031794');
+    expect(await body.locator('p').last().textContent()).toBe('Full text (see indiankanoon.org/doc/1031794).');
+    await expect(body.locator('code')).toHaveText('13 August 1997');
+
+    // Copy answer: markdown + rich text, markers as [n], sources listed.
+    const copy = msg.locator('.lexi-copy-answer');
+    await expect(copy).toBeVisible();
+    await copy.click();
+    await expect(copy).toContainText('Copied');
+    const clip = await lastClip(panel);
+    expect(clip['text/plain']).toContain('The Act came out of the Vishaka guidelines [1][2][3].');
+    expect(clip['text/plain']).toContain('[2020] SGCA 1');
+    expect(clip['text/plain']).toContain(`Sources\n1. ${WEB_RESULT_SOURCES[0].title} (${WEB_RESULT_SOURCES[0].url})`);
+    expect(clip['text/html']).toContain('guidelines [1][2][3].');
+    expect(clip['text/html']).toContain('<hr>');
+    expect(clip['text/html']).toContain(`<li><a href="${WEB_SOURCES[1].url}">`);
+    expect(clip['text/html']).not.toContain('class=');
+    expect(clip['text/html']).not.toContain('Thinking');
+    await expect(copy).toContainText('Copy', { timeout: 5_000 });
+    await expect(copy).not.toContainText('Copied', { timeout: 5_000 });
+
+    // Only the latest answer keeps its Copy row showing without hover.
+    const older = panel.locator('.lexi-msg-assistant:not(.is-latest) .lexi-msg-actions').last();
+    await panel.mouse.move(0, 0);
+    expect(await older.evaluate((n) => getComputedStyle(n).opacity)).toBe('0');
+    expect(await msg.locator('.lexi-msg-actions').evaluate((n) => getComputedStyle(n).opacity)).toBe('1');
+  });
+
+  test('a drafted document shows as a card under the answer that opens the chat in Lexi', async () => {
+    await panel.locator('#prompt-input').fill('ARTIFACT_SAMPLE please.');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
+    const msg = panel.locator('.lexi-msg-assistant').last();
+    const card = msg.locator('a.lexi-artifact-card');
+    await expect(card).toHaveAttribute('data-state', 'ready');
+    await expect(card.locator('.lexi-artifact-title')).toHaveText('Vishaka_Case_Note.docx');
+    await expect(card.locator('.lexi-artifact-meta')).toHaveText('Word document');
+    await expect(card.locator('.lexi-artifact-open')).toHaveText('Open in Lexi');
+    expect(await card.getAttribute('href')).toMatch(/^https:\/\/app\.getlexi\.io\/chat\/mock-conv-uuid$/);
+    await expect(msg.locator('.lexi-msg-body')).toHaveText('I drafted the case note. Open it in Lexi from the card below.');
+    const next = await msg.locator('.lexi-msg-body').evaluate((n) => n.nextElementSibling.className);
+    expect(next).toBe('lexi-artifact-cards');
+  });
+
   test('a narrow panel: a one-line placeholder, a chip fade that lifts at the end; settings keep labels beside their values', async () => {
     const narrow = await context.newPage();
     await narrow.setViewportSize({ width: 320, height: 720 });
@@ -649,6 +889,14 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await expect(messages.locator('.lexi-msg-user')).toHaveText([HISTORY[0].messages[0].text]);
     await expect(messages.locator('.lexi-msg-assistant strong')).toHaveText('Vishaka v. State of Rajasthan');
     await expect(messages).not.toContainText('auto-renewal'); // the earlier log is gone
+    // Its document card, a plain marker (no saved sources), and the way into Lexi.
+    const reopened = messages.locator('.lexi-msg-assistant').first();
+    await expect(reopened.locator('a.lexi-artifact-card .lexi-artifact-title')).toHaveText('Vishaka_Case_Note.docx');
+    await expect(reopened.locator('span.lexi-cite')).toHaveText('1');
+    await expect(reopened.locator('.lexi-sources-fallback')).toContainText('Sources for this answer are in Lexi.');
+    const openInLexi = messages.locator(':scope > a.lexi-open-in-lexi');
+    await expect(openInLexi).toHaveText('Open this chat in Lexi');
+    await expect(openInLexi).toHaveAttribute('href', `https://app.getlexi.io/chat/${HISTORY[0].id}`);
     await expect(panel.locator('#chat-title')).toHaveText(HISTORY[0].name);
 
     await panel.locator('#prompt-input').fill('What did it hold?');
@@ -685,6 +933,32 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     const looks = mockCalls.filter((c) => c.url.startsWith('/api/extension/chats/mock-conv-uuid/messages'));
     expect(looks.length).toBeGreaterThan(1);
     expect(looks[0].headers.authorization).toBe(`Bearer ${FAKE_TOKEN}`);
+  });
+
+  test('the browser offer is one line in the empty state, and stays in +more and /browser after the first message', async () => {
+    await panel.locator('#new-chat-btn').click();
+    await expect(panel.locator('#messages .lexi-msg')).toHaveCount(0);
+    const row = panel.locator('#browser-enable-row');
+    await expect(row).toBeVisible();
+    await expect(row).toHaveText('Lexi can also open tabs, search and click for you. Turn on');
+    await expect(panel.locator('#browser-enable-later')).toHaveCount(0);
+    await expect(panel.locator('#cost-hint')).toHaveCount(0);
+    const height = await row.evaluate((n) => n.getBoundingClientRect().height);
+    expect(height).toBeLessThan(40);
+
+    await panel.locator('#quick-actions-more').click();
+    const offer = panel.locator('#secondary-actions-menu .lexi-menu-sep button');
+    await expect(offer).toHaveText('Let Lexi use this browser');
+    await panel.locator('#quick-actions-more').click();
+
+    await panel.locator('#prompt-input').fill('/brow');
+    await expect(panel.locator('#slash-menu .lexi-slash-item')).toHaveText(['/browserLet Lexi open tabs and click for you']);
+    await panel.locator('#prompt-input').fill('');
+
+    await panel.locator('#prompt-input').fill('Hello.');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
+    await expect(row).toBeHidden();
   });
 
   test('new chat mid-answer stops the answer first', async () => {
