@@ -35,7 +35,9 @@
 //     totalChars: number,       // the whole page's readable text
 //     truncated: boolean,       // only part of the page is sent
 //     percentRead: number,      // 0-100, chars / totalChars
-//     focus: 'all' | 'selection' | 'scroll' | 'head' | null,
+//     focus: 'all' | 'selection' | 'reference' | 'scroll' | 'head' | null,
+//                               // reference: the provision the question
+//                               // names ("section 26D"), see findReference
 //                               // which part a truncated page kept
 //     ranges: [[start, end]],   // kept char ranges of the page text
 //     selection: null | { text, words, chars },
@@ -246,6 +248,44 @@ export function updateSelection(tabId, text) {
   publish(c, 'selection');
 }
 
+// A tab that is mid-navigation answers with a torn-down frame or an empty
+// document; wait for it to finish loading (up to ~4 s) and read it once more.
+const TRANSIENT_RE = /Frame with ID|was removed|Could not establish connection|Receiving end does not exist|No tab with id|document.*unloaded|Timed out/i;
+
+async function tabStatus(tabId) {
+  try {
+    return (await chrome.tabs.get(tabId)).status;
+  } catch {
+    return null;
+  }
+}
+
+async function waitForTabLoaded(tabId, ms = 4000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if ((await tabStatus(tabId)) !== 'loading') return;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+}
+
+async function extractWithRetry(tab, run) {
+  try {
+    const raw = await run();
+    const empty = raw && !raw.text && !raw.pdf && !raw.pdfError && raw.contentType !== 'application/pdf';
+    if (empty && (await tabStatus(tab.id)) === 'loading') {
+      await waitForTabLoaded(tab.id);
+      return await run();
+    }
+    return raw;
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    const loading = (await tabStatus(tab.id)) === 'loading';
+    if (!TRANSIENT_RE.test(msg) && !loading) throw err;
+    await waitForTabLoaded(tab.id);
+    return run();
+  }
+}
+
 // Parsed PDFs by URL, so a probe or a follow-up message doesn't download and
 // parse the same file again.
 const pdfCache = new Map();
@@ -380,6 +420,55 @@ export function windowText(text, opts = {}) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Provision the question names ("section 26D", "clause 40A", "art. 21")
+// ---------------------------------------------------------------------------
+
+const REF_RE = /\b(?:sections?|secs?\.?|ss?\.|clauses?|cl\.|articles?|arts?\.|rules?|regulations?|regs?\.|paragraphs?|paras?\.?)\s*(\d{1,4}[A-Z]{0,3}(?:\(\d+[a-z]?\))?)/i;
+
+function escapeRe(x) {
+  return x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Where the provision a question names starts in the page text, or -1. Of
+ * all its headings, picks the one followed by the most text before the next
+ * numbered heading: the body, not its line in a table of contents.
+ */
+export function findReference(text, query) {
+  const m = REF_RE.exec(String(query || ''));
+  if (!m) return -1;
+  const num = m[1].replace(/\(.*$/, '');
+  const head = new RegExp(
+    `(?:^|\\n)[ \\t]*(?:(?:Section|Sec\\.?|Clause|Article|Art\\.|Rule|Regulation|Paragraph|Para\\.?)[ \\t]+)?${escapeRe(num)}(?![0-9A-Za-z])(?:[.:—–-]|[ \\t]+(?=[A-Z(]))`,
+    'gi',
+  );
+  const nextHead = /\n[ \t]*(?:(?:Section|Clause|Article|Rule|Regulation|Paragraph)[ \t]+)?\d{1,4}[A-Z]{0,3}[.:](?:[ \t—–-]|\()/gi;
+  const hits = [];
+  let hit;
+  let guard = 0;
+  while ((hit = head.exec(text)) && guard++ < 400) {
+    const at = hit.index + (text[hit.index] === '\n' ? 1 : 0);
+    nextHead.lastIndex = at + hit[0].length;
+    const next = nextHead.exec(text);
+    const run = (next ? next.index : text.length) - at;
+    // The heading's title words ("Interpretation-clause"): a provision's
+    // heading appears in the table of contents and again over its body, while
+    // footnotes ("2. Subs. by Act 3 of 1951") don't repeat.
+    const after = text.slice(at + hit[0].length, at + hit[0].length + 60).split('\n')[0];
+    const key = after.toLowerCase().replace(/[^a-z]+/g, ' ').trim().split(' ').slice(0, 2).join(' ');
+    hits.push({ at, run, key });
+  }
+  if (!hits.length) return -1;
+  const counts = new Map();
+  for (const h of hits) if (h.key.length >= 6) counts.set(h.key, (counts.get(h.key) || 0) + 1);
+  // The table of contents comes first: its title, when it repeats, is the one.
+  const first = hits[0];
+  const tocTitle = (counts.get(first.key) || 0) >= 2 ? first.key : null;
+  const pool = tocTitle ? hits.filter((h) => h.key === tocTitle) : hits;
+  return pool.reduce((a, b) => (b.run > a.run ? b : a)).at;
+}
+
 /** A smaller budget for text that tokenizes densely (Devanagari, Tamil, CJK). */
 function budgetFor(text) {
   const sample = String(text || '').slice(0, 20000);
@@ -402,12 +491,12 @@ function budgetFor(text) {
  *   Chrome's error when the tab can't be scripted.
  * @returns {Promise<PageCapture>}
  */
-export async function capturePage(tab, { extract, cause = 'probe' } = {}) {
-  const r = await captureInner(tab, extract);
+export async function capturePage(tab, { extract, cause = 'probe', query = '' } = {}) {
+  const r = await captureInner(tab, extract, query);
   return publish(r, cause);
 }
 
-async function captureInner(tab, extract) {
+async function captureInner(tab, extract, query) {
   const state = baseState(tab);
   const publish = (x) => x; // the outer capturePage publishes once
   if (!tab || tab.id === undefined || tab.id === null) {
@@ -433,7 +522,7 @@ async function captureInner(tab, extract) {
   let raw;
   const cachedPdf = state.url ? pdfCache.get(pageKey(state.url)) : null;
   try {
-    raw = await extract(tab.id, { noPdfBytes: !!cachedPdf });
+    raw = await extractWithRetry(tab, () => extract(tab.id, { noPdfBytes: !!cachedPdf }));
   } catch (err) {
     state.error = (err && err.message) || String(err);
     state.reason = classifyError(state.error, state.url);
@@ -472,6 +561,9 @@ async function captureInner(tab, extract) {
     focusOffset = selOffset;
     focusLength = state.selection ? state.selection.chars : 0;
     focusKind = 'selection';
+  } else if (full.length > PAGE_TEXT_BUDGET && findReference(full, query) >= 0) {
+    focusOffset = findReference(full, query);
+    focusKind = 'reference';
   } else if (anchor >= 0) {
     focusOffset = anchor;
     focusKind = 'scroll';
@@ -596,7 +688,7 @@ function modelNote(c) {
     bits.push(`PDF, ${c.pdf.pages} page${c.pdf.pages === 1 ? '' : 's'}; text extracted with page markers like [Page 2], cite pages by them`);
     if (c.truncated) bits.push(`only pages ${pagesLabel(c.pdf.pagesShared)} are included here (about ${c.percentRead}% of the text)`);
   } else if (c.truncated) {
-    const around = c.focus === 'selection' ? ', around the user’s selection' : c.focus === 'scroll' ? ', around where the user is scrolled to' : '';
+    const around = { selection: ', around the user’s selection', reference: ', around the provision the user’s question names', scroll: ', around where the user is scrolled to' }[c.focus] || '';
     bits.push(`long page (${fmt(c.totalChars)} characters); only about ${c.percentRead}% is included here${around}, gaps are marked; if the answer may be in a part not shared, say so and ask the user to select that part`);
   }
   if (c.site === 'sso') bits.push('full text of the legislation read from Singapore Statutes Online');
@@ -671,7 +763,7 @@ export function captureNote(c) {
     };
   }
   if (c.truncated) {
-    const around = c.focus === 'selection' ? ' around your selection' : c.focus === 'scroll' ? ' around where you are scrolled' : '';
+    const around = { selection: ' around your selection', reference: ' around the part your question names', scroll: ' around where you are scrolled' }[c.focus] || '';
     const what = c.kind === 'pdf' && c.pdf ? `pages ${pagesLabel(c.pdf.pagesShared)} of ${c.pdf.pages}` : `about ${c.percentRead}%`;
     return {
       text: `Long ${c.kind === 'pdf' ? 'PDF' : 'page'}: Lexi read ${what}${around}. Select the part you mean to focus it.`,

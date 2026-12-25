@@ -1159,6 +1159,10 @@ async function browserReady() {
 
 /** A signed-in user's message to Lexi chat, once the browser is ready for it. */
 async function sendToLexiChat(text, opts) {
+  // Re-read the active tab before the message is read for it: a tab event
+  // can be missed (panel booting, worker restart), and a stale tab means the
+  // message goes without the page the user is looking at.
+  await refreshCurrentTab();
   await browserReady();
   await runProductChat(text, opts);
 }
@@ -1466,8 +1470,8 @@ function describeError(err) {
  * `tab_id` lets Lexi chat work in this tab ("click the next page"); the
  * service worker is told first, since it lets chat take only a tab the panel
  * sent. The full state stays in getLastCapture() for the panel UI. */
-async function capturePageContext() {
-  const capture = await captureCurrentTab('send');
+async function capturePageContext(query = '') {
+  const capture = await captureCurrentTab('send', query);
   if (capture.ok) await offerPanelTab(capture.tabId);
   showCaptureNote(capture);
   return pageContextFor(capture);
@@ -1475,8 +1479,8 @@ async function capturePageContext() {
 
 /** Captures the tab the panel reads. Safe to call any time (e.g. on a tab
  * switch, for a context chip); listeners get the state via onCaptureChange. */
-function captureCurrentTab(cause = 'probe') {
-  return capturePage(currentTab, { extract: requestFullPage, cause });
+function captureCurrentTab(cause = 'probe', query = '') {
+  return capturePage(currentTab, { extract: requestFullPage, cause, query });
 }
 
 /** Notes already shown per page, so "long page" and "little text" are said
@@ -1631,7 +1635,7 @@ async function runProductChat(userMessage, opts = {}) {
   };
 
   try {
-    const pageContext = await capturePageContext();
+    const pageContext = await capturePageContext(userMessage);
     await streamProductChat({
       baseUrl: channelConfig.api_base,
       token: settings.extensionToken,
@@ -1735,6 +1739,9 @@ async function boot() {
     port?.postMessage({ type: MSG.PORT_HELLO, tabId: currentTab.id });
   }
   watchActiveTab();
+  // A switch made while boot was still resolving fired before the listeners
+  // existed; look once more now that they do.
+  refreshCurrentTab();
 }
 
 // Keep this already-open panel's cached channel config LIVE across a server-
