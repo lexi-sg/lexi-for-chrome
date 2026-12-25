@@ -23,6 +23,7 @@ const https = require('node:https');
 const crypto = require('node:crypto');
 const { WebSocketServer } = require('ws');
 const selfsigned = require('selfsigned');
+const { pathToFileURL } = require('node:url');
 const { test, expect, chromium } = require('@playwright/test');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -66,6 +67,26 @@ ${paras.join('\n')}
 </body></html>`;
 }
 
+function captchaHtml(action, buttonType) {
+  const img = (n) =>
+    `data:image/svg+xml,${encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#eee"/><text x="14" y="27" font-size="20" font-family="monospace">x7Kq${n}</text></svg>`,
+    )}`;
+  const inPlace = `document.getElementById('result').textContent = 'WP 123/2026 is listed on 2 January 2027.';
+document.getElementById('captcha_image').src = ${JSON.stringify(img(2))}; document.getElementById('captcha_code').value = '';`;
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Case status</title>
+<style>body{font:15px/1.5 Georgia,serif;margin:0;padding:72px 40px;background:#f7f5ef;color:#222}
+form{background:#fff;border:1px solid #ddd;padding:20px;max-width:420px}label{display:block;margin:10px 0}
+input{font:inherit;padding:4px 6px}button{font:inherit;padding:6px 16px}</style></head>
+<body><h1>Case status</h1>
+<form ${action ? `action="${action}" method="get"` : 'onsubmit="return false"'}>
+<label>Case number <input name="case" value="WP 123/2026"></label>
+<img id="captcha_image" alt="captcha" src="${img(1)}" width="120" height="40">
+<label>Enter the code shown <input name="captcha_code" id="captcha_code"></label>
+<button type="${buttonType}" ${buttonType === 'button' ? `onclick="${inPlace.replace(/"/g, '&quot;')}"` : ''}>Search</button>
+</form><p id="result"></p></body></html>`;
+}
+
 const SCC_PAGES = {
   '/': `<!doctype html><html><head><meta charset="utf-8"><title>SCC Online</title></head>
 <body><form action="/results" method="get" role="search">
@@ -81,6 +102,12 @@ const SCC_PAGES = {
 <button type="submit">Submit feedback</button>
 </form>
 <button type="button" onclick="document.title = 'Draft deleted'">Delete draft</button></body></html>`,
+  // A case-status form behind a CAPTCHA, the way eCourts asks for one.
+  '/captcha': captchaHtml('/captcha-done', 'submit'),
+  // The same, but Search loads the result in place and shows a fresh CAPTCHA.
+  '/captcha-ajax': captchaHtml(null, 'button'),
+  '/captcha-done': `<!doctype html><html><head><meta charset="utf-8"><title>Case status: result</title></head>
+<body><h1>Case status</h1><p>WP 123/2026 is listed on 2 January 2027.</p></body></html>`,
   '/thanks': `<!doctype html><html><head><meta charset="utf-8"><title>Thanks</title></head>
 <body><p>Thanks for your feedback.</p></body></html>`,
   '/login': `<!doctype html><html><head><meta charset="utf-8"><title>Sign in</title></head>
@@ -108,7 +135,11 @@ const ORDER_PDF = [
 // to this server (--host-resolver-rules) and every other host to nothing, so
 // no request leaves the machine. (Playwright's context.route does not reliably
 // catch the first load of a tab the extension creates.)
-const SITE_HOSTS = ['www.scconline.com', 'scconline.com', 'indiankanoon.org', 'manupatrafast.in'];
+const SITE_HOSTS = ['www.scconline.com', 'scconline.com', 'indiankanoon.org', 'manupatrafast.in', 'app.getlexi.io'];
+// Lexi's "Connected! You can close this tab" page after sign-in.
+const CONNECT_PAGE = 'https://app.getlexi.io/extension/connect?state=test';
+const CONNECT_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>Lexi</title></head>
+<body><h1>Connected!</h1><p>You can close this tab.</p></body></html>`;
 
 async function startSiteServer() {
   const pems = await selfsigned.generate([{ name: 'commonName', value: 'lexi-bridge-test' }], { days: 1 });
@@ -120,6 +151,11 @@ async function startSiteServer() {
       return;
     }
     const pathname = new URL(req.url, 'https://x').pathname;
+    if (host === 'app.getlexi.io') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(CONNECT_HTML);
+      return;
+    }
     if (host !== 'indiankanoon.org' && pathname === MOVED_PDF_PATH) {
       res.writeHead(302, { Location: 'https://indiankanoon.org/files/order.pdf' });
       res.end();
@@ -290,6 +326,10 @@ function buildTestExtensionCopy(mockOrigin) {
     `${mockOrigin}/*`,
     '<all_urls>',
   ];
+  // The optional "tabs" permission granted, as after the user allows it: only
+  // then does Chrome show the extension a new tab's or about:blank's url, so
+  // only then can such a tab be reused (the "Connected!" page needs nothing).
+  manifest.permissions = [...new Set([...(manifest.permissions || []), 'tabs'])];
   const wsOrigin = mockOrigin.replace(/^http/, 'ws');
   manifest.content_security_policy.extension_pages += ` ${mockOrigin} ${wsOrigin}`;
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
@@ -303,6 +343,14 @@ function buildTestExtensionCopy(mockOrigin) {
     throw new Error('buildTestExtensionCopy: config.js shape changed');
   }
   fs.writeFileSync(configPath, after);
+
+  // The 5-minute idle release, shortened on demand by a test
+  // (globalThis.__lexiIdleMs in the service worker).
+  const bridgePath = path.join(dir, 'src', 'background', 'bridge-client.js');
+  const bridgeSrc = fs.readFileSync(bridgePath, 'utf8');
+  const idleSwap = 'const cutoff = Date.now() - SESSION_IDLE_MS;';
+  if (!bridgeSrc.includes(idleSwap)) throw new Error('buildTestExtensionCopy: bridge-client.js idle sweep changed');
+  fs.writeFileSync(bridgePath, bridgeSrc.replace(idleSwap, 'const cutoff = Date.now() - (globalThis.__lexiIdleMs || SESSION_IDLE_MS);'));
   return dir;
 }
 
@@ -373,6 +421,10 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
       '--ignore-certificate-errors',
     ]));
     extensionId = new URL(sw.url()).host;
+    // The user is on a real page: a blank first tab would be reused by the
+    // first session (see "reusing tabs" below).
+    const first = context.pages()[0] || (await context.newPage());
+    await first.goto(`${KANOON}/`, { waitUntil: 'load' });
     if (process.env.LEXI_DEBUG_SW) sw.on('console', (m) => console.log(`[sw ${m.type()}] ${m.text()}`));
   });
 
@@ -771,6 +823,279 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
       .toMatchObject({ session: 's1', reason: 'tab_closed' });
     const after = await mock.command('tool', 's1', { name: 'read_page', input: {} });
     expect(after).toMatchObject({ ok: false, code: 'no_session' });
+  });
+
+  // -- reusing tabs (1.4.1) ---------------------------------------------
+
+  // The tabs Lexi opened that no session holds (spares), and every tab.
+  const lexiTabIds = () =>
+    sw.evaluate(() => chrome.storage.session.get('lexi_bridge_lexi_tabs').then((d) => Object.keys(d.lexi_bridge_lexi_tabs || {}).map(Number)));
+  const allTabs = () =>
+    sw.evaluate(async () =>
+      Promise.all(
+        (await chrome.tabs.query({})).map(async (t) => ({
+          id: t.id,
+          url: t.url || t.pendingUrl || '',
+          active: t.active,
+          group: t.groupId === -1 ? null : (await chrome.tabGroups.get(t.groupId)).title,
+        })),
+      ),
+    );
+  const tabById = async (id) => (await allTabs()).find((t) => t.id === id);
+  // Close every spare Lexi tab, so a test starts with none.
+  async function dropSpares() {
+    for (const id of await lexiTabIds()) await sw.evaluate((t) => chrome.tabs.remove(t).catch(() => {}), id);
+    await expect.poll(lexiTabIds).toEqual([]);
+  }
+  // A page the user is looking at (the active tab of the focused window).
+  async function userPage(url) {
+    const page = await context.newPage();
+    if (url) await page.goto(url, { waitUntil: 'load' });
+    await page.bringToFront();
+    return page;
+  }
+  const pageForTab = async (tabId) => {
+    const { url } = await tabById(tabId);
+    return context.pages().find((p) => p.url() === url);
+  };
+
+  test('which pages count as not in use (one helper, shared with the side panel)', async () => {
+    const { isUrlNotInUse, isTabNotInUse } = await import(pathToFileURL(path.join(REPO_ROOT, 'src/agent/tab-reuse.js')).href);
+    const ext = 'chrome-extension://abcdefghijklmnop';
+    for (const url of [
+      'about:blank',
+      'chrome://newtab/',
+      'chrome://new-tab-page/',
+      'edge://newtab/',
+      '',
+      'https://app.getlexi.io/extension/connect?state=x',
+      'https://staging.getlexi.io/extension/connect',
+      'https://app.getlexi.io/extension/',
+      `${ext}/src/options/options.html`,
+    ]) {
+      expect(isUrlNotInUse(url, { extensionOrigin: ext }), url).toBe(true);
+    }
+    for (const url of [
+      undefined,
+      null,
+      'https://app.getlexi.io/',
+      'https://app.getlexi.io/chat/123',
+      'https://app.getlexi.io/extensionish',
+      'https://evil.example/extension/connect',
+      'https://services.ecourts.gov.in/',
+      'chrome://settings/',
+      'chrome://extensions/',
+      'about:srcdoc',
+      'file:///home/me/a.pdf',
+      `${ext}/src/sidepanel/sidepanel.html`,
+      `${ext}/src/bridge/ask.html`,
+      'chrome-extension://otherextension/src/options/options.html',
+      'not a url',
+    ]) {
+      expect(isUrlNotInUse(url, { extensionOrigin: ext }), String(url)).toBe(false);
+    }
+    // A blank tab already on its way somewhere is in use.
+    expect(isTabNotInUse({ url: 'about:blank', pendingUrl: 'https://www.scconline.com/' })).toBe(false);
+    expect(isTabNotInUse({ url: 'chrome://newtab/' })).toBe(true);
+    expect(isTabNotInUse(null)).toBe(false);
+  });
+
+  test('a new session works in the user\'s tab when it shows Lexi\'s "Connected!" page, and says so', async () => {
+    await dropSpares();
+    const page = await userPage(CONNECT_PAGE);
+    const before = (await allTabs()).length;
+    const reply = await mock.command('open', 'r1', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] });
+    expect(reply.ok, JSON.stringify(reply)).toBe(true);
+    expect(reply.result).toMatchObject({ url: `${SCC}/`, title: 'SCC Online', reused: 'blank_tab' });
+    expect(page.url()).toBe(`${SCC}/`); // navigated in place
+    expect((await allTabs()).length).toBe(before); // no new tab
+    const tabs = await sessionTabs();
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0]).toMatchObject({ active: true, group: null }); // the user's tab, not moved into the group
+    // The acting border shows there as on any session tab.
+    await expect(page.locator('#lexi-overlay-host .lexi-acting-border.lexi-on')).toHaveCount(1);
+    const read = await mock.command('tool', 'r1', { name: 'read_page', input: { mode: 'interactive' } });
+    expect(read.ok, JSON.stringify(read)).toBe(true);
+
+    // It is the user's tab: close never closes it, and it is not a spare.
+    expect(await mock.command('close', 'r1', { keep_tab: false })).toMatchObject({ ok: true });
+    expect(await tabById(tabs[0].id)).toBeTruthy();
+    expect(await lexiTabIds()).toEqual([]);
+    await page.close();
+  });
+
+  // Needs the optional "tabs" permission (granted in this test copy): without
+  // it Chrome hides a blank tab's url and the tab counts as in use.
+  test('a blank tab is reused too; a tab showing a real page is not', async () => {
+    const blank = await userPage(null);
+    expect(blank.url()).toBe('about:blank');
+    const reply = await mock.command('open', 'r2', { url: `${SCC}/results`, allowed_hosts: ['scconline.com'] });
+    expect(reply.ok, JSON.stringify(reply)).toBe(true);
+    expect(reply.result.reused).toBe('blank_tab');
+    await expect.poll(() => blank.url()).toBe(`${SCC}/results`);
+    expect(await mock.command('close', 'r2', {})).toMatchObject({ ok: true });
+
+    // The same tab now shows a site: the next session opens its own tab.
+    const opened = await mock.command('open', 'r3', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] });
+    expect(opened.ok, JSON.stringify(opened)).toBe(true);
+    expect(opened.result.reused).toBeNull();
+    expect(blank.url()).toBe(`${SCC}/results`);
+    expect(await mock.command('close', 'r3', {})).toMatchObject({ ok: true }); // closes the tab it opened
+    await blank.close();
+  });
+
+  test('a declined site leaves the tab it would have reused untouched', async () => {
+    const page = await userPage(CONNECT_PAGE);
+    const before = await allTabs();
+    const refused = await answering('#deny', () =>
+      mock.command('open', 'r4', { url: `${MANUPATRA}/`, allowed_hosts: ['manupatrafast.in'] }),
+    );
+    expect(refused.reply).toMatchObject({ ok: false, code: 'declined' });
+    expect(page.url()).toBe(CONNECT_PAGE);
+    await expect(page.locator('#lexi-overlay-host .lexi-acting-border.lexi-on')).toHaveCount(0);
+    expect((await allTabs()).length).toBe(before.length);
+    await page.close();
+  });
+
+  test('a tab Lexi opened is reused once no session holds it (kept at close, or released when idle); a held one never', async () => {
+    await dropSpares();
+    const user = await userPage(`${SCC}/feedback`); // in use: never reused
+    const first = await mock.command('open', 'r5', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] });
+    expect(first.result.reused).toBeNull();
+    const [lexiTab] = await lexiTabIds();
+    expect(await tabById(lexiTab)).toMatchObject({ group: 'Lexi', active: false });
+
+    // r5 holds it: another session gets a tab of its own.
+    const second = await mock.command('open', 'r6', { url: `${SCC}/results`, allowed_hosts: ['scconline.com'] });
+    expect(second.result.reused).toBeNull();
+    const held = await lexiTabIds();
+    expect(held).toHaveLength(2);
+    expect((await tabById(lexiTab)).url).toBe(`${SCC}/`);
+
+    // Closed with keep_tab: r5's tab is a spare, and the next session takes it.
+    expect(await mock.command('close', 'r5', { keep_tab: true })).toMatchObject({ ok: true });
+    const third = await mock.command('open', 'r7', { url: `${SCC}/judgment/2019-4-scc-123`, allowed_hosts: ['scconline.com'] });
+    expect(third.ok, JSON.stringify(third)).toBe(true);
+    expect(third.result).toMatchObject({ reused: 'lexi_tab', url: `${SCC}/judgment/2019-4-scc-123` });
+    expect(await tabById(lexiTab)).toMatchObject({ url: `${SCC}/judgment/2019-4-scc-123`, group: 'Lexi' });
+    expect(await lexiTabIds()).toHaveLength(2); // no third tab
+    expect(user.url()).toBe(`${SCC}/feedback`);
+
+    // Idle release (5 min in the product; shortened here) frees both tabs; the
+    // next session reuses one of them and opens nothing new.
+    await sw.evaluate(() => {
+      globalThis.__lexiIdleMs = 1;
+    });
+    await setStorage({ [STORAGE_KEYS.BRIDGE_SITES]: ['scconline.com', 'indiankanoon.org', 'example.org'] });
+    const liveSessions = () =>
+      sw.evaluate(() => chrome.storage.session.get('lexi_bridge_sessions').then((d) => Object.keys(d.lexi_bridge_sessions || {})));
+    await expect.poll(liveSessions).not.toContain('r7');
+    await sw.evaluate(() => {
+      globalThis.__lexiIdleMs = 0;
+    });
+    await setStorage({ [STORAGE_KEYS.BRIDGE_SITES]: ['scconline.com', 'indiankanoon.org'] });
+    expect(await mock.command('tool', 'r7', { name: 'read_page', input: {} })).toMatchObject({ ok: false, code: 'no_session' });
+    expect(await lexiTabIds()).toHaveLength(2); // both tabs kept, now spares
+    const tabsBefore = (await allTabs()).length;
+    const fourth = await mock.command('open', 'r8', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] });
+    expect(fourth.result.reused).toBe('lexi_tab');
+    expect((await allTabs()).length).toBe(tabsBefore);
+    expect(held).toContain((await sessionTabs()).find((t) => t.url === `${SCC}/` && t.group === 'Lexi').id);
+    expect(await mock.command('close', 'r8', {})).toMatchObject({ ok: true });
+    await dropSpares();
+    await user.close();
+  });
+
+  // -- focus_tab, wait_for_user (1.4.1) ------------------------------------
+
+  test('focus_tab brings the session\'s background tab to the front', async () => {
+    const user = await userPage(`${SCC}/feedback`);
+    const opened = await mock.command('open', 'w1', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] });
+    expect(opened.result.reused).toBeNull();
+    const [tab] = await lexiTabIds();
+    expect(await tabById(tab)).toMatchObject({ active: false });
+    const focused = await mock.command('tool', 'w1', { name: 'focus_tab', input: {} });
+    expect(focused.ok, JSON.stringify(focused)).toBe(true);
+    expect(focused.result.page).toMatchObject({ url: `${SCC}/`, title: 'SCC Online' });
+    expect(await tabById(tab)).toMatchObject({ active: true });
+    await user.close();
+  });
+
+  test('wait_for_user hands the tab over on a CAPTCHA and carries on once the user is through', async () => {
+    const nav = await mock.command('tool', 'w1', { name: 'navigate', input: { url: `${SCC}/captcha` } });
+    expect(nav.ok, JSON.stringify(nav)).toBe(true);
+    const other = await userPage(`${SCC}/feedback`); // the user is elsewhere
+    const [tab] = await lexiTabIds();
+    const read = await mock.command('tool', 'w1', { name: 'read_page', input: { mode: 'interactive' } });
+    expect(read.result.signals.captcha).toMatchObject({ blocking: true });
+
+    const waiting = mock.command('tool', 'w1', {
+      name: 'wait_for_user',
+      input: { timeout_ms: 60000, reason: 'solve the CAPTCHA, then press Search' },
+    });
+    await expect.poll(async () => (await tabById(tab)).active).toBe(true); // brought to the front
+    const page = await pageForTab(tab);
+    const card = page.locator('#lexi-overlay-host .lexi-wait-card');
+    await expect(card).toBeVisible();
+    await expect(card).toHaveText(/Lexi is waiting for you\s*Solve the CAPTCHA, then press Search\. Lexi carries on by itself once you are through\./);
+    await expect(page.locator('#lexi-overlay-host .lexi-acting-pill')).toBeHidden(); // not "Lexi is acting" now
+
+    // Lexi does nothing on the tab meanwhile.
+    const busy = await mock.command('tool', 'w1', { name: 'read_page', input: {} });
+    expect(busy).toMatchObject({ ok: false, code: 'tool_failed' });
+
+    // Screenshots for the design review (desktop and phone width).
+    fs.mkdirSync('/tmp/t2210/shots', { recursive: true });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.screenshot({ path: '/tmp/t2210/shots/ext-wait-1440.png' });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({ path: '/tmp/t2210/shots/ext-wait-390.png' });
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // The user types the code and presses Search: the banner never gets in
+    // the way (Playwright refuses to click a covered element).
+    await page.locator('#captcha_code').click();
+    await page.locator('#captcha_code').fill('x7Kq1');
+    await page.getByRole('button', { name: 'Search' }).click();
+    const reply = await waiting;
+    expect(reply.ok, JSON.stringify(reply)).toBe(true);
+    expect(reply.result).toMatchObject({ done: true, how: 'navigated', page: { title: 'Case status: result' } });
+    expect(reply.result.signals.captcha).toBeNull();
+    await expect(page.locator('#lexi-overlay-host .lexi-wait-card')).toBeHidden();
+    const after = await mock.command('tool', 'w1', { name: 'read_page', input: { mode: 'text' } });
+    expect(after.result.text).toContain('listed on 2 January 2027');
+    await other.close();
+  });
+
+  test('wait_for_user also ends when the result loads in place under a fresh CAPTCHA, and times out when nobody comes', async () => {
+    await mock.command('tool', 'w1', { name: 'navigate', input: { url: `${SCC}/captcha-ajax` } });
+    const [tab] = await lexiTabIds();
+    const waiting = mock.command('tool', 'w1', { name: 'wait_for_user', input: { timeout_ms: 60000, reason: 'Solve the CAPTCHA' } });
+    const page = await pageForTab(tab);
+    await expect(page.locator('#lexi-overlay-host .lexi-wait-card')).toBeVisible();
+    await page.locator('#captcha_code').fill('x7Kq1');
+    await page.getByRole('button', { name: 'Search' }).click();
+    const reply = await waiting;
+    expect(reply.result).toMatchObject({ done: true, how: 'submitted' });
+    expect(reply.result.signals.captcha).toMatchObject({ blocking: true }); // a fresh one shows
+
+    const started = Date.now();
+    const timedOut = await mock.command('tool', 'w1', { name: 'wait_for_user', input: { timeout_ms: 2500 } });
+    expect(timedOut.ok, JSON.stringify(timedOut)).toBe(true);
+    expect(timedOut.result).toMatchObject({ done: false, how: 'timeout', page: { url: `${SCC}/captcha-ajax` } });
+    expect(timedOut.result.signals.captcha).toMatchObject({ blocking: true });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2400);
+    await expect(page.locator('#lexi-overlay-host .lexi-wait-card')).toBeHidden();
+    // Lexi has the tab again: the acting border is back.
+    await expect(page.locator('#lexi-overlay-host .lexi-acting-pill')).toBeVisible();
+  });
+
+  test('wait_for_user says tab_closed when the user closes the tab', async () => {
+    const [tab] = await lexiTabIds();
+    const waiting = mock.command('tool', 'w1', { name: 'wait_for_user', input: { timeout_ms: 30000 } });
+    await expect.poll(async () => (await tabById(tab)).active).toBe(true);
+    await sw.evaluate((id) => chrome.tabs.remove(id), tab);
+    expect(await waiting).toMatchObject({ ok: false, code: 'tab_closed' });
   });
 
   // The side panel, opened as a tab on a page the user has open.

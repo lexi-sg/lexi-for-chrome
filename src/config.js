@@ -78,6 +78,8 @@ export const MSG = {
   CS_TEXT_FOUND: 'CS_TEXT_FOUND',
   CS_FIELD_INFO: 'CS_FIELD_INFO',
   CS_FIELD: 'CS_FIELD',
+  CS_WAIT_POLL: 'CS_WAIT_POLL', // SW -> tab: {reason} show the waiting banner; -> {signals, url, submitted, changedAfterSubmit}
+  CS_WAIT_END: 'CS_WAIT_END', // SW -> tab: banner off, acting border back
 };
 
 // Name of the long-lived Port the side panel opens against the SW.
@@ -216,7 +218,14 @@ export const BRIDGE_TOOLS = [
   'go_back',
   'wait_for',
   'download',
+  // Bridge-only (no panel equivalent): bring the session's tab to the front,
+  // and hand it to the user until they get past a CAPTCHA or sign-in.
+  'focus_tab',
+  'wait_for_user',
 ];
+// wait_for_user: how long it waits for the user by default, and at most.
+export const BRIDGE_WAIT_USER_DEFAULT_MS = 90000;
+export const BRIDGE_WAIT_USER_MAX_MS = 120000;
 // chrome.storage.session key: {[sessionId]: {tabId, allowedHosts, userTab}}
 // for the bridge's open sessions, so a service-worker restart keeps them.
 export const BRIDGE_SESSIONS_KEY = 'lexi_bridge_sessions';
@@ -225,6 +234,10 @@ export const BRIDGE_SESSIONS_KEY = 'lexi_bridge_sessions';
 // may work in (`open` with `tab_id`), for PANEL_TAB_OFFER_MS after.
 export const BRIDGE_OFFERED_TABS_KEY = 'lexi_bridge_offered_tabs';
 export const PANEL_TAB_OFFER_MS = 30 * 60 * 1000;
+// chrome.storage.session key: {[tabId]: lastUsedAt} for the tabs the bridge
+// opened itself. One no session holds is a spare: a new session reuses it
+// instead of opening another tab.
+export const BRIDGE_LEXI_TABS_KEY = 'lexi_bridge_lexi_tabs';
 
 // ---------------------------------------------------------------------------
 // Anthropic API endpoints — RETAINED for the UI-less BYOK escape hatch (the

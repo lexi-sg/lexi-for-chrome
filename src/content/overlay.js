@@ -8,6 +8,9 @@
 // out) and the whole thing can be hidden in one line before a screenshot.
 //
 // window.__lexi.overlay.setActing(on)
+// window.__lexi.overlay.setWaiting(text | null)  - "Lexi is waiting" banner;
+//   the acting border/pill step aside while it shows. Like everything here it
+//   never takes a click: the user works the page underneath.
 // window.__lexi.overlay.hide()
 // window.__lexi.overlay.restore()
 
@@ -37,6 +40,34 @@
     '  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);' +
     '}' +
     '.lexi-acting-pill.lexi-on { display: flex; }' +
+    // Waiting for the user: calm, not an alarm. A quiet border and a dark
+    // card under the top edge, out of the way of the page's own controls.
+    '.lexi-wait-border {' +
+    '  position: fixed; top: 0; left: 0; right: 0; height: 3px;' +
+    '  background: #D6A23A; display: none; pointer-events: none;' +
+    '}' +
+    '.lexi-wait-card {' +
+    '  position: fixed; top: 12px; left: 50%; transform: translateX(-50%);' +
+    '  box-sizing: border-box; width: max-content; max-width: min(560px, calc(100vw - 24px));' +
+    '  background: rgba(17, 24, 39, 0.94); color: #F3F4F6;' +
+    '  font: 400 13px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif;' +
+    '  padding: 10px 14px 10px 12px; border-radius: 10px; display: none;' +
+    '  align-items: flex-start; gap: 10px; pointer-events: none;' +
+    '  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.28);' +
+    '  border: 1px solid rgba(255, 255, 255, 0.08);' +
+    '}' +
+    '.lexi-wait-dot {' +
+    '  flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%;' +
+    '  background: #D6A23A; animation: lexi-pulse 2.4s ease-in-out infinite;' +
+    '}' +
+    '.lexi-wait-title { display: block; font-weight: 600; color: #FFFFFF; }' +
+    '.lexi-wait-text { display: block; color: #D1D5DB; }' +
+    '.lexi-waiting .lexi-wait-border { display: block; }' +
+    '.lexi-waiting .lexi-wait-card { display: flex; }' +
+    '.lexi-acting-border.lexi-paused, .lexi-acting-pill.lexi-paused { display: none !important; }' +
+    '@media (prefers-reduced-motion: reduce) {' +
+    '  .lexi-wait-dot, .lexi-acting-border, .lexi-acting-dot { animation: none; }' +
+    '}' +
     '.lexi-acting-dot {' +
     '  width: 7px; height: 7px; border-radius: 50%; background: #fff;' +
     '  animation: lexi-pulse 1.2s ease-in-out infinite;' +
@@ -50,6 +81,8 @@
   var shadowRoot = null;
   var actingBorder = null;
   var actingPill = null;
+  var waitWrap = null;
+  var waitText = null;
   var wasHidden = false;
 
   function ensureHost() {
@@ -95,7 +128,46 @@
       shadowRoot.appendChild(actingPill);
     }
 
+    waitWrap = shadowRoot.querySelector('.lexi-wait');
+    if (!waitWrap) {
+      waitWrap = document.createElement('div');
+      waitWrap.className = 'lexi-wait';
+      var waitBorder = document.createElement('div');
+      waitBorder.className = 'lexi-wait-border';
+      var card = document.createElement('div');
+      card.className = 'lexi-wait-card';
+      card.setAttribute('role', 'status');
+      card.setAttribute('aria-live', 'polite');
+      var waitDot = document.createElement('span');
+      waitDot.className = 'lexi-wait-dot';
+      var words = document.createElement('span');
+      var title = document.createElement('span');
+      title.className = 'lexi-wait-title';
+      title.textContent = 'Lexi is waiting for you';
+      var text = document.createElement('span');
+      text.className = 'lexi-wait-text';
+      words.appendChild(title);
+      words.appendChild(text);
+      card.appendChild(waitDot);
+      card.appendChild(words);
+      waitWrap.appendChild(waitBorder);
+      waitWrap.appendChild(card);
+      shadowRoot.appendChild(waitWrap);
+    }
+    waitText = waitWrap.querySelector('.lexi-wait-text');
+
     return shadowRoot;
+  }
+
+  // Waiting for the user: the banner shows and the acting border/pill step
+  // aside (they come back with the banner's end; setActing is untouched).
+  function setWaiting(text) {
+    ensureHost();
+    var on = typeof text === 'string' && text.length > 0;
+    if (on) waitText.textContent = text;
+    waitWrap.classList.toggle('lexi-waiting', on);
+    actingBorder.classList.toggle('lexi-paused', on);
+    actingPill.classList.toggle('lexi-paused', on);
   }
 
   function setActing(on) {
@@ -120,6 +192,7 @@
 
   window.__lexi.overlay = {
     setActing: setActing,
+    setWaiting: setWaiting,
     hide: hide,
     restore: restore,
   };
