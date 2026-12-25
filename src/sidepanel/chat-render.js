@@ -6,11 +6,15 @@
 // stall" problem from brief 5.
 //
 // Renders a minimal, SAFE markdown subset (headings, bold/italic, unordered/
-// ordered lists, fenced code blocks, inline code, tables, links) by building
-// DOM nodes directly / via textContent. Raw model (or page-derived) text is
-// NEVER passed through innerHTML — this is the XSS boundary between
-// untrusted page content that may have leaked into an answer and the panel
-// DOM.
+// ordered lists, fenced code blocks, inline code, tables, links, rules, bare
+// URLs, source markers) by building DOM nodes directly / via textContent. Raw
+// model (or page-derived) text is NEVER passed through innerHTML — this is
+// the XSS boundary between untrusted page content that may have leaked into
+// an answer and the panel DOM.
+//
+// Once an answer has finished (finalize), it gains the parts that hold state:
+// the table bar (Copy table, Show all rows), the Sources list, document cards
+// in their final state and the Copy row.
 //
 // ES module — imported by sidepanel.js only.
 
@@ -18,16 +22,234 @@
 // ("**HIGH** — …", "*MED:* …") — at the start of a paragraph or list item.
 const SEVERITY_RE = /^\s*[*_]{0,3}(HIGH|MED(?:IUM)?|LOW)[*_]{0,3}\b[\s:.\-–—]*/i;
 
+// ---------------------------------------------------------------------------
+// Icons: fixed inline SVG paths (never model text), 24px grid, stroked.
+// ---------------------------------------------------------------------------
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ICONS = {
+  copy: [['rect', { x: 9, y: 9, width: 11, height: 11, rx: 2 }], ['path', { d: 'M5 15V6a2 2 0 0 1 2-2h9' }]],
+  check: [['path', { d: 'M20 6 9 17l-5-5' }]],
+  out: [['path', { d: 'M7 17 17 7M8 7h9v9' }]],
+  file: [['path', { d: 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z' }], ['path', { d: 'M14 3v5h5' }]],
+};
+
+/** @returns {SVGSVGElement} */
+export function svgIcon(name, size = 14) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  for (const [k, v] of Object.entries({
+    viewBox: '0 0 24 24',
+    width: size,
+    height: size,
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.75',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  })) {
+    svg.setAttribute(k, String(v));
+  }
+  for (const [tag, attrs] of ICONS[name] || []) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    svg.appendChild(node);
+  }
+  return svg;
+}
+
+// ---------------------------------------------------------------------------
+// Copy buttons and the clipboard
+// ---------------------------------------------------------------------------
+const COPY_FEEDBACK_MS = 1600;
+
+/** A quiet text button with an icon ("Copy", "Copy table"). */
+function ghostButton(label, className) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = `lexi-ghost-btn ${className}`;
+  const text = document.createElement('span');
+  text.setAttribute('aria-live', 'polite');
+  text.textContent = label;
+  btn.append(svgIcon('copy'), text);
+  btn.dataset.label = label;
+  return btn;
+}
+
+/** Writes both flavours at once, so a paste into Word/Outlook keeps the
+ *  formatting and a paste into a plain field gets clean text. */
+async function writeClipboard(html, text) {
+  if (typeof ClipboardItem === 'function' && navigator.clipboard && navigator.clipboard.write) {
+    await navigator.clipboard.write([
+      new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob([text], { type: 'text/plain' }),
+      }),
+    ]);
+    return;
+  }
+  await navigator.clipboard.writeText(text);
+}
+
+/** Runs a copy and shows "Copied" (or "Copy failed") on the button for a moment. */
+async function copyWithFeedback(btn, build) {
+  const label = btn.querySelector('span');
+  clearTimeout(btn._lexiRevert);
+  let ok = true;
+  try {
+    const { html, text } = build();
+    await writeClipboard(html, text);
+  } catch {
+    ok = false;
+  }
+  btn.replaceChild(svgIcon(ok ? 'check' : 'copy'), btn.firstChild);
+  label.textContent = ok ? 'Copied' : 'Copy failed';
+  btn.classList.toggle('is-done', ok);
+  btn._lexiRevert = setTimeout(() => {
+    btn.replaceChild(svgIcon('copy'), btn.firstChild);
+    label.textContent = btn.dataset.label;
+    btn.classList.remove('is-done');
+  }, COPY_FEEDBACK_MS);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+/** A node's text as it should be copied: source markers as "[1]", the
+ *  "Row 3" stand-in for an empty first cell left out. */
+function plainText(node) {
+  let out = '';
+  for (const child of node.childNodes) {
+    if (child.nodeType === Node.TEXT_NODE) out += child.nodeValue.replace(/\u2060/g, '').replace(/\u00a0/g, ' ');
+    else if (child.nodeType === Node.ELEMENT_NODE) {
+      if (child.classList.contains('lexi-cite')) out += `[${child.textContent}]`;
+      else if (child.classList.contains('lexi-row-ph')) continue;
+      else out += plainText(child);
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Sources: what the stream says an answer drew on, and the [WS1] markers.
+// ---------------------------------------------------------------------------
+
+// A source tag in the answer text: "[WS1]", "[CL12]", "[KB3]", and the same
+// with a pinpoint after a comma ("[CL7, at para 13]"). The key is the
+// letters + number; the pinpoint is kept for the marker's tooltip.
+const CITE_TAG = String.raw`\[[A-Z]{1,5}\d{1,4}(?:,[^\]\n]{1,60})?\]`;
+const CITE_TAG_RE = new RegExp(CITE_TAG, 'g');
+const CITE_PARTS = /^\[([A-Z]{1,5}\d{1,4})(?:,\s*([^\]]*?))?\s*\]$/;
+
+// What a non-web source is, by the backend's citation type (or tag prefix).
+const SOURCE_KINDS = {
+  cl: 'Case law',
+  kb: 'Your documents',
+  qd: 'Your documents',
+  pr: 'Your documents',
+  dc: 'Your documents',
+  uf: 'Uploaded file',
+  mt: 'Meeting',
+};
+
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Normalizes a source list into `{ tag, url, title, host, kind }`. Takes the
+ * backend's citation entries (`{marker, type, title|case_name|document_name,
+ * url}`) and web-search results (`{id, title, url}`).
+ * @param {Array<object>} list
+ */
+export function normalizeSources(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const tag = String(item.marker || item.id || item.tag || '').replace(/^\[|\]$/g, '').trim().toUpperCase();
+    if (!/^[A-Z]{1,5}\d{1,4}$/.test(tag)) continue;
+    const type = String(item.type || tag.replace(/\d+$/, '')).toLowerCase();
+    const urlRaw = item.url_retired ? '' : item.url || item.link || '';
+    const url = /^https?:\/\//i.test(urlRaw) ? urlRaw : '';
+    const host = url ? hostOf(url) : '';
+    const title = String(item.title || item.case_name || item.document_name || host || 'Source').trim();
+    const kind = url ? '' : SOURCE_KINDS[type] || (type === 'ws' ? 'Web' : '');
+    out.push({ tag, url, title, host, kind });
+  }
+  return out;
+}
+
+/**
+ * The sources one tool call (or a snapshot block) carries: its citation
+ * entries first, then its web results to fill any gap.
+ * @param {object} final - a block_stop `final` payload or a snapshot block.
+ */
+export function collectSources(final) {
+  if (!final || typeof final !== 'object') return [];
+  const lookup = Array.isArray(final.citations_lookup) ? final.citations_lookup : [];
+  const result = final.result && typeof final.result === 'object' ? final.result : {};
+  const web = Array.isArray(result.sources) ? result.sources : [];
+  return [...lookup, ...web];
+}
+
+/** One render's numbering of the source markers: 1..n in the order they
+ *  first appear, not the server's tag numbers. */
+function createCiteState(sourceMap) {
+  return { sources: sourceMap, order: [], byTag: new Map() };
+}
+
+/** The number a marker shows, or null when the bracket is not a source tag. */
+function citeFor(state, tag) {
+  if (!state || !tag) return null;
+  const src = state.sources.get(tag) || null;
+  // Without a source list only web-search tags are markers, so "[2020]" or a
+  // stray "[S1]" stays as the model wrote it.
+  if (!src && !/^WS\d+$/.test(tag)) return null;
+  let entry = state.byTag.get(tag);
+  if (!entry) {
+    entry = { n: state.order.length + 1, tag, src };
+    state.byTag.set(tag, entry);
+    state.order.push(entry);
+  }
+  return entry;
+}
+
+/** Replaces the source markers in markdown with "[1]" for a plain-text copy. */
+function numberMarkers(text, state) {
+  return text.replace(CITE_TAG_RE, (m) => {
+    const parts = CITE_PARTS.exec(m);
+    const entry = state && parts && state.byTag.get(parts[1]);
+    return entry ? `[${entry.n}]` : m;
+  });
+}
+
 /**
  * @param {HTMLElement} containerEl - the #messages log element deltas/
  *   messages are appended into.
+ * @param {{ chatLink?: () => (string|null) }} [options] - `chatLink` gives the
+ *   open chat's page in the Lexi web app, for "Open this chat in Lexi".
  * @returns {{
  *   appendUser: (text: string) => HTMLElement,
  *   startAssistant: () => AssistantHandle,
  *   appendSystemNote: (text: string) => HTMLElement,
+ *   appendOpenInLexi: (url: string) => HTMLElement|null,
  * }}
  */
-export function createRenderer(containerEl) {
+export function createRenderer(containerEl, options = {}) {
+  const chatLink = () => {
+    try {
+      const url = options.chatLink ? options.chatLink() : null;
+      return url && /^https?:\/\//i.test(url) ? url : null;
+    } catch {
+      return null;
+    }
+  };
+
   /**
    * @param {string} text
    */
@@ -54,12 +276,24 @@ export function createRenderer(containerEl) {
     return el;
   }
 
+  /** "Open this chat in Lexi", once at the end of a reopened chat. */
+  function appendOpenInLexi(url) {
+    const link = openInLexiLink(url);
+    if (!link) return null;
+    containerEl.appendChild(link);
+    scrollToBottom();
+    return link;
+  }
+
   /**
    * Starts a new streaming assistant message. Returns a handle the caller
    * feeds deltas into and finalizes when the stream ends.
    * @returns {AssistantHandle}
    */
   function startAssistant() {
+    for (const old of containerEl.querySelectorAll('.lexi-msg-assistant.is-latest')) {
+      old.classList.remove('is-latest');
+    }
     const root = document.createElement('div');
     root.className = 'lexi-msg lexi-msg-assistant';
     containerEl.appendChild(root);
@@ -82,12 +316,23 @@ export function createRenderer(containerEl) {
     let thinkingLine = null; // the "Thinking" row
     let toolSteps = null; // one collapsed line for all of the turn's tool calls
     const toolCards = new Map(); // tool block id -> its row in the steps list
-    let artifactsWrap = null; // "Drafting …" cards
+    let artifactsWrap = null; // document cards, under the answer
+    const artifacts = []; // { key, title, link, state, el }
     let statusLine = null; // single self-replacing ephemeral status line
+
+    // The turn's sources (tag -> source) and the last render's numbering.
+    const sourceMap = new Map();
+    let sourcesSupplied = false;
+    let cites = createCiteState(sourceMap);
+
+    function render(final) {
+      cites = createCiteState(sourceMap);
+      renderMarkdown(body, raw, { cites, final });
+    }
 
     function flush() {
       rafHandle = null;
-      renderMarkdown(body, raw);
+      render(false);
       scrollToBottom();
     }
 
@@ -106,7 +351,7 @@ export function createRenderer(containerEl) {
         const list = document.createElement('div');
         list.className = 'lexi-tool-list';
         toolSteps.append(summary, list);
-        root.insertBefore(toolSteps, artifactsWrap || body);
+        root.insertBefore(toolSteps, body);
       }
       return toolSteps;
     }
@@ -137,18 +382,122 @@ export function createRenderer(containerEl) {
       updateToolSummary();
     }
 
+    /** Document cards sit under the answer (its text says "the card below"). */
     function ensureArtifactsWrap() {
       if (!artifactsWrap) {
         artifactsWrap = document.createElement('div');
         artifactsWrap.className = 'lexi-artifact-cards';
-        root.insertBefore(artifactsWrap, body);
+        body.after(artifactsWrap);
       }
       return artifactsWrap;
+    }
+
+    function drawArtifact(art) {
+      const next = renderArtifactCard(art);
+      if (art.el) art.el.replaceWith(next);
+      else ensureArtifactsWrap().appendChild(next);
+      art.el = next;
     }
 
     function scheduleFlush() {
       if (rafHandle !== null || finalized) return;
       rafHandle = requestAnimationFrame(flush);
+    }
+
+    /** The Sources list under the answer (and under its document cards). */
+    function renderSources(inlineLink) {
+      const cited = cites.order;
+      let items;
+      if (cited.length) items = cited.map((e) => ({ n: e.n, src: e.src }));
+      else if (sourcesSupplied && sourceMap.size) items = [...sourceMap.values()].map((src, i) => ({ n: i + 1, src }));
+      else return null;
+
+      if (!items.some((it) => it.src)) {
+        // Markers but no source data: point to the chat in Lexi instead.
+        // (A reopened chat has one "Open this chat in Lexi" at its end instead.)
+        const link = inlineLink ? chatLink() : null;
+        const line = document.createElement('div');
+        line.className = 'lexi-sources lexi-sources-fallback';
+        line.append(document.createTextNode('Sources for this answer are in Lexi.'));
+        const a = link && openInLexiLink(link);
+        if (a) line.append(' ', a);
+        return line;
+      }
+
+      const details = document.createElement('details');
+      details.className = 'lexi-sources';
+      details.open = items.length <= 3;
+      const summary = document.createElement('summary');
+      const count = document.createElement('span');
+      count.className = 'lexi-sources-n';
+      count.textContent = String(items.length);
+      summary.append(document.createTextNode('Sources'), count);
+      const ol = document.createElement('ol');
+      for (const { n, src } of items) {
+        const li = document.createElement('li');
+        const num = document.createElement('span');
+        num.className = 'lexi-src-n';
+        num.textContent = String(n);
+        let title;
+        if (src && src.url) {
+          title = document.createElement('a');
+          title.href = src.url;
+          title.target = '_blank';
+          title.rel = 'noopener noreferrer';
+        } else {
+          title = document.createElement('span');
+        }
+        title.className = 'lexi-src-title';
+        title.textContent = (src && src.title) || 'Web source';
+        if (src && src.url) title.title = src.url;
+        const host = document.createElement('span');
+        host.className = 'lexi-src-host';
+        host.textContent = (src && (src.host || src.kind)) || '';
+        li.append(num, title, host);
+        ol.appendChild(li);
+      }
+      details.append(summary, ol);
+      return details;
+    }
+
+    /** What "Copy" puts on the clipboard: the answer as rich text and as
+     *  markdown, markers as [1], with the sources listed at the end. */
+    function buildAnswerCopy() {
+      const clone = body.cloneNode(true);
+      for (const n of clone.querySelectorAll('.lexi-cite')) n.replaceWith(`[${n.textContent}]`);
+      for (const n of clone.querySelectorAll('.lexi-table-bar, .lexi-table-more, .lexi-row-ph')) n.remove();
+      for (const n of clone.querySelectorAll('*')) {
+        for (const attr of [...n.attributes]) {
+          if (!(n.tagName === 'A' && attr.name === 'href')) n.removeAttribute(attr.name);
+        }
+      }
+      // The no-break space / word joiner that keep markers on their line are
+      // layout only.
+      let html = clone.innerHTML.replace(/\u2060/g, '').replace(/&nbsp;(?=\[\d+\])/g, ' ');
+      let text = numberMarkers(raw.trim(), cites);
+      const listed = cites.order.filter((e) => e.src);
+      if (listed.length) {
+        html += '<p><strong>Sources</strong></p><ol>';
+        text += '\n\nSources\n';
+        for (const { n, src } of listed) {
+          const label = escapeHtml(src.title);
+          html += src.url ? `<li><a href="${escapeHtml(src.url)}">${label}</a></li>` : `<li>${label}</li>`;
+          text += `${n}. ${src.title}${src.url ? ` (${src.url})` : ''}\n`;
+        }
+        html += '</ol>';
+        text = text.trimEnd();
+      }
+      return { html, text };
+    }
+
+    function renderActions() {
+      const row = document.createElement('div');
+      row.className = 'lexi-msg-actions';
+      const copy = ghostButton('Copy', 'lexi-copy-answer');
+      copy.setAttribute('aria-label', 'Copy answer');
+      copy.addEventListener('click', () => copyWithFeedback(copy, buildAnswerCopy));
+      row.appendChild(copy);
+      return row;
     }
 
     return {
@@ -250,26 +599,43 @@ export function createRenderer(containerEl) {
         setToolStatus(card, status === 'error' ? 'error' : 'done');
       },
 
-      /** Renders a "Drafting {title}" artifact card with an Open-in-Lexi link. */
-      openArtifact(title, deepLink) {
-        const wrap = ensureArtifactsWrap();
-        const card = document.createElement('div');
-        card.className = 'lexi-artifact-card';
-        const label = document.createElement('span');
-        label.className = 'lexi-artifact-label';
-        label.textContent = `Drafting ${title || 'document'}`;
-        card.appendChild(label);
-        if (deepLink && /^https?:\/\//i.test(deepLink)) {
-          const a = document.createElement('a');
-          a.className = 'lexi-artifact-link';
-          a.textContent = 'Open in Lexi';
-          a.href = deepLink;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          card.appendChild(a);
-        }
-        wrap.appendChild(card);
+      /**
+       * A document card under the answer. Live: it shows "Drafting…" until
+       * the turn ends. A reopened chat passes `state: 'ready'`.
+       * @param {string} title
+       * @param {string|null} [deepLink]
+       * @param {{ key?: any, kind?: string, state?: 'drafting'|'ready'|'failed' }} [opts]
+       *   `kind` is the backend's artifact kind (docx, xlsx, pptx, pdf, html_doc…).
+       */
+      openArtifact(title, deepLink, opts = {}) {
+        const art = {
+          key: opts.key ?? artifacts.length,
+          title: title || 'Document',
+          link: deepLink && /^https?:\/\//i.test(deepLink) ? deepLink : null,
+          state: opts.state || (finalized ? 'ready' : 'drafting'),
+          kind: opts.kind || '',
+          el: null,
+        };
+        artifacts.push(art);
+        drawArtifact(art);
         scrollToBottom();
+      },
+
+      /** Settles a document card from its block's `final` status. */
+      settleArtifact(key, status) {
+        const art = artifacts.find((a) => a.key === key);
+        if (!art) return;
+        art.state = status === 'error' || status === 'failed' ? 'failed' : 'ready';
+        drawArtifact(art);
+      },
+
+      /** The turn's sources, as the stream reports them (any order, any time). */
+      addSources(list) {
+        for (const src of normalizeSources(list)) {
+          if (!sourceMap.has(src.tag)) sourceMap.set(src.tag, src);
+        }
+        sourcesSupplied = sourcesSupplied || sourceMap.size > 0;
+        if (!finalized) scheduleFlush();
       },
 
       /** A single self-replacing ephemeral status line under the message. */
@@ -297,15 +663,18 @@ export function createRenderer(containerEl) {
         const banner = document.createElement('div');
         banner.className = 'lexi-context-banner';
         banner.textContent = message;
-        root.insertBefore(banner, root.firstChild);
+        root.insertBefore(banner, body);
         scrollToBottom();
       },
 
       /**
        * Ends the stream: cancels any pending rAF flush, does one final
-       * synchronous render, removes the caret, and returns the fully
-       * rendered root element.
-       * @param {{ injectionFlagged?: boolean }} [opts]
+       * synchronous render (now with the table bars), removes the caret,
+       * settles the document cards and adds the Sources list and Copy row.
+       * Returns the fully rendered root element.
+       * @param {{ injectionFlagged?: boolean, reopened?: boolean }} [opts]
+       *   `reopened`: a saved answer shown again, whose chat link sits once
+       *   at the end of the transcript.
        */
       finalize(opts = {}) {
         if (finalized) return root;
@@ -314,7 +683,7 @@ export function createRenderer(containerEl) {
           cancelAnimationFrame(rafHandle);
           rafHandle = null;
         }
-        renderMarkdown(body, raw);
+        render(true);
 
         if (opts.injectionFlagged) {
           const flag = document.createElement('div');
@@ -336,7 +705,27 @@ export function createRenderer(containerEl) {
           if (card.dataset.status === 'running') setToolStatus(card, 'done');
         }
 
+        // …and no document still "Drafting".
+        for (const art of artifacts) {
+          if (art.state === 'drafting') {
+            art.state = 'ready';
+            drawArtifact(art);
+          }
+        }
+
         caret.remove();
+
+        const sources = renderSources(!opts.reopened);
+        if (sources) root.appendChild(sources);
+
+        if (raw.trim()) {
+          root.appendChild(renderActions());
+          for (const old of containerEl.querySelectorAll('.lexi-msg-assistant.is-latest')) {
+            old.classList.remove('is-latest');
+          }
+          root.classList.add('is-latest');
+        }
+
         scrollToBottom();
         return root;
       },
@@ -370,7 +759,83 @@ export function createRenderer(containerEl) {
     containerEl.scrollTop = containerEl.scrollHeight;
   }
 
-  return { appendUser, startAssistant, appendSystemNote };
+  return { appendUser, startAssistant, appendSystemNote, appendOpenInLexi };
+}
+
+/** "Open this chat in Lexi ↗" (a muted text link), or null without a URL. */
+function openInLexiLink(url, label = 'Open this chat in Lexi') {
+  if (!url || !/^https?:\/\//i.test(url)) return null;
+  const a = document.createElement('a');
+  a.className = 'lexi-open-in-lexi';
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.append(document.createTextNode(label), svgIcon('out', 12));
+  return a;
+}
+
+const DOC_KINDS = [
+  [/\.docx?$/i, 'Word document'],
+  [/\.pdf$/i, 'PDF'],
+  [/\.xlsx?$/i, 'Excel sheet'],
+  [/\.pptx?$/i, 'Slides'],
+  [/\.(md|txt)$/i, 'Text'],
+];
+
+// The backend's artifact kinds, for a title with no file extension.
+const ARTIFACT_KINDS = { docx: 'Word document', pdf: 'PDF', xlsx: 'Excel sheet', pptx: 'Slides', md: 'Text', txt: 'Text' };
+
+/** One document card: drafting (pulse), ready (the whole card opens Lexi),
+ *  failed, or ready with no link. */
+function renderArtifactCard(art) {
+  const linked = art.state !== 'drafting' && !!art.link;
+  const card = document.createElement(linked ? 'a' : 'div');
+  card.className = 'lexi-artifact-card';
+  card.dataset.state = art.state;
+  if (linked) {
+    card.href = art.link;
+    card.target = '_blank';
+    card.rel = 'noopener noreferrer';
+  }
+
+  const icon = document.createElement('span');
+  icon.className = 'lexi-artifact-icon';
+  icon.appendChild(svgIcon('file', 18));
+
+  const text = document.createElement('span');
+  text.className = 'lexi-artifact-text';
+  const title = document.createElement('span');
+  title.className = 'lexi-artifact-title';
+  title.textContent = art.title;
+  title.title = art.title;
+  const meta = document.createElement('span');
+  meta.className = 'lexi-artifact-meta';
+  if (art.state === 'drafting') {
+    const dot = document.createElement('span');
+    dot.className = 'lexi-artifact-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    meta.append(dot, document.createTextNode('Drafting…'));
+  } else if (art.state === 'failed') {
+    meta.textContent = 'Couldn’t finish this document';
+  } else if (!art.link) {
+    meta.textContent = 'Open Lexi to view this document';
+  } else {
+    const byName = DOC_KINDS.find(([re]) => re.test(art.title));
+    meta.textContent = byName ? byName[1] : ARTIFACT_KINDS[String(art.kind).toLowerCase()] || 'Document';
+  }
+  text.append(title, meta);
+  card.append(icon, text);
+
+  if (linked) {
+    const open = document.createElement('span');
+    open.className = 'lexi-artifact-open';
+    const label = document.createElement('span');
+    label.className = 'lexi-artifact-open-text';
+    label.textContent = art.state === 'failed' ? 'Open chat in Lexi' : 'Open in Lexi';
+    open.append(label, svgIcon('out', 12));
+    card.appendChild(open);
+  }
+  return card;
 }
 
 /**
@@ -383,10 +848,12 @@ export function createRenderer(containerEl) {
  *   settleThinking: () => void,
  *   openTool: (id: string, name: string, status?: string) => void,
  *   settleTool: (id: string, status: string) => void,
- *   openArtifact: (title: string, deepLink?: string) => void,
+ *   openArtifact: (title: string, deepLink?: string|null, opts?: object) => void,
+ *   settleArtifact: (key: any, status: string) => void,
+ *   addSources: (list: Array<object>) => void,
  *   setStatusLine: (message: string) => void,
  *   showBanner: (message: string) => void,
- *   finalize: (opts?: { injectionFlagged?: boolean }) => HTMLElement,
+ *   finalize: (opts?: { injectionFlagged?: boolean, reopened?: boolean }) => HTMLElement,
  *   pruneFailed: () => boolean,
  *   element: HTMLElement,
  *   text: string,
@@ -416,24 +883,39 @@ export function renderTokensSavedSlot(root, count) {
 // text anywhere below; every text run lands via textContent or a text node.
 // ---------------------------------------------------------------------------
 
+// The render in progress: its source-marker numbering, and whether the answer
+// is final (tables then get their bar and "Show all rows").
+let renderCtx = null;
+
 /**
  * Clears `container` and rebuilds it from `raw` markdown. Safe to call
  * repeatedly (e.g. on every rAF flush) against the same, growing `raw`.
  * @param {HTMLElement} container
  * @param {string} raw
+ * @param {{ cites?: object, final?: boolean }} [opts] - omitted by nested
+ *   renders (a quote's inside), which share the outer render's state.
  */
-export function renderMarkdown(container, raw) {
-  container.textContent = '';
-  const blocks = splitBlocks(raw);
-  for (const block of blocks) {
-    const node = renderBlock(block);
-    if (node) container.appendChild(node);
+export function renderMarkdown(container, raw, opts) {
+  const outer = renderCtx;
+  if (opts || !renderCtx) renderCtx = { cites: (opts && opts.cites) || null, final: !!(opts && opts.final) };
+  try {
+    container.textContent = '';
+    const blocks = splitBlocks(raw);
+    for (const block of blocks) {
+      const node = renderBlock(block);
+      if (node) container.appendChild(node);
+    }
+  } finally {
+    renderCtx = outer;
   }
 }
 
+// A rule: three or more of the same "-", "*" or "_" alone on a line.
+const HR_RE = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
+
 /**
  * Splits raw text into block-level chunks: fenced code blocks, tables,
- * quotes, lists, and paragraphs (split on blank lines).
+ * quotes, rules, lists, and paragraphs (split on blank lines).
  * @param {string} raw
  * @returns {Array<{type: string, lines: string[]}>}
  */
@@ -468,6 +950,12 @@ function splitBlocks(raw) {
       continue;
     }
 
+    if (HR_RE.test(line)) {
+      blocks.push({ type: 'hr', lines: [] });
+      i++;
+      continue;
+    }
+
     if (/^\s*>/.test(line)) {
       const quoteLines = [];
       while (i < lines.length && /^\s*>/.test(lines[i])) {
@@ -481,7 +969,7 @@ function splitBlocks(raw) {
     if (/^\s*([-*]|\d+\.)\s+/.test(line)) {
       const listLines = [];
       while (i < lines.length && (/^\s*([-*]|\d+\.)\s+/.test(lines[i]) || (lines[i].trim() !== '' && listLines.length))) {
-        if (lines[i].trim() === '') break;
+        if (lines[i].trim() === '' || HR_RE.test(lines[i])) break;
         listLines.push(lines[i]);
         i++;
       }
@@ -517,7 +1005,8 @@ function isBlockStart(line) {
     /^\s*>/.test(line) ||
     /^\s*#{1,3}\s+/.test(line) ||
     /^\s*([-*]|\d+\.)\s+/.test(line) ||
-    /^\s*\|.*\|\s*$/.test(line)
+    /^\s*\|.*\|\s*$/.test(line) ||
+    HR_RE.test(line)
   );
 }
 
@@ -541,6 +1030,11 @@ function renderBlock(block) {
       return renderList(block.lines);
     case 'heading':
       return renderHeading(block.lines[0]);
+    case 'hr': {
+      const hr = document.createElement('hr');
+      hr.className = 'lexi-hr';
+      return hr;
+    }
     case 'para':
       return renderParagraph(block.lines);
     default:
@@ -625,6 +1119,18 @@ function renderList(lines) {
   return list;
 }
 
+// A table over this many rows opens with only the first few showing.
+const TABLE_COLLAPSE_OVER = 12;
+const TABLE_COLLAPSED_ROWS = 8;
+const EMPTY_CELL_RE = /^\s*(?:-+|—|–|n\/?a|)\s*$/i;
+
+/**
+ * A markdown table. Two columns stay a grid; four or more always read as one
+ * record per row (the first cell as its heading, the others as label/value
+ * pairs); three columns are a grid only when the panel is wide enough (a
+ * container query in sidepanel.css). Explicit ARIA roles keep the table's
+ * meaning when the record layout turns its parts into blocks.
+ */
 function renderTable(lines) {
   const rows = lines
     .filter((_, idx) => idx !== 1) // drop the |---|---| separator row
@@ -636,53 +1142,184 @@ function renderTable(lines) {
         .split('|')
         .map((cell) => cell.trim())
     );
+  const head = rows[0] || [];
+  const bodyRows = rows.slice(1);
+  const cols = Math.max(head.length, ...bodyRows.map((r) => r.length), 1);
+  const labels = Array.from({ length: cols }, (_, c) => stripInline(head[c] || ''));
+  const final = !!(renderCtx && renderCtx.final);
 
   const wrap = document.createElement('div');
-  wrap.className = 'lexi-table-scroll';
+  wrap.className = 'lexi-table';
+  if (cols >= 4) wrap.classList.add('lexi-table-wide');
+  wrap.dataset.cols = String(cols);
+
+  const scroller = document.createElement('div');
+  scroller.className = 'lexi-table-body';
   const table = document.createElement('table');
+  table.setAttribute('role', 'table');
 
   const thead = document.createElement('thead');
+  thead.setAttribute('role', 'rowgroup');
   const headRow = document.createElement('tr');
-  for (const cell of rows[0] || []) {
+  headRow.setAttribute('role', 'row');
+  for (let c = 0; c < cols; c++) {
     const th = document.createElement('th');
-    appendInline(th, cell);
+    th.setAttribute('role', 'columnheader');
+    th.scope = 'col';
+    appendInline(th, head[c] || '');
     headRow.appendChild(th);
   }
   thead.appendChild(headRow);
   table.appendChild(thead);
 
   const tbody = document.createElement('tbody');
-  for (const row of rows.slice(1)) {
+  tbody.setAttribute('role', 'rowgroup');
+  const collapse = final && bodyRows.length > TABLE_COLLAPSE_OVER;
+  bodyRows.forEach((row, r) => {
     const tr = document.createElement('tr');
-    for (const cell of row) {
+    tr.setAttribute('role', 'row');
+    for (let c = 0; c < cols; c++) {
+      const cell = row[c] ?? '';
       const td = document.createElement('td');
-      appendInline(td, cell);
+      td.setAttribute('role', 'cell');
+      td.dataset.label = labels[c];
+      // One value element, so a record's label/value grid has exactly two
+      // items however many inline parts (markers, links) the value holds.
+      const value = document.createElement('span');
+      value.className = 'lexi-cell';
+      if (EMPTY_CELL_RE.test(cell)) {
+        td.dataset.empty = '';
+        if (c === 0) {
+          const ph = document.createElement('span');
+          ph.className = 'lexi-row-ph';
+          ph.textContent = `Row ${r + 1}`;
+          value.appendChild(ph);
+        } else {
+          appendInline(value, cell);
+        }
+      } else {
+        appendInline(value, cell);
+      }
+      td.appendChild(value);
       tr.appendChild(td);
     }
+    if (collapse && r >= TABLE_COLLAPSED_ROWS) tr.hidden = true;
     tbody.appendChild(tr);
-  }
+  });
   table.appendChild(tbody);
+  scroller.appendChild(table);
 
-  wrap.appendChild(table);
+  if (final) {
+    const bar = document.createElement('div');
+    bar.className = 'lexi-table-bar';
+    const count = document.createElement('span');
+    count.className = 'lexi-table-count';
+    count.textContent = `Table, ${bodyRows.length} row${bodyRows.length === 1 ? '' : 's'}`;
+    const copy = ghostButton('Copy table', 'lexi-copy-table');
+    copy.addEventListener('click', () => copyWithFeedback(copy, () => tableCopy(table)));
+    bar.append(count, copy);
+    wrap.appendChild(bar);
+  }
+  wrap.appendChild(scroller);
+
+  if (collapse) {
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'lexi-table-more';
+    more.textContent = `Show all ${bodyRows.length} rows`;
+    more.addEventListener('click', () => {
+      const hidden = [...tbody.querySelectorAll('tr[hidden]')];
+      for (const tr of hidden) tr.hidden = false;
+      more.remove();
+      if (hidden[0]) {
+        hidden[0].tabIndex = -1;
+        hidden[0].focus();
+      }
+    });
+    wrap.appendChild(more);
+  }
   return wrap;
 }
 
-// Inline-level tokens: **bold**, *italic* or _italic_, `code`, [text](url).
-// Applied left to right over the text, appending real DOM nodes (never
-// innerHTML). Bold may hold italics and italics may hold bold — legal answers
-// often bold a citation whose case name is italic: ***Vishaka v. State*, (1997)
-// 6 SCC 241**. An _underscore_ italic needs a non-word character on each side,
-// so snake_case names and URLs stay as they are.
+/** Every row of a rendered table, as TSV and as a plain HTML table. */
+function tableCopy(table) {
+  const flat = (s) => s.replace(/[\t\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  const grid = [...table.querySelectorAll('tr')].map((tr) =>
+    [...tr.children].map((cell) => flat(plainText(cell)))
+  );
+  const text = grid.map((r) => r.join('\t')).join('\n');
+  const [head = [], ...rest] = grid;
+  const html =
+    '<table><thead><tr>' +
+    head.map((h) => `<th>${escapeHtml(h)}</th>`).join('') +
+    '</tr></thead><tbody>' +
+    rest.map((r) => `<tr>${r.map((c) => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`).join('') +
+    '</tbody></table>';
+  return { html, text };
+}
+
+/** A cell's text without markdown emphasis, for its record label. */
+function stripInline(text) {
+  return String(text).replace(/\*\*|__|[*_`]/g, '').replace(CITE_TAG_RE, '').trim();
+}
+
+// Inline-level tokens: **bold**, *italic* or _italic_, `code`, [text](url),
+// source markers ([WS1]) and bare http(s) URLs. Applied left to right over
+// the text, appending real DOM nodes (never innerHTML). Bold may hold italics
+// and italics may hold bold — legal answers often bold a citation whose case
+// name is italic: ***Vishaka v. State*, (1997) 6 SCC 241**. An _underscore_
+// italic needs a non-word character on each side, so snake_case names and
+// URLs stay as they are.
 const BOLD = String.raw`\*\*(?:[^*]|\*[^*]+\*)+\*\*`;
 const CODE = '`[^`]+`';
 const LINK = String.raw`\[[^\]]+\]\([^)]+\)`;
+const URL_TOKEN = String.raw`https?:\/\/[^\s<>"'\x60\[\]]+`;
 const ITALIC = String.raw`\*(?:[^*]|\*\*[^*]+\*\*)+\*|(?<!\w)_[^_\n]+_(?!\w)`;
-const INLINE_RE = new RegExp(`(${BOLD}|${CODE}|${LINK}|${ITALIC})`);
+const INLINE_RE = new RegExp(`(${BOLD}|${CODE}|${LINK}|${CITE_TAG}|${URL_TOKEN}|${ITALIC})`);
 const whole = (src) => new RegExp(`^(?:${src})$`);
 const IS_BOLD = whole(BOLD);
 const IS_CODE = whole(CODE);
 const IS_ITALIC = whole(ITALIC);
+const IS_CITE = whole(CITE_TAG);
+const IS_URL = whole(URL_TOKEN);
 const LINK_PARTS = /^\[([^\]]+)\]\(([^)]+)\)$/;
+
+const NBSP = '\u00a0';
+const WORD_JOINER = '\u2060';
+
+/** Splits a bare URL from the punctuation that ends the sentence around it:
+ *  ". , ; : ! ?" and a closing ")" or "]" with no opening one in the URL. */
+function trimUrl(url) {
+  let end = url.length;
+  for (;;) {
+    const ch = url[end - 1];
+    const part = url.slice(0, end);
+    if ('.,;:!?'.includes(ch)) end--;
+    else if (ch === ')' && part.split('(').length < part.split(')').length) end--;
+    else break;
+  }
+  return [url.slice(0, end), url.slice(end)];
+}
+
+/** A numbered source marker: a link to the source, or a plain marker. */
+function renderCite(entry, pinpoint) {
+  const src = entry.src;
+  const linked = !!(src && src.url);
+  const el = document.createElement(linked ? 'a' : 'span');
+  el.className = 'lexi-cite';
+  el.textContent = String(entry.n);
+  if (linked) {
+    el.href = src.url;
+    el.target = '_blank';
+    el.rel = 'noopener noreferrer';
+    el.title = [src.title, src.host, pinpoint].filter(Boolean).join(' · ');
+    el.setAttribute('aria-label', `Source ${entry.n}: ${src.title}`);
+  } else {
+    if (src || pinpoint) el.title = [src && src.title, src && src.kind, pinpoint].filter(Boolean).join(' · ');
+    el.setAttribute('aria-label', src ? `Source ${entry.n}: ${src.title}` : `Source ${entry.n}`);
+  }
+  return el;
+}
 
 /**
  * Appends the inline-formatted rendering of `text` as child nodes of `el`.
@@ -725,6 +1362,42 @@ function appendInline(el, text) {
         a.rel = 'noopener noreferrer';
       }
       el.appendChild(a);
+      return;
+    }
+
+    if (IS_CITE.test(part)) {
+      const parts = CITE_PARTS.exec(part);
+      const entry = parts && citeFor(renderCtx && renderCtx.cites, parts[1]);
+      if (!entry) {
+        el.appendChild(document.createTextNode(part));
+        return;
+      }
+      // Keep a marker on the line of the word it cites: the space before it
+      // becomes a no-break space, and markers in a run are joined.
+      const prev = el.lastChild;
+      if (prev && prev.nodeType === Node.TEXT_NODE && / $/.test(prev.nodeValue)) {
+        prev.nodeValue = `${prev.nodeValue.slice(0, -1)}${NBSP}`;
+      } else if (prev) {
+        el.appendChild(document.createTextNode(WORD_JOINER));
+      }
+      el.appendChild(renderCite(entry, parts[2]));
+      return;
+    }
+
+    if (IS_URL.test(part)) {
+      const [url, rest] = trimUrl(part);
+      if (/^https?:\/\/[^/?#\s]+\.[^/?#\s]/i.test(url)) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.title = url;
+        a.textContent = url.replace(/^https?:\/\//i, '').replace(/\/$/, '');
+        el.appendChild(a);
+      } else {
+        el.appendChild(document.createTextNode(url));
+      }
+      if (rest) el.appendChild(document.createTextNode(rest));
       return;
     }
 

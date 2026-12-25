@@ -39,7 +39,7 @@ import {
   scrubOutbound,
 } from '../prompts/system-prompts.js';
 import { QUICK_ACTIONS, SECONDARY } from '../prompts/quick-action-templates.js';
-import { createRenderer } from './chat-render.js';
+import { createRenderer, collectSources } from './chat-render.js';
 import { streamProductChat, questionCardText, blocksText } from './product-chat-client.js';
 import {
   capturePage,
@@ -81,25 +81,35 @@ const el = {
   chatStopBtn: document.getElementById('chat-stop-btn'),
   browserEnableRow: document.getElementById('browser-enable-row'),
   browserEnableBtn: document.getElementById('browser-enable-btn'),
-  browserEnableLater: document.getElementById('browser-enable-later'),
   browserModeRow: document.getElementById('browser-mode-row'),
   browserMode: document.getElementById('browser-mode'),
   browserModeHint: document.getElementById('browser-mode-hint'),
   quickActions: document.getElementById('quick-actions'),
   quickActionsMore: document.getElementById('quick-actions-more'),
   secondaryMenu: document.getElementById('secondary-actions-menu'),
-  costHint: document.getElementById('cost-hint'),
   composer: document.getElementById('composer'),
   promptInput: document.getElementById('prompt-input'),
   sendBtn: document.getElementById('send-btn'),
   slashMenu: document.getElementById('slash-menu'),
 };
 
-const renderer = createRenderer(el.messages);
+// chatLink: the open chat in the Lexi web app ("Open this chat in Lexi").
+const renderer = createRenderer(el.messages, { chatLink: () => chatPageUrl() });
 
 // ---------------------------------------------------------------------------
 // Module state
 // ---------------------------------------------------------------------------
+
+/** "Let Lexi use this browser" as a +more item and the /browser command;
+ * offered only while browser use is available and not yet on. */
+const BROWSER_ACTION = {
+  id: 'browser',
+  slash: '/browser',
+  label: 'Let Lexi open tabs and click for you',
+  menuLabel: 'Let Lexi use this browser',
+  run: () => requestBrowserUse(null),
+};
+let browserOfferOpen = false;
 
 /** @type {chrome.runtime.Port|null} */
 let port = null;
@@ -704,17 +714,26 @@ async function openChat(id) {
       return;
     }
     clearChatSession();
+    productConversationId = chat.id;
+    productConversationUuid = chat.id;
     for (const turn of chat.messages) {
       if (turn.role === 'user') {
         renderer.appendUser(turn.text);
       } else {
         const handle = renderer.startAssistant();
         handle.pushDelta(turn.text);
-        handle.finalize();
+        // Documents the answer made, when the endpoint lists them.
+        for (const art of Array.isArray(turn.artifacts) ? turn.artifacts : []) {
+          handle.openArtifact(art.title || art.name, chatPageUrl(), { kind: art.kind, state: 'ready' });
+        }
+        if (Array.isArray(turn.sources) || Array.isArray(turn.citations)) {
+          handle.addSources([...(turn.citations || []), ...(turn.sources || [])]);
+        }
+        handle.finalize({ reopened: true });
       }
     }
-    productConversationId = chat.id;
-    productConversationUuid = chat.id;
+    // A saved chat comes back as text only: its documents and sources live in Lexi.
+    if (chat.messages.length) renderer.appendOpenInLexi(chatPageUrl());
     setChatTitle(chat.name);
     el.messages.scrollTop = el.messages.scrollHeight;
     el.promptInput.focus();
@@ -874,6 +893,22 @@ function renderQuickActions() {
     });
     el.secondaryMenu.appendChild(btn);
   }
+
+  // After a hairline: the browser offer, while it is still open to take.
+  const sep = document.createElement('div');
+  sep.className = 'lexi-menu-sep';
+  sep.hidden = !browserOfferOpen;
+  const offer = document.createElement('button');
+  offer.type = 'button';
+  offer.className = 'lexi-menu-browser';
+  offer.textContent = BROWSER_ACTION.menuLabel;
+  offer.addEventListener('click', () => {
+    el.secondaryMenu.hidden = true;
+    el.quickActionsMore.setAttribute('aria-expanded', 'false');
+    runQuickAction(BROWSER_ACTION);
+  });
+  sep.appendChild(offer);
+  el.secondaryMenu.appendChild(sep);
 }
 
 function updateQuickActionsFade() {
@@ -903,10 +938,15 @@ document.addEventListener('click', (e) => {
 
 /** All quick actions (flagship + secondary), used by the slash popover. */
 function allActions() {
-  return [...QUICK_ACTIONS, ...(SECONDARY || [])];
+  return [...QUICK_ACTIONS, ...(SECONDARY || []), ...(browserOfferOpen ? [BROWSER_ACTION] : [])];
 }
 
 function runQuickAction(action) {
+  // Runs straight from the click: Chrome's permission prompt needs the gesture.
+  if (action.run) {
+    action.run();
+    return;
+  }
   clearScreenshotArm();
 
   if (action.needs === 'screenshot') {
@@ -922,15 +962,13 @@ function runQuickAction(action) {
 function armScreenshotAction(action) {
   if (!ensureReadyToSend()) return;
   pendingScreenshotAction = action;
-  showCostHintForScreenshot();
-  el.promptInput.placeholder = 'What would you like to ask about a screenshot of this page?';
+  el.promptInput.placeholder = 'Ask about what’s on screen…';
   el.promptInput.focus();
 }
 
 function clearScreenshotArm() {
   if (!pendingScreenshotAction) return;
   pendingScreenshotAction = null;
-  el.costHint.hidden = true;
   el.promptInput.placeholder = composerPlaceholder();
 }
 
@@ -999,10 +1037,8 @@ async function runScreenshotAskTurn(action, question) {
   if (!question) return;
 
   renderer.appendUser(`${action.label}: ${question}`);
-  showCostHintForScreenshot();
   try {
     const shot = await requestScreenshot(currentTab.id, false);
-    el.costHint.hidden = true;
 
     const messageText = action.prompt({ selection: '', pageText: '', userQuestion: question });
 
@@ -1018,15 +1054,8 @@ async function runScreenshotAskTurn(action, question) {
     const blocks = [imageBlock(shot.dataUrl), { type: 'text', text: messageText }];
     await runChatCompletion(blocks, { previewImage: shot.dataUrl });
   } catch (err) {
-    el.costHint.hidden = true;
     renderer.appendSystemNote(describeError(err));
   }
-}
-
-function showCostHintForScreenshot(width = 1568, height = 1176) {
-  const approxTokens = Math.round((width * height) / 750);
-  el.costHint.hidden = false;
-  el.costHint.textContent = `~1 image ≈ ${approxTokens.toLocaleString()} tokens`;
 }
 
 // --- Slash command popover -------------------------------------------------
@@ -1173,13 +1202,23 @@ async function refreshBrowserEnableRow() {
   if (!lexiDrivesBrowser()) {
     el.browserEnableRow.hidden = true;
     el.browserModeRow.hidden = true;
+    setBrowserOfferOpen(false);
     return;
   }
   const data = await chrome.storage.local.get([STORAGE_KEYS.BROWSER_OFFER_DISMISSED, STORAGE_KEYS.BRIDGE_MODE]);
   const allowed = await browserUseAllowed();
+  // The empty-state line (CSS hides it once the chat has content). A user
+  // who said "Not now" to the old card keeps it hidden; +more still offers it.
   el.browserEnableRow.hidden = !!data[STORAGE_KEYS.BROWSER_OFFER_DISMISSED] || allowed;
   el.browserModeRow.hidden = !allowed;
+  setBrowserOfferOpen(!allowed);
   showBrowserMode(data[STORAGE_KEYS.BRIDGE_MODE]);
+}
+
+function setBrowserOfferOpen(open) {
+  browserOfferOpen = open;
+  const sep = el.secondaryMenu.querySelector('.lexi-menu-sep');
+  if (sep) sep.hidden = !open;
 }
 
 function showBrowserMode(mode) {
@@ -1194,26 +1233,36 @@ el.browserMode.addEventListener('change', () => {
   chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_MODE]: el.browserMode.value });
 });
 
-el.browserEnableBtn.addEventListener('click', async () => {
-  // Ask first, while the click's user gesture is still live. Lexi works in a
-  // tab the user did not click on, so it needs host access to all sites;
-  // which sites it may actually use is still asked site by site (not in Auto).
-  const granted = await chrome.permissions.request(BRIDGE_HOST_ACCESS).catch(() => false);
+/**
+ * Asks Chrome for the host access browser use needs. Call it straight from a
+ * click, with nothing awaited before it: the prompt needs the user gesture.
+ * Lexi works in a tab the user did not click on, so it needs host access to
+ * all sites; which sites it may actually use is still asked site by site
+ * (not in Auto).
+ * @param {HTMLButtonElement|null} btn - the button pressed, held as
+ *   "Turning on…" while Chrome's dialog is open.
+ */
+async function requestBrowserUse(btn) {
+  const pending = chrome.permissions.request(BRIDGE_HOST_ACCESS);
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Turning on…';
+  }
+  const granted = await pending.catch(() => false);
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = 'Turn on';
+  }
   if (!granted) {
-    renderer.appendSystemNote('Lexi can’t use this browser yet: Chrome’s permission request was declined.');
+    renderer.appendSystemNote('Lexi can’t use this browser yet. Chrome’s permission request was declined.');
     return;
   }
   await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_ENABLED]: true });
   await refreshBrowserEnableRow();
   el.promptInput.focus();
-});
+}
 
-el.browserEnableLater.addEventListener('click', async () => {
-  await chrome.storage.local.set({ [STORAGE_KEYS.BROWSER_OFFER_DISMISSED]: true });
-  el.browserEnableRow.hidden = true;
-  renderer.appendSystemNote('You can let Lexi use this browser later, in Lexi’s settings.');
-  el.promptInput.focus();
-});
+el.browserEnableBtn.addEventListener('click', () => requestBrowserUse(el.browserEnableBtn));
 
 // ---------------------------------------------------------------------------
 // Composer submit
@@ -1657,6 +1706,7 @@ async function runProductChat(userMessage, opts = {}) {
       case 'snapshot': {
         const sofar = blocksText(evt.blocks) || evt.content;
         if (sofar) handle.replaceText(sofar);
+        for (const block of evt.blocks || []) handle.addSources(collectSources(block));
         break;
       }
       case 'replace_text':
@@ -1665,7 +1715,9 @@ async function runProductChat(userMessage, opts = {}) {
       case 'block_start':
         blockMeta.set(evt.blockIndex, { kind: evt.kind, toolId: evt.toolId });
         if (evt.kind === 'tool') handle.openTool(evt.toolId, evt.name, evt.status);
-        else if (evt.kind === 'artifact') handle.openArtifact(evt.title, artifactDeepLink(evt));
+        else if (evt.kind === 'artifact') {
+          handle.openArtifact(evt.title, artifactDeepLink(evt), { key: evt.blockIndex, kind: evt.artifactKind });
+        }
         else if (evt.kind === 'question') handle.pushDelta(questionCardText(evt));
         break;
       case 'block_delta':
@@ -1677,6 +1729,10 @@ async function runProductChat(userMessage, opts = {}) {
         const meta = blockMeta.get(evt.blockIndex) || {};
         if (meta.kind === 'thinking') handle.settleThinking();
         else if (meta.kind === 'tool' && evt.final) handle.settleTool(meta.toolId, evt.final.status);
+        else if (meta.kind === 'artifact' && evt.final) handle.settleArtifact(evt.blockIndex, evt.final.status);
+        // A tool's sources (web results, case law, documents) come with its
+        // stop, before the text that cites them.
+        if (evt.final) handle.addSources(collectSources(evt.final));
         break;
       }
       case 'thinking':
@@ -1933,11 +1989,17 @@ function cancelProductTurn() {
   }).catch(() => {});
 }
 
+/** The open chat's page in the Lexi web app (/chat/<public uuid>), or null. */
+function chatPageUrl() {
+  const appOrigin = channelConfig.connect_origin || '';
+  const id = productConversationUuid || productConversationId;
+  if (!appOrigin || !id) return null;
+  return `${appOrigin}/chat/${encodeURIComponent(id)}`;
+}
+
 /** Best-effort Open-in-Lexi deep link for a streamed artifact card. */
 function artifactDeepLink() {
-  const appOrigin = channelConfig.connect_origin || '';
-  if (!appOrigin || !productConversationId) return null;
-  return `${appOrigin}/chat/${productConversationId}`;
+  return chatPageUrl();
 }
 
 /** While a chat answer streams, the composer's Send button becomes Stop. */
