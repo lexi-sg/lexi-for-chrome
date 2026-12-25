@@ -11,6 +11,16 @@
 // wire). Mirrors the web app's useSSEStream.readSSEBody line-splitter +
 // seq-gate so reconnect replay is idempotent.
 //
+// Backend contract (lexi-backend app/chat/api/former_llm.py, generations.py,
+// chats/service/generation_lock.py):
+// - POST /llm/chat streams the turn. The generation keeps running server-side
+//   when the client's connection drops.
+// - GET /llm/chat/{id}/status: while generating, an SSE stream (a `snapshot`
+//   event with the content/blocks so far, then the live events); otherwise
+//   JSON {status: idle|completed|failed|cancelled, messages: [...oldest first]}.
+// - A send while the conversation's turn still runs (the sender's own
+//   included) is HTTP 409 {detail: {code: "generation_in_progress"}}.
+//
 // ES module — imported by sidepanel.js only.
 
 import { CHAT_PATH } from '../config.js';
@@ -20,14 +30,46 @@ import { AuthError, ApiError } from '../agent/anthropic-client.js';
 const RECONNECT_CEILING_MS = 120_000;
 const RECONNECT_MAX_DELAY_MS = 16_000;
 const RECONNECT_BASE_DELAY_MS = 1000;
+// Waiting out an earlier turn that still holds the conversation (a 409).
+const BUSY_WAIT_CEILING_MS = 120_000;
+const BUSY_WAIT_MAX_DELAY_MS = 4000;
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export const RECONNECTING_TEXT = 'Connection dropped. Reconnecting…';
+
+/** The connection dropped mid-answer and could not be re-attached. */
+export class ConnectionLostError extends Error {
+  constructor(message = 'Lost the connection to Lexi before the answer finished.') {
+    super(message);
+    this.name = 'ConnectionLostError';
+  }
+}
+
+/** HTTP 409 generation_in_progress: an earlier turn still runs in this chat. */
+export class GenerationBusyError extends ApiError {
+  constructor(message = 'Lexi is still finishing the previous answer in this chat.', opts = {}) {
+    super(message, { status: 409, ...opts });
+    this.name = 'GenerationBusyError';
+  }
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (aborted(signal)) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', done);
+      resolve();
+    }
+    if (signal) signal.addEventListener('abort', done, { once: true });
+  });
 }
 
 /**
  * Stream one product-chat turn. Resolves when a terminal event
  * (stream_complete / error / cancel) has been observed OR the caller aborts.
+ * A dropped connection is re-attached through the status endpoint; a send
+ * that finds an earlier turn still running waits for it, then sends.
  *
  * @param {object} opts
  * @param {string} opts.baseUrl                 - Lexi API origin (active channel's api_base)
@@ -72,18 +114,39 @@ export async function streamProductChat({
       draft_mode: mode === 'draft',
     },
   };
+  const post = () => fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
 
   // Per-turn stream state (shared with reconnect passes).
   const st = { convId: conversationId || 0, lastSeq: 0, terminal: false };
 
-  const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
-  throwForStatus(response);
-  await readSSEBody(response.body, st, onEvent, signal);
+  let response = await post();
+  if (response.status === 409 && st.convId) {
+    // An earlier turn in this chat still runs server-side (e.g. one whose
+    // stream dropped). Wait for it to end, then send this message.
+    // The panel shows its "still finishing" card between busy_wait true/false.
+    onEvent({ type: 'busy_wait', waiting: true });
+    let idle = false;
+    try {
+      idle = await waitUntilIdle({ baseUrl, headers, convId: st.convId, signal });
+    } finally {
+      onEvent({ type: 'busy_wait', waiting: false });
+    }
+    if (aborted(signal)) return { conversationId: st.convId };
+    if (!idle) throw new GenerationBusyError();
+    response = await post();
+  }
+  await throwForStatus(response);
+  const dropped = await readSSEBody(response.body, st, onEvent, signal);
 
-  // Reconnect-on-drop: the initial POST closed without a terminal event
-  // (Container Apps idle timeout, network blip). Poll the status endpoint with
-  // exponential backoff and re-subscribe if it hands back a live SSE stream.
+  // Reconnect-on-drop: the initial POST closed or failed without a terminal
+  // event (network change, sleep/wake, Container Apps idle timeout). The
+  // server keeps generating, so re-attach through the status endpoint.
   if (!st.terminal && !aborted(signal)) {
+    if (!st.convId) {
+      // Dropped before stream_start named the conversation: nothing to re-attach to.
+      throw new ConnectionLostError();
+    }
+    if (dropped) onEvent({ type: 'status_line', message: RECONNECTING_TEXT });
     await reconnect({ baseUrl, headers, st, onEvent, signal });
   }
 
@@ -94,18 +157,34 @@ function aborted(signal) {
   return !!(signal && signal.aborted);
 }
 
-function throwForStatus(response) {
+async function throwForStatus(response) {
   if (response.ok) return;
   if (response.status === 401) {
     throw new AuthError('Your Lexi session ended.', { status: 401 });
   }
-  throw new ApiError(`Lexi chat returned HTTP ${response.status}.`, { status: response.status });
+  let body = null;
+  try {
+    body = await response.json();
+  } catch {
+    /* not JSON */
+  }
+  if (response.status === 409) {
+    const code = body && body.detail && typeof body.detail === 'object' ? body.detail.code : null;
+    if (!code || code === 'generation_in_progress') throw new GenerationBusyError(undefined, { body });
+  }
+  throw new ApiError(`Lexi chat returned HTTP ${response.status}.`, { status: response.status, body });
+}
+
+function statusUrl(baseUrl, convId) {
+  return `${baseUrl}${CHAT_PATH}/${encodeURIComponent(convId)}/status`;
 }
 
 /**
  * Reconnect to an in-flight generation via GET /llm/chat/{id}/status, exp
  * backoff 1s -> 16s, up to a 120s wall-clock ceiling. Re-subscribes (and
- * seq-gates via the shared state) if the response is a live SSE stream.
+ * seq-gates via the shared state) if the response is a live SSE stream; a
+ * JSON answer means the generation ended while we were away, and carries the
+ * saved answer, which replaces what was shown.
  */
 async function reconnect({ baseUrl, headers, st, onEvent, signal }) {
   const statusHeaders = { Authorization: headers.Authorization, Accept: 'text/event-stream' };
@@ -113,60 +192,144 @@ async function reconnect({ baseUrl, headers, st, onEvent, signal }) {
   let delay = RECONNECT_BASE_DELAY_MS;
 
   while (!st.terminal && Date.now() - start < RECONNECT_CEILING_MS) {
-    await sleep(delay);
+    await sleep(delay, signal);
     delay = Math.min(delay * 2, RECONNECT_MAX_DELAY_MS);
     if (aborted(signal)) return;
 
     let resp;
     try {
-      resp = await fetch(`${baseUrl}${CHAT_PATH}/${st.convId}/status`, {
-        headers: statusHeaders,
-        signal,
-      });
-    } catch {
-      continue; // transient — keep retrying until the ceiling
+      resp = await fetch(statusUrl(baseUrl, st.convId), { headers: statusHeaders, signal });
+    } catch (err) {
+      if (aborted(signal)) return;
+      continue; // transient (still offline) — keep retrying until the ceiling
     }
     if (resp.status === 401) throw new AuthError('Your Lexi session ended.', { status: 401 });
+    if (!resp.ok) continue; // 5xx while the backend restarts: try again
 
     const contentType = resp.headers.get('content-type') || '';
     if (contentType.includes('text/event-stream') && resp.body) {
-      await readSSEBody(resp.body, st, onEvent, signal);
+      const dropped = await readSSEBody(resp.body, st, onEvent, signal);
+      if (!dropped) delay = RECONNECT_BASE_DELAY_MS; // a clean close: look again soon
       // Loop again if it closed without terminating.
       continue;
     }
-    // Non-SSE JSON: the generation already finished/idle — stop reconnecting.
+    // Non-SSE JSON: the generation already ended (or there is none).
+    let data = null;
     try {
-      const data = await resp.json();
-      if (!data || data.status !== 'generating') {
-        if (!st.terminal) onEvent({ type: 'complete', data: data || {} });
-        st.terminal = true;
-      }
+      data = await resp.json();
     } catch {
-      st.terminal = true;
+      /* unreadable: treat as ended */
+    }
+    if (data && data.status === 'generating') continue;
+    st.terminal = true;
+    const status = (data && data.status) || 'idle';
+    if (status === 'failed') {
+      onEvent({ type: 'error', message: 'Lexi couldn’t finish this answer.' });
+    } else if (status === 'cancelled') {
+      onEvent({ type: 'cancel' });
+    } else {
+      const text = savedAnswerText(data && data.messages);
+      if (text) onEvent({ type: 'replace_text', content: text });
+      onEvent({ type: 'complete', data: data || {} });
     }
     return;
   }
+  if (!st.terminal && !aborted(signal)) throw new ConnectionLostError();
+}
+
+/**
+ * Waits until the conversation has no running turn (status JSON other than
+ * "generating"). A live SSE answer from the status endpoint is read and
+ * dropped: it is the earlier turn, already shown (or in history).
+ * @returns {Promise<boolean>} true once idle; false at the ceiling.
+ */
+async function waitUntilIdle({ baseUrl, headers, convId, signal }) {
+  const statusHeaders = { Authorization: headers.Authorization, Accept: 'text/event-stream' };
+  const start = Date.now();
+  let delay = RECONNECT_BASE_DELAY_MS;
+  while (Date.now() - start < BUSY_WAIT_CEILING_MS) {
+    if (aborted(signal)) return false;
+    let resp = null;
+    try {
+      resp = await fetch(statusUrl(baseUrl, convId), { headers: statusHeaders, signal });
+    } catch {
+      /* offline for a moment: try again */
+    }
+    if (resp && resp.status === 401) throw new AuthError('Your Lexi session ended.', { status: 401 });
+    if (resp && resp.ok) {
+      const contentType = resp.headers.get('content-type') || '';
+      if (contentType.includes('text/event-stream') && resp.body) {
+        const other = { convId, lastSeq: 0, terminal: false };
+        // Read the earlier answer to its end (or a drop); the next look says.
+        await readSSEBody(resp.body, other, () => {}, signal);
+      } else {
+        let data = null;
+        try {
+          data = await resp.json();
+        } catch {
+          /* unreadable */
+        }
+        if (!data || data.status !== 'generating') return true;
+      }
+    }
+    await sleep(delay, signal);
+    delay = Math.min(delay * 2, BUSY_WAIT_MAX_DELAY_MS);
+  }
+  return false;
+}
+
+/** The text of the assistant answer after the last user message, as saved. */
+function savedAnswerText(messages) {
+  if (!Array.isArray(messages) || !messages.length) return '';
+  const last = messages[messages.length - 1];
+  if (!last || last.is_user_message) return '';
+  const fromBlocks = blocksText(last.content_blocks);
+  if (fromBlocks) return fromBlocks;
+  return String(last.display_content || last.content || '');
+}
+
+/** Joins the text blocks of a v2 block list, as the live stream would show them. */
+export function blocksText(blocks) {
+  if (!Array.isArray(blocks)) return '';
+  return blocks
+    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('');
 }
 
 /**
  * Reads an SSE ReadableStream to completion, parsing `event:`/`data:` line
  * pairs and dispatching each through the event map (mirror of the web app's
  * readSSEBody). Mutates `st` (convId/lastSeq/terminal) as it goes.
+ *
+ * A read that fails for any reason other than the caller's abort (Chrome's
+ * "network error" TypeError on ERR_NETWORK_CHANGED, sleep/wake, a proxy reset)
+ * is a dropped connection: it resolves `true` so the caller can re-attach.
+ * An abort (Stop) still rejects.
+ * @returns {Promise<boolean>} true when the connection dropped mid-stream.
  */
 async function readSSEBody(streamBody, st, onEvent, signal) {
-  if (!streamBody) return;
+  if (!streamBody) return false;
   const reader = streamBody.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let eventType = null;
+  let dropped = false;
 
-  if (signal) {
-    signal.addEventListener('abort', () => reader.cancel().catch(() => {}), { once: true });
-  }
+  const onAbort = () => reader.cancel().catch(() => {});
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (err) {
+        if (aborted(signal) || (err && err.name === 'AbortError')) throw err;
+        dropped = true;
+        break;
+      }
+      const { done, value } = chunk;
       if (done) {
         if (buffer.trim()) eventType = processLines(buffer.split('\n'), eventType, st, onEvent);
         break;
@@ -181,12 +344,14 @@ async function readSSEBody(streamBody, st, onEvent, signal) {
       }
     }
   } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
     try {
       reader.releaseLock();
     } catch {
       /* already released */
     }
   }
+  return dropped;
 }
 
 /**

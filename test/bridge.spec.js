@@ -792,7 +792,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     const { page, panel } = await openPanel();
     await expect(panel.locator('#mode-toggle')).toHaveCount(0);
     await expect(panel.locator('#browser-enable-row')).toBeHidden();
-    await expect(panel.locator('#prompt-input')).toHaveAttribute('placeholder', /tell Lexi what to do in your browser/);
+    await expect(panel.locator('#prompt-input')).toHaveAttribute('placeholder', /give Lexi a task/);
     const task = 'Find the SCC citation of State of Example v. Rao.';
     await panel.locator('#prompt-input').fill(task);
     await panel.locator('#send-btn').click();
@@ -1016,33 +1016,45 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect(mock.state.socket).toBeNull();
   });
 
-  test('with the browser switched off the panel offers it and still sends; "Not now" puts the offer away', async () => {
+  test('with the browser switched off the panel offers it in the empty state and in +more, and still sends', async () => {
     const { page, panel } = await openPanel();
     const offer = panel.locator('#browser-enable-row');
     await expect(offer).toBeVisible();
     await expect(panel.locator('#browser-mode-row')).toBeHidden();
-    await expect(panel.locator('#browser-enable-btn')).toHaveText('Let Lexi use this browser');
+    await expect(panel.locator('#browser-enable-btn')).toHaveText('Turn on');
+    await expect(panel.locator('#browser-enable-later')).toHaveCount(0);
     const before = mock.state.chats.length;
     await panel.locator('#prompt-input').fill('What does this page say?');
     await panel.locator('#send-btn').click();
     await expect(panel.locator('#messages')).toContainText(CHAT_ANSWER, { timeout: 20000 });
     expect(mock.state.chats.length).toBe(before + 1);
+    // Once the chat has content the line steps aside; +more still offers it.
+    await expect(offer).toBeHidden();
+    const menuOffer = panel.locator('#secondary-actions-menu .lexi-menu-sep button');
+    await panel.locator('#quick-actions-more').click();
+    await expect(menuOffer).toHaveText('Let Lexi use this browser');
 
     // The switch: Chrome already grants the host access here, so the click
     // turns the bridge on and it connects again.
-    await panel.locator('#browser-enable-btn').click();
-    await expect(offer).toBeHidden();
+    await menuOffer.click();
     await expect.poll(() => !!mock.state.socket, { timeout: 15000 }).toBe(true);
+    await expect(panel.locator('#browser-mode-row')).toBeVisible();
+    await expect(menuOffer).toBeHidden();
     // Switched off again (as in Lexi's settings), the offer comes back.
     await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
     await expect.poll(() => mock.state.socket, { timeout: 10000 }).toBeNull();
+    await panel.locator('#new-chat-btn').click();
     await expect(offer).toBeVisible();
 
-    await panel.locator('#browser-enable-later').click();
-    await expect(offer).toBeHidden();
+    // Someone who said "Not now" to the old card keeps the line hidden, and
+    // still finds the offer in +more.
+    await setStorage({ lexi_browser_offer_dismissed: true });
     await panel.reload({ waitUntil: 'load' });
     await expect(panel.locator('#new-chat-btn')).toBeVisible({ timeout: 10000 });
     await expect(offer).toBeHidden();
+    await panel.locator('#quick-actions-more').click();
+    await expect(menuOffer).toBeVisible();
+    await setStorage({ lexi_browser_offer_dismissed: false });
     await panel.close();
     await page.close();
   });

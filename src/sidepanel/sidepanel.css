@@ -70,6 +70,7 @@ img {
   --lexi-on-accent: #ffffff; /* text and icons on an accent fill */
   --lexi-link: #0076d8; /* highlight-600 */
   --lexi-link-hover: #004882; /* highlight-800 */
+  --lexi-focus: var(--lexi-link); /* focus ring */
   --lexi-brand-mark: #045b6c; /* the teal accent mark beside the greeting */
   --lexi-user-bubble: #e7e7e6; /* bg_color.messagebox */
   --lexi-risk: #cc2827; /* error */
@@ -122,6 +123,7 @@ img {
     --lexi-on-accent: #0f172a;
     --lexi-link: #60a5fa;
     --lexi-link-hover: #93c5fd;
+    --lexi-focus: var(--lexi-link); /* focus ring */
     --lexi-brand-mark: #f1f5f9;
     --lexi-user-bubble: #232e40;
     --lexi-warn-bg: rgba(222, 156, 49, 0.12);
@@ -164,6 +166,7 @@ img {
   --lexi-on-accent: #0f172a;
   --lexi-link: #60a5fa;
   --lexi-link-hover: #93c5fd;
+  --lexi-focus: var(--lexi-link); /* focus ring */
   --lexi-brand-mark: #f1f5f9;
   --lexi-user-bubble: #232e40;
   --lexi-warn-bg: rgba(222, 156, 49, 0.12);
@@ -481,6 +484,26 @@ body {
   padding: 10px 16px;
 }
 
+/* A3: what each sent message carried, right under its bubble. */
+.lexi-msg-meta {
+  align-self: flex-end;
+  margin-top: -11px;
+  padding-right: 6px;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--lexi-muted);
+}
+
+/* A message that never reached Lexi (offline, busy): it is back in the box. */
+.lexi-msg-user.is-unsent {
+  opacity: 0.55;
+}
+
+/* Nothing went with it, so it records nothing. */
+.lexi-msg-user.is-unsent + .lexi-msg-meta {
+  display: none;
+}
+
 /* Assistant message: no bubble background at all — flat text, left-aligned,
    small left offset in place of an avatar gutter (app RenderMessage recipe). */
 .lexi-msg-assistant {
@@ -517,6 +540,16 @@ body {
   padding-left: 20px;
 }
 
+/* Sub-points sit inside the item they belong to. */
+.lexi-msg-assistant li > ul,
+.lexi-msg-assistant li > ol {
+  margin: 4px 0 2px;
+}
+
+.lexi-msg-assistant li > ul {
+  list-style-type: circle;
+}
+
 /* A quoted passage, as the web app's prose shows it: a light rule on the left,
    indented, italic. */
 .lexi-msg-assistant blockquote {
@@ -542,11 +575,13 @@ body {
 
 .lexi-msg-assistant pre {
   margin: 0 0 8px;
-  padding: 10px;
+  padding: 10px 10px 6px;
   background: var(--lexi-surface);
   border: 1px solid var(--lexi-border);
   border-radius: 8px;
   overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--lexi-border) transparent;
 }
 
 .lexi-msg-assistant pre code {
@@ -559,39 +594,607 @@ body {
   color: var(--lexi-link);
   text-decoration: underline;
   text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+
+/* The model backticks dates and titles, so inline code is quiet: a tint, no
+   box. Code blocks keep their frame. */
+.lexi-msg-assistant :not(pre) > code {
+  border: none;
+  background: var(--lexi-accent-tint);
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 12.5px;
+}
+
+/* Short code (a date, a section number) never breaks mid-way. */
+.lexi-msg-assistant :not(pre) > code.lexi-code-short {
+  white-space: nowrap;
+}
+
+.lexi-hr {
+  border: none;
+  border-top: 1px solid var(--lexi-border);
+  margin: 14px 0;
 }
 
 .lexi-msg-assistant a:hover {
   color: var(--lexi-link-hover);
 }
 
-.lexi-table-scroll {
-  overflow-x: auto;
+/* ------------------------------------------------------------------------
+   Tables. The panel's text is never wider than about 448px, so a wide table
+   cannot work as a grid: two columns stay a grid, three are a grid only when
+   the message is 420px or wider, four or more read as one record per row.
+   ------------------------------------------------------------------------ */
+.lexi-table {
+  container-type: inline-size;
   margin: 0 0 8px;
   border: 1px solid var(--lexi-border);
   border-radius: 8px;
+  overflow: hidden;
+  background: transparent;
 }
 
-.lexi-table-scroll table {
-  border-collapse: collapse;
-  width: 100%;
-  font-size: 13px;
-}
-
-.lexi-table-scroll th,
-.lexi-table-scroll td {
-  padding: 6px 10px;
+.lexi-table-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 30px;
+  padding: 0 4px 0 10px;
+  background: var(--lexi-surface);
   border-bottom: 1px solid var(--lexi-border);
-  text-align: left;
-  white-space: nowrap;
 }
 
-.lexi-table-scroll tr:last-child td {
+.lexi-table-count {
+  font-size: 11.5px;
+  color: var(--lexi-muted);
+}
+
+.lexi-table table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: auto;
+}
+
+.lexi-table th,
+.lexi-table td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* Grid layout (2 columns; 3 when wide enough). */
+.lexi-table th,
+.lexi-table td {
+  padding: 7px 10px;
+  min-width: 8ch;
+  border-bottom: 1px solid var(--lexi-border);
+}
+
+.lexi-table th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--lexi-text);
+  /* On the page colour: the bar above is the table's only surface band. */
+  background: transparent;
+}
+
+.lexi-table th:first-child,
+.lexi-table td:first-child {
+  max-width: 40%;
+}
+
+/* Two columns: the first holds short terms ("Effective date"), so it gets
+   room and never breaks inside a word. */
+.lexi-table[data-cols="2"] th:first-child,
+.lexi-table[data-cols="2"] td:first-child {
+  width: 36%;
+  min-width: 11ch;
+  overflow-wrap: normal;
+  word-break: normal;
+  hyphens: none;
+}
+
+.lexi-table tbody tr:last-child td {
   border-bottom: none;
 }
 
-.lexi-table-scroll thead {
-  background: var(--lexi-surface);
+.lexi-cell {
+  min-width: 0;
+}
+
+.lexi-row-ph {
+  color: var(--lexi-muted);
+  font-weight: 400;
+}
+
+/* Record layout: four or more columns always, three below 420px. The rules
+   are the same in both blocks; only the condition differs. */
+.lexi-table-wide thead {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.lexi-table-wide table,
+.lexi-table-wide tbody,
+.lexi-table-wide tr {
+  display: block;
+}
+
+.lexi-table-wide tbody tr {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--lexi-border);
+}
+
+.lexi-table-wide tbody tr:last-child {
+  border-bottom: none;
+}
+
+.lexi-table-wide tbody td {
+  display: grid;
+  grid-template-columns: minmax(72px, 30%) 1fr;
+  column-gap: 10px;
+  padding: 2px 0;
+  min-width: 0;
+  max-width: none;
+  border-bottom: none;
+  color: var(--lexi-prose);
+}
+
+.lexi-table-wide tbody td::before {
+  content: attr(data-label);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--lexi-muted);
+  overflow-wrap: anywhere;
+}
+
+.lexi-table-wide tbody td:first-child {
+  display: block;
+  margin-bottom: 4px;
+  padding: 0;
+  font-weight: 600;
+  color: var(--lexi-text);
+}
+
+.lexi-table-wide tbody td:first-child::before {
+  content: none;
+}
+
+.lexi-table-wide tbody td[data-empty]:not(:first-child) {
+  display: none;
+}
+
+/* A first column that repeats (a party, a category) is a small label; the
+   second cell is the line you scan. */
+.lexi-table-wide[data-head="category"] tbody td:first-child {
+  margin-bottom: 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--lexi-muted);
+}
+
+.lexi-table-wide[data-head="category"] tbody td:nth-child(2):not([data-empty]) {
+  display: block;
+  padding: 0 0 4px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--lexi-text);
+}
+
+.lexi-table-wide[data-head="category"] tbody td:nth-child(2):not([data-empty])::before {
+  content: none;
+}
+
+@container (max-width: 419.98px) {
+  .lexi-table[data-cols="3"] thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .lexi-table[data-cols="3"] table,
+  .lexi-table[data-cols="3"] tbody,
+  .lexi-table[data-cols="3"] tr {
+    display: block;
+  }
+
+  .lexi-table[data-cols="3"] tbody tr {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--lexi-border);
+  }
+
+  .lexi-table[data-cols="3"] tbody tr:last-child {
+    border-bottom: none;
+  }
+
+  .lexi-table[data-cols="3"] tbody td {
+    display: grid;
+    grid-template-columns: minmax(72px, 30%) 1fr;
+    column-gap: 10px;
+    padding: 2px 0;
+    min-width: 0;
+    max-width: none;
+    border-bottom: none;
+    color: var(--lexi-prose);
+  }
+
+  .lexi-table[data-cols="3"] tbody td::before {
+    content: attr(data-label);
+    font-size: 11.5px;
+    line-height: 1.6;
+    color: var(--lexi-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .lexi-table[data-cols="3"] tbody td:first-child {
+    display: block;
+    margin-bottom: 4px;
+    padding: 0;
+    font-weight: 600;
+    color: var(--lexi-text);
+  }
+
+  .lexi-table[data-cols="3"] tbody td:first-child::before {
+    content: none;
+  }
+
+  .lexi-table[data-cols="3"] tbody td[data-empty]:not(:first-child) {
+    display: none;
+  }
+
+  .lexi-table[data-cols="3"][data-head="category"] tbody td:first-child {
+    margin-bottom: 2px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--lexi-muted);
+  }
+
+  .lexi-table[data-cols="3"][data-head="category"] tbody td:nth-child(2):not([data-empty]) {
+    display: block;
+    padding: 0 0 4px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--lexi-text);
+  }
+
+  .lexi-table[data-cols="3"][data-head="category"] tbody td:nth-child(2):not([data-empty])::before {
+    content: none;
+  }
+}
+
+.lexi-table-more {
+  display: block;
+  width: 100%;
+  height: 32px;
+  padding: 0 12px;
+  background: none;
+  border: none;
+  border-top: 1px solid var(--lexi-border);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--lexi-chip-text);
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.lexi-table-more:hover {
+  background: var(--lexi-hover);
+}
+
+.lexi-table tr:focus {
+  outline: none;
+}
+
+/* ------------------------------ Quiet buttons ----------------------------- */
+.lexi-ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--lexi-muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.lexi-ghost-btn:hover,
+.lexi-ghost-btn:focus-visible {
+  background: var(--lexi-hover);
+  color: var(--lexi-text);
+}
+
+/* "Copy failed": the error colour and an x, so it never reads as a label. */
+.lexi-ghost-btn.is-failed,
+.lexi-ghost-btn.is-failed:hover,
+.lexi-ghost-btn.is-failed:focus-visible {
+  color: var(--lexi-step-error);
+}
+
+.lexi-ghost-btn svg {
+  flex: 0 0 auto;
+}
+
+/* ------------------------- Source markers + list -------------------------- */
+.lexi-msg-assistant .lexi-cite {
+  display: inline-block;
+  position: relative;
+  top: -0.45em;
+  min-width: 14px;
+  height: 16px;
+  padding: 0 3px;
+  margin: 0 0 0 2px;
+  border-radius: 4px;
+  background: var(--lexi-border);
+  color: var(--lexi-chip-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+  text-decoration: none;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: normal;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+/* A word, its markers and the punctuation after them stay on one line. */
+.lexi-cite-run {
+  white-space: nowrap;
+}
+
+.lexi-msg-assistant .lexi-cite + .lexi-cite {
+  margin-left: 2px;
+}
+
+/* A 24px click target around the 16px marker. */
+.lexi-cite::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+.lexi-msg-assistant a.lexi-cite:hover,
+.lexi-msg-assistant a.lexi-cite:focus-visible {
+  background: var(--lexi-chip-text);
+  color: var(--lexi-on-accent);
+}
+
+span.lexi-cite {
+  cursor: default;
+}
+
+.lexi-sources {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--lexi-border);
+  font-size: 12px;
+  color: var(--lexi-muted);
+}
+
+.lexi-sources > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  border-radius: 4px;
+  transition: color 120ms ease;
+}
+
+.lexi-sources > summary::-webkit-details-marker {
+  display: none;
+}
+
+.lexi-sources > summary::after {
+  content: "›";
+  font-size: 13px;
+  line-height: 1;
+  transition: transform 0.15s ease;
+}
+
+.lexi-sources[open] > summary::after {
+  transform: rotate(90deg);
+}
+
+.lexi-sources > summary:hover {
+  color: var(--lexi-text);
+}
+
+.lexi-sources-n {
+  margin-left: -2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lexi-sources ol {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lexi-sources li {
+  display: grid;
+  grid-template-columns: 18px 1fr;
+  column-gap: 6px;
+}
+
+.lexi-src-n {
+  grid-row: 1 / span 2;
+  font-size: 11.5px;
+  line-height: 18px;
+  color: var(--lexi-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.lexi-src-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--lexi-text);
+}
+
+.lexi-msg-assistant a.lexi-src-title {
+  color: var(--lexi-link);
+  text-decoration: none;
+}
+
+.lexi-msg-assistant a.lexi-src-title:hover {
+  color: var(--lexi-link-hover);
+  text-decoration: underline;
+}
+
+.lexi-src-host {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--lexi-muted);
+}
+
+.lexi-src-host:empty {
+  display: none;
+}
+
+.lexi-sources-fallback .lexi-open-in-lexi {
+  display: inline-flex;
+}
+
+/* ------------------------------- Copy row --------------------------------- */
+.lexi-msg-actions {
+  display: flex;
+  gap: 2px;
+  height: 24px;
+  margin: 6px 0 0 -8px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.lexi-msg-assistant:hover .lexi-msg-actions,
+.lexi-msg-assistant:focus-within .lexi-msg-actions,
+.lexi-msg-assistant.is-latest .lexi-msg-actions {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .lexi-msg-actions {
+    opacity: 1;
+  }
+}
+
+/* ----------------------- Open this chat in Lexi --------------------------- */
+.lexi-open-in-lexi {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--lexi-muted);
+  text-decoration: none;
+  transition: color 120ms ease;
+}
+
+.lexi-open-in-lexi:hover {
+  color: var(--lexi-text);
+  text-decoration: underline;
+}
+
+.lexi-msg-assistant a.lexi-open-in-lexi {
+  color: var(--lexi-muted);
+  text-decoration: none;
+}
+
+.lexi-msg-assistant a.lexi-open-in-lexi:hover {
+  color: var(--lexi-text);
+  text-decoration: underline;
+}
+
+/* The one closing block of a reopened chat. */
+.lexi-reopen-end {
+  align-self: stretch;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  margin-top: 4px;
+  padding: 10px 4px 0;
+  border-top: 1px solid var(--lexi-border);
+  font-size: 12px;
+  color: var(--lexi-muted);
+}
+
+.lexi-reopen-end .lexi-open-in-lexi {
+  padding: 2px 0;
+  color: var(--lexi-text);
+  font-weight: 600;
+}
+
+/* --------------------------- Focus + motion ------------------------------- */
+.lexi-ghost-btn:focus-visible,
+.lexi-table-more:focus-visible,
+.lexi-cite:focus-visible,
+.lexi-sources > summary:focus-visible,
+.lexi-src-title:focus-visible,
+.lexi-artifact-card:focus-visible,
+.lexi-open-in-lexi:focus-visible,
+.lexi-msg-assistant a:focus-visible,
+#browser-enable-btn:focus-visible,
+#secondary-actions-menu button:focus-visible,
+.lexi-note-actions .lexi-ask-btn:focus-visible,
+.lexi-ctx-main:focus-visible,
+.lexi-ctx-action:focus-visible,
+.lexi-ctx-toggle:focus-visible,
+.lexi-pop-actions .lexi-ask-btn:focus-visible {
+  outline: 2px solid var(--lexi-focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lexi-msg,
+  .lexi-tool-steps-running .lexi-tool-steps-dot,
+  .lexi-artifact-dot,
+  .lexi-note-card[data-kind="wait"] .lexi-note-dot,
+  .lexi-pop,
+  .lexi-status-line[data-kind="reconnect"]::before {
+    animation: none;
+  }
+  .lexi-msg-actions {
+    transition: none;
+  }
 }
 
 /* Risk-flag list items */
@@ -656,6 +1259,12 @@ body {
   animation: lexi-cursor-fade 1.1s ease-in-out infinite;
 }
 
+/* Never a caret on a line of its own under a card or status line. */
+.lexi-artifact-cards ~ .lexi-caret,
+.lexi-status-line ~ .lexi-caret {
+  display: none;
+}
+
 .lexi-tokens-saved {
   margin-top: 8px;
   padding-top: 8px;
@@ -664,14 +1273,19 @@ body {
   color: var(--lexi-muted);
 }
 
-.lexi-injection-flag {
-  display: inline-flex;
+/* The hidden-instruction notice: a plain note (.lexi-note) with a warn dot. */
+.lexi-note.lexi-injection-flag {
+  display: flex;
   align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--lexi-warn-text);
+  gap: 6px;
   margin-bottom: 6px;
+  padding: 0;
+}
+
+.lexi-injection-flag .lexi-note-dot {
+  flex: 0 0 auto;
+  margin-top: 0;
+  background: var(--lexi-warn);
 }
 
 /* Preview image bubble (Screenshot & ask) */
@@ -690,62 +1304,63 @@ body {
 
 /* ================== OFFER: LET LEXI USE THIS BROWSER =================== */
 
+/* One centred line in the empty state; gone once the chat has content (the
+   offer stays in +more and the /browser command). */
 #browser-enable-row {
   flex: 0 0 auto;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  margin: 0 12px 8px;
-  padding: 8px 12px;
-  background: var(--lexi-surface);
-  border: 1px dashed var(--lexi-border);
-  border-radius: var(--lexi-r);
-  font-size: 12px;
-  color: var(--lexi-muted);
-}
-
-#browser-enable-text {
-  flex: 1 1 180px;
-}
-
-#browser-enable-actions {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-#browser-enable-later {
-  background: transparent;
-  color: var(--lexi-muted);
+  display: block;
+  margin: 0 24px 14px;
+  padding: 0;
   border: none;
-  border-radius: var(--lexi-r-sm);
-  padding: 6px 8px;
-  font-weight: 600;
+  background: none;
+  text-align: center;
   font-size: 12px;
+  line-height: 1.5;
+  color: var(--lexi-muted);
 }
 
-#browser-enable-later:hover {
-  background: var(--lexi-hover);
-  color: var(--lexi-text);
+#browser-enable-row .lexi-nowrap {
+  white-space: nowrap;
+}
+
+#messages:not(:empty) ~ #browser-enable-row {
+  display: none;
 }
 
 #browser-enable-btn {
-  flex: 0 0 auto;
-  background: var(--lexi-accent);
-  color: var(--lexi-on-accent);
+  background: none;
   border: none;
-  border-radius: var(--lexi-r-sm);
-  padding: 6px 12px;
+  padding: 2px 4px;
+  margin-left: 2px;
+  border-radius: 4px;
+  font: inherit;
   font-weight: 600;
-  font-size: 12px;
+  color: var(--lexi-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms ease;
 }
 
-#browser-enable-btn:hover {
-  background: var(--lexi-accent-strong);
+#browser-enable-btn:hover:not(:disabled) {
+  color: var(--lexi-link-hover);
 }
+
+#browser-enable-btn:disabled {
+  cursor: default;
+  text-decoration: none;
+}
+
+/* The +more menu's last item, after a hairline. */
+.lexi-menu-sep {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--lexi-border);
+  margin-top: 4px;
+  padding-top: 4px;
+}
+
 
 /* Under the message box: whether Lexi asks before it acts in the browser. */
 #browser-mode-row {
@@ -815,6 +1430,16 @@ body {
   mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
 }
 
+#quick-actions.has-before {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px);
+  mask-image: linear-gradient(to right, transparent, #000 28px);
+}
+
+#quick-actions.has-before.has-more {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+}
+
 #quick-actions::-webkit-scrollbar {
   display: none;
 }
@@ -881,19 +1506,6 @@ body {
   background: var(--lexi-hover);
 }
 
-/* =============================== COST HINT =============================== */
-
-#cost-hint {
-  flex: 0 0 auto;
-  margin: 0 12px 8px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: var(--lexi-accent-tint);
-  color: var(--lexi-accent-strong);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
 /* ================================ COMPOSER ================================ */
 
 #composer {
@@ -904,6 +1516,257 @@ body {
   gap: 8px;
   position: relative;
   background: var(--lexi-bg);
+}
+
+/* While the context line shows, it sits tight above the card. */
+#composer:has(> #context-chip:not([hidden])) {
+  padding-top: 4px;
+  gap: 6px;
+}
+
+/* ---------------- Context line (spec A): what the next message reads ---------------- */
+.lexi-ctx {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 2px 0 6px;
+  font-size: 12px;
+  line-height: 16px;
+  min-width: 0;
+}
+
+.lexi-ctx[hidden] {
+  display: none;
+}
+
+.lexi-ctx.is-checking .lexi-ctx-main {
+  opacity: 0.6;
+}
+
+.lexi-ctx-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 4px;
+  margin-left: -4px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.lexi-ctx-main:hover:not(:disabled) {
+  background: var(--lexi-hover);
+}
+
+.lexi-ctx-main:disabled {
+  cursor: default;
+}
+
+.lexi-ctx-icon-slot {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+}
+
+.lexi-ctx-icon {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  color: var(--lexi-step-icon);
+}
+
+.lexi-ctx[data-state="off"] img.lexi-ctx-icon,
+.lexi-ctx[data-state="off"] .lexi-ctx-globe {
+  opacity: 0.45;
+}
+
+.lexi-ctx-dot {
+  width: 6px;
+  height: 6px;
+  margin: 0 4px;
+  border-radius: 50%;
+  background: var(--lexi-warn);
+}
+
+.lexi-ctx-lead {
+  flex: 0 0 auto;
+  font-weight: 500;
+  color: var(--lexi-chip-text);
+  white-space: nowrap;
+}
+
+.lexi-ctx-title {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lexi-muted);
+}
+
+.lexi-ctx-title[hidden] {
+  display: none;
+}
+
+.lexi-ctx[data-state="unavailable"] .lexi-ctx-lead {
+  color: var(--lexi-muted);
+}
+
+.lexi-ctx-action {
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid var(--lexi-field-border);
+  border-radius: 999px;
+  background: var(--lexi-surface);
+  color: var(--lexi-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.lexi-ctx-action:hover:not(:disabled) {
+  border-color: var(--lexi-field-border-hover);
+  box-shadow: var(--lexi-shadow-sm);
+}
+
+.lexi-ctx-action:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.lexi-ctx-toggle {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--lexi-muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.lexi-ctx-toggle:hover {
+  background: var(--lexi-hover);
+  color: var(--lexi-text);
+}
+
+.lexi-ctx-action[hidden],
+.lexi-ctx-toggle[hidden] {
+  display: none;
+}
+
+/* A4: the detail popover, anchored like the slash menu. */
+.lexi-pop {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: calc(100% + 6px);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  background: var(--lexi-surface);
+  border: 1px solid var(--lexi-border);
+  border-radius: var(--lexi-r);
+  box-shadow: var(--lexi-shadow-lg);
+  font-size: 12.5px;
+  animation: lexi-fade-in 160ms ease;
+}
+
+.lexi-pop[hidden] {
+  display: none;
+}
+
+.lexi-pop:focus {
+  outline: none;
+}
+
+.lexi-pop-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--lexi-text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.lexi-pop-host {
+  font-size: 11.5px;
+  color: var(--lexi-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lexi-pop-body {
+  color: var(--lexi-prose);
+  line-height: 1.45;
+}
+
+.lexi-pop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.lexi-pop-actions .lexi-ask-btn {
+  min-height: 26px;
+}
+
+/* No one-word last lines in prose, notes and the popover. */
+.lexi-pop-body,
+.lexi-note-text,
+.lexi-note,
+.lexi-msg-user,
+.lexi-msg-assistant p,
+.lexi-msg-assistant li,
+.lexi-msg-assistant blockquote {
+  text-wrap: pretty;
+}
+
+.lexi-pop-title,
+.lexi-msg-assistant h1,
+.lexi-msg-assistant h2,
+.lexi-msg-assistant h3,
+.lexi-msg-assistant h4 {
+  text-wrap: balance;
+}
+
+.lexi-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 /* The web app's ComposerBox: a white card with a hairline border and a soft
@@ -1251,41 +2114,146 @@ body {
   color: var(--lexi-risk);
 }
 
+/* Document cards, under the answer. The whole card opens Lexi when a link
+   exists. */
 .lexi-artifact-cards {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin-bottom: 8px;
+  margin: 8px 0 0;
 }
 
 .lexi-artifact-card {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px 12px;
   background: var(--lexi-surface);
-  border: 1px solid var(--lexi-border);
-  border-radius: 8px;
-  font-size: 12px;
+  border: 1px solid var(--lexi-field-border);
+  border-radius: var(--lexi-r);
+  color: inherit;
+  text-decoration: none;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 
-.lexi-artifact-label {
-  color: var(--lexi-text);
-  font-weight: 600;
-}
-
-.lexi-artifact-link {
-  color: var(--lexi-accent);
-  font-weight: 600;
+.lexi-msg-assistant a.lexi-artifact-card {
+  color: inherit;
   text-decoration: none;
 }
+
+a.lexi-artifact-card:hover,
+a.lexi-artifact-card:focus-visible {
+  border-color: var(--lexi-field-border-hover);
+  box-shadow: var(--lexi-shadow-sm);
+}
+
+.lexi-artifact-icon {
+  flex: 0 0 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--lexi-accent-tint);
+  color: var(--lexi-step-icon);
+}
+
+.lexi-artifact-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.lexi-artifact-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--lexi-text);
+}
+
+.lexi-artifact-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--lexi-muted);
+}
+
+.lexi-artifact-card[data-state="failed"] .lexi-artifact-meta {
+  color: var(--lexi-step-error);
+}
+
+.lexi-artifact-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--lexi-accent);
+  animation: lexi-tool-pulse 1.2s ease-in-out infinite;
+}
+
+.lexi-artifact-open {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--lexi-text);
+}
+
+/* Narrow panel: the out icon alone; the words stay for screen readers. */
+@media (max-width: 380px) {
+  /* The arrow alone has to read as the action. */
+  .lexi-artifact-open svg {
+    width: 14px;
+    height: 14px;
+    color: var(--lexi-muted);
+  }
+
+  .lexi-artifact-open-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+}
+
 
 .lexi-status-line {
   font-size: 11.5px;
   color: var(--lexi-muted);
   margin-top: 6px;
   font-style: italic;
+}
+
+/* Reconnecting is status, not an aside: upright, with the accent pulse dot. */
+.lexi-status-line[data-kind="reconnect"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-style: normal;
+}
+
+.lexi-status-line[data-kind="reconnect"]::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--lexi-accent);
+  animation: lexi-note-pulse 1.2s ease-in-out infinite;
 }
 
 .lexi-context-banner {
@@ -1363,7 +2331,7 @@ body {
    stylesheet's `[hidden] { display: none }` (author styles always beat UA
    styles regardless of specificity), which would leave JS-toggled `hidden`
    attributes (#key-banner, #browser-enable-row,
-   #secondary-actions-menu, #cost-hint, #slash-menu, …) with no visible
+   #secondary-actions-menu, #slash-menu, …) with no visible
    effect. This rule restores the expected semantics for every element. */
 [hidden] {
   display: none !important;
@@ -1424,6 +2392,102 @@ body {
 .lexi-ask-btn:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+/* Notes (design spec D). A plain note: one muted line, nothing to do. */
+.lexi-note {
+  align-self: flex-start;
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--lexi-muted);
+}
+
+/* A note card: something went wrong or is waiting, with an action. The state
+   is the 6px dot, never a tinted block. */
+.lexi-note-card {
+  align-self: stretch;
+  max-width: 100%;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  column-gap: 8px;
+  align-items: start;
+  padding: 9px 10px 9px 12px;
+  background: var(--lexi-surface);
+  border: 1px solid var(--lexi-field-border);
+  border-radius: var(--lexi-r);
+  font-size: 12.5px;
+}
+
+.lexi-note-dot {
+  width: 6px;
+  height: 6px;
+  margin-top: 6px;
+  border-radius: 999px;
+  background: var(--lexi-step-error);
+}
+
+.lexi-note-card[data-kind="warn"] .lexi-note-dot {
+  background: var(--lexi-warn);
+}
+
+.lexi-note-card[data-kind="wait"] .lexi-note-dot {
+  background: var(--lexi-accent);
+  animation: lexi-note-pulse 1.2s ease-in-out infinite;
+}
+
+/* Note dots never fade far enough to read as a dead grey dot. */
+@keyframes lexi-note-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.lexi-note-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lexi-note-title {
+  color: var(--lexi-text);
+  font-weight: 500;
+}
+
+.lexi-note-sub {
+  display: block;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: 11.5px;
+  color: var(--lexi-muted);
+}
+
+.lexi-note-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lexi-note-actions .lexi-ask-btn {
+  min-height: 24px;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+/* "Open in Lexi" opens a new tab: label, then the out arrow. */
+.lexi-note-actions .lexi-ask-btn.lexi-ask-out {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.lexi-ask-out svg {
+  flex: 0 0 auto;
+}
+
+/* Two buttons (or a narrow panel): the actions go under the text. */
+.lexi-note-card.lexi-note-stacked .lexi-note-actions {
+  grid-column: 2 / -1;
+  margin-top: 6px;
 }
 
 .lexi-ask-settled .lexi-ask-about {

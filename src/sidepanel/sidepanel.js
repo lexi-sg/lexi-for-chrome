@@ -39,8 +39,22 @@ import {
   scrubOutbound,
 } from '../prompts/system-prompts.js';
 import { QUICK_ACTIONS, SECONDARY } from '../prompts/quick-action-templates.js';
-import { createRenderer } from './chat-render.js';
-import { streamProductChat, questionCardText } from './product-chat-client.js';
+import { createRenderer, collectSources, svgIcon } from './chat-render.js';
+import { streamProductChat, questionCardText, blocksText } from './product-chat-client.js';
+import {
+  capturePage,
+  pageContextFor,
+  requestSiteAccess,
+  withSelection,
+  getLastCapture,
+  onCaptureChange,
+  chipContext,
+  setPageExcluded,
+  isPageExcluded,
+  clearExclusionOnNavigation,
+  updateSelection,
+} from './page-capture.js';
+import { createContextLine, captionFor } from './context-line.js';
 
 // ---------------------------------------------------------------------------
 // DOM handles
@@ -67,25 +81,38 @@ const el = {
   chatStopBtn: document.getElementById('chat-stop-btn'),
   browserEnableRow: document.getElementById('browser-enable-row'),
   browserEnableBtn: document.getElementById('browser-enable-btn'),
-  browserEnableLater: document.getElementById('browser-enable-later'),
   browserModeRow: document.getElementById('browser-mode-row'),
   browserMode: document.getElementById('browser-mode'),
   browserModeHint: document.getElementById('browser-mode-hint'),
   quickActions: document.getElementById('quick-actions'),
   quickActionsMore: document.getElementById('quick-actions-more'),
   secondaryMenu: document.getElementById('secondary-actions-menu'),
-  costHint: document.getElementById('cost-hint'),
   composer: document.getElementById('composer'),
   promptInput: document.getElementById('prompt-input'),
   sendBtn: document.getElementById('send-btn'),
   slashMenu: document.getElementById('slash-menu'),
+  contextChip: document.getElementById('context-chip'),
+  contextPop: document.getElementById('context-pop'),
+  contextLive: document.getElementById('context-live'),
 };
 
-const renderer = createRenderer(el.messages);
+// chatLink: the open chat in the Lexi web app ("Open this chat in Lexi").
+const renderer = createRenderer(el.messages, { chatLink: () => chatPageUrl() });
 
 // ---------------------------------------------------------------------------
 // Module state
 // ---------------------------------------------------------------------------
+
+/** "Let Lexi use this browser" as a +more item and the /browser command;
+ * offered only while browser use is available and not yet on. */
+const BROWSER_ACTION = {
+  id: 'browser',
+  slash: '/browser',
+  label: 'Let Lexi open tabs and click for you',
+  menuLabel: 'Let Lexi use this browser',
+  run: () => requestBrowserUse(null),
+};
+let browserOfferOpen = false;
 
 /** @type {chrome.runtime.Port|null} */
 let port = null;
@@ -373,6 +400,14 @@ function requestExtractPage(tabId, mode = 'both') {
   return waitForPortMessage(MSG.PAGE_CONTENT);
 }
 
+/** The chat's full page capture (page-capture.js): whole text + selection
+ * and scroll offsets, or a PDF's bytes. Rejects with Chrome's error when the
+ * tab can't be scripted. */
+function requestFullPage(tabId, opts = {}) {
+  port?.postMessage({ type: MSG.EXTRACT_PAGE, tabId, mode: 'text', full: true, noPdfBytes: !!opts.noPdfBytes });
+  return waitForPortMessage(MSG.PAGE_CONTENT, { timeoutMs: 60000 });
+}
+
 function requestScreenshot(tabId, fullPage = false) {
   port?.postMessage({ type: MSG.CAPTURE_SCREENSHOT, tabId, fullPage });
   return waitForPortMessage(MSG.SCREENSHOT_RESULT);
@@ -449,11 +484,12 @@ function refreshAuthUI() {
 function refreshComposerUI() {
   if (!pendingScreenshotAction) el.promptInput.placeholder = composerPlaceholder();
   refreshBrowserEnableRow();
+  updateContextLineVisibility();
 }
 
 function composerPlaceholder() {
   return lexiDrivesBrowser()
-    ? 'Ask about this page, or tell Lexi what to do in your browser…'
+    ? 'Ask about this page, or give Lexi a task…'
     : 'Ask about this page, or type / for quick actions…';
 }
 
@@ -523,11 +559,12 @@ async function handleRefusedRequest(what) {
 
 function showSessionExpiredBanner() {
   sessionExpired = true;
-  if (el.keyBannerText) el.keyBannerText.textContent = 'Your Lexi session ended — sign in again.';
+  if (el.keyBannerText) el.keyBannerText.textContent = 'Your Lexi session ended. Sign in again.';
   if (el.keyBannerBtn) el.keyBannerBtn.textContent = 'Sign in';
   if (el.keyBanner) el.keyBanner.hidden = false;
   if (el.signinScreen) el.signinScreen.hidden = true;
   el.sendBtn.disabled = true; // disable the composer until re-auth
+  updateContextLineVisibility();
 }
 
 function populateModelPicker() {
@@ -605,6 +642,7 @@ async function refreshChatTitle() {
 function closeHistory() {
   el.historyPanel.hidden = true;
   el.historyBtn.setAttribute('aria-expanded', 'false');
+  updateContextLineVisibility();
 }
 
 async function fetchChats(path) {
@@ -635,6 +673,7 @@ function chatWhen(iso) {
 async function openHistory() {
   el.historyPanel.hidden = false;
   el.historyBtn.setAttribute('aria-expanded', 'true');
+  updateContextLineVisibility();
   el.historyList.textContent = '';
   el.historyStatus.textContent = 'Loading your chats…';
   let chats;
@@ -682,17 +721,31 @@ async function openChat(id) {
       return;
     }
     clearChatSession();
+    productConversationId = chat.id;
+    productConversationUuid = chat.id;
+    // Whether every answer came back with its documents and sources (the
+    // endpoint sends text only today), for the closing block's wording.
+    let complete = true;
     for (const turn of chat.messages) {
       if (turn.role === 'user') {
         renderer.appendUser(turn.text);
       } else {
+        if (!Array.isArray(turn.artifacts)) complete = false;
         const handle = renderer.startAssistant();
         handle.pushDelta(turn.text);
-        handle.finalize();
+        // Documents the answer made, when the endpoint lists them.
+        for (const art of Array.isArray(turn.artifacts) ? turn.artifacts : []) {
+          handle.openArtifact(art.title || art.name, chatPageUrl(), { kind: art.kind, state: 'ready' });
+        }
+        if (Array.isArray(turn.sources) || Array.isArray(turn.citations)) {
+          handle.addSources([...(turn.citations || []), ...(turn.sources || [])]);
+        }
+        handle.finalize({ reopened: true });
+        if (handle.missingSources) complete = false;
       }
     }
-    productConversationId = chat.id;
-    productConversationUuid = chat.id;
+    // One closing block for the whole chat: its documents and sources live in Lexi.
+    if (chat.messages.length) renderer.appendOpenInLexi(chatPageUrl(), { complete });
     setChatTitle(chat.name);
     el.messages.scrollTop = el.messages.scrollHeight;
     el.promptInput.focus();
@@ -790,7 +843,11 @@ function adoptTab(tab) {
     return;
   }
   if (switched) tabSwitchPending = false;
+  // "Don't send this page" holds for one page: following another tab ends it.
+  if (switched) clearExclusionOnNavigation();
+  const changed = switched || !currentTab || tab.url !== currentTab.url || tab.title !== currentTab.title;
   currentTab = tab;
+  if (changed) scheduleProbe();
   // Re-register so the SW knows which tab this panel's requests are about.
   if (switched) port?.postMessage({ type: MSG.PORT_HELLO, tabId: tab.id });
 }
@@ -806,11 +863,24 @@ function watchActiveTab() {
   });
   chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
     if (!currentTab || tabId !== currentTab.id) return;
+    // A navigation ends "Don't send this page" (status shows even when Chrome
+    // hides the URL).
+    if (change.url || change.status === 'loading') clearExclusionOnNavigation(tabId);
     if (change.url || change.title || change.favIconUrl) adoptTab(tab);
+    if (change.status === 'complete') scheduleProbe();
+  });
+  // A site allowed in Chrome's menu (or the toolbar) changes what Lexi reads.
+  chrome.permissions.onAdded?.addListener(() => scheduleProbe(0));
+  chrome.permissions.onRemoved?.addListener(() => scheduleProbe(0));
+  el.promptInput.addEventListener('focus', () => probeContext());
+  // The tab's selection, live from the content script, for the context line.
+  chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (!msg || msg.type !== 'LEXI_CS_SELECTION' || !sender || sender.id !== chrome.runtime.id) return;
+    if (sender.tab && currentTab && sender.tab.id === currentTab.id) updateSelection(sender.tab.id, msg.selection, msg.words);
   });
   // A toolbar click grants access to a tab without firing a tab event; coming
   // back to the panel picks up its url and title.
-  window.addEventListener('focus', () => refreshCurrentTab());
+  window.addEventListener('focus', () => refreshCurrentTab().then(() => probeContext()));
 }
 
 // ---------------------------------------------------------------------------
@@ -828,6 +898,7 @@ function renderQuickActions() {
     chip.addEventListener('click', () => runQuickAction(action));
     el.quickActions.appendChild(chip);
   }
+  el.quickActions.scrollLeft = 0;
   updateQuickActionsFade();
 
   el.secondaryMenu.innerHTML = '';
@@ -842,12 +913,50 @@ function renderQuickActions() {
     });
     el.secondaryMenu.appendChild(btn);
   }
+
+  // After a hairline: the browser offer, while it is still open to take.
+  const sep = document.createElement('div');
+  sep.className = 'lexi-menu-sep';
+  sep.hidden = !browserOfferOpen;
+  const offer = document.createElement('button');
+  offer.type = 'button';
+  offer.className = 'lexi-menu-browser';
+  offer.textContent = BROWSER_ACTION.menuLabel;
+  offer.addEventListener('click', () => {
+    el.secondaryMenu.hidden = true;
+    el.quickActionsMore.setAttribute('aria-expanded', 'false');
+    runQuickAction(BROWSER_ACTION);
+  });
+  sep.appendChild(offer);
+  el.secondaryMenu.appendChild(sep);
 }
 
 function updateQuickActionsFade() {
   const row = el.quickActions;
   row.classList.toggle('has-more', row.scrollLeft + row.clientWidth < row.scrollWidth - 1);
+  row.classList.toggle('has-before', row.scrollLeft > 1);
 }
+
+// A click on a half-visible chip must not slide the strip (the first chip
+// would be cut off under the user's pointer); keyboard focus still scrolls a
+// chip into view.
+let chipScrollBefore = null;
+el.quickActions.addEventListener('pointerdown', () => {
+  chipScrollBefore = el.quickActions.scrollLeft;
+});
+el.quickActions.addEventListener('pointerup', () => {
+  setTimeout(() => {
+    chipScrollBefore = null;
+  }, 0);
+});
+el.quickActions.addEventListener('focusin', () => {
+  if (chipScrollBefore === null) return;
+  const left = chipScrollBefore;
+  chipScrollBefore = null;
+  requestAnimationFrame(() => {
+    el.quickActions.scrollLeft = left;
+  });
+});
 
 el.quickActions.addEventListener('scroll', updateQuickActionsFade, { passive: true });
 new ResizeObserver(updateQuickActionsFade).observe(el.quickActions);
@@ -871,10 +980,15 @@ document.addEventListener('click', (e) => {
 
 /** All quick actions (flagship + secondary), used by the slash popover. */
 function allActions() {
-  return [...QUICK_ACTIONS, ...(SECONDARY || [])];
+  return [...QUICK_ACTIONS, ...(SECONDARY || []), ...(browserOfferOpen ? [BROWSER_ACTION] : [])];
 }
 
 function runQuickAction(action) {
+  // Runs straight from the click: Chrome's permission prompt needs the gesture.
+  if (action.run) {
+    action.run();
+    return;
+  }
   clearScreenshotArm();
 
   if (action.needs === 'screenshot') {
@@ -890,16 +1004,22 @@ function runQuickAction(action) {
 function armScreenshotAction(action) {
   if (!ensureReadyToSend()) return;
   pendingScreenshotAction = action;
-  showCostHintForScreenshot();
-  el.promptInput.placeholder = 'What would you like to ask about a screenshot of this page?';
+  el.promptInput.placeholder = 'Ask about what’s on screen…';
+  renderContext();
+  // The armed state is said by the context line; the strip goes back to its
+  // start rather than staying scrolled to the chip.
+  chipScrollBefore = null;
+  requestAnimationFrame(() => {
+    el.quickActions.scrollLeft = 0;
+  });
   el.promptInput.focus();
 }
 
 function clearScreenshotArm() {
   if (!pendingScreenshotAction) return;
   pendingScreenshotAction = null;
-  el.costHint.hidden = true;
   el.promptInput.placeholder = composerPlaceholder();
+  renderContext();
 }
 
 /**
@@ -925,7 +1045,7 @@ function runTextQuickAction(action) {
 
 async function runTextQuickActionTurn(action) {
   if (!ensureReadyToSend()) return;
-  renderer.appendUser(action.label);
+  const userBubble = renderer.appendUser(action.label);
 
   try {
     // For selection-aware actions (Explain this clause, etc.), capture the
@@ -945,7 +1065,7 @@ async function runTextQuickActionTurn(action) {
     // Account mode -> the instruction becomes a product-chat turn (the page
     // context is attached by runProductChat; the server owns tools/prompt).
     if (settings.authMode === 'account') {
-      await sendToLexiChat(messageText);
+      await sendToLexiChat(messageText, { userBubble });
       return;
     }
 
@@ -966,11 +1086,9 @@ async function runScreenshotAskTurn(action, question) {
   if (!ensureReadyToSend()) return;
   if (!question) return;
 
-  renderer.appendUser(`${action.label}: ${question}`);
-  showCostHintForScreenshot();
+  const userBubble = renderer.appendUser(`${action.label}: ${question}`);
   try {
     const shot = await requestScreenshot(currentTab.id, false);
-    el.costHint.hidden = true;
 
     const messageText = action.prompt({ selection: '', pageText: '', userQuestion: question });
 
@@ -979,6 +1097,7 @@ async function runScreenshotAskTurn(action, question) {
       await sendToLexiChat(messageText, {
         inlineImages: [dataUrlToInlineImage(shot.dataUrl)],
         previewImage: shot.dataUrl,
+        userBubble,
       });
       return;
     }
@@ -986,15 +1105,8 @@ async function runScreenshotAskTurn(action, question) {
     const blocks = [imageBlock(shot.dataUrl), { type: 'text', text: messageText }];
     await runChatCompletion(blocks, { previewImage: shot.dataUrl });
   } catch (err) {
-    el.costHint.hidden = true;
     renderer.appendSystemNote(describeError(err));
   }
-}
-
-function showCostHintForScreenshot(width = 1568, height = 1176) {
-  const approxTokens = Math.round((width * height) / 750);
-  el.costHint.hidden = false;
-  el.costHint.textContent = `~1 image ≈ ${approxTokens.toLocaleString()} tokens`;
 }
 
 // --- Slash command popover -------------------------------------------------
@@ -1127,8 +1239,12 @@ async function browserReady() {
 
 /** A signed-in user's message to Lexi chat, once the browser is ready for it. */
 async function sendToLexiChat(text, opts) {
+  // Re-read the active tab before the message is read for it: a tab event
+  // can be missed (panel booting, worker restart), and a stale tab means the
+  // message goes without the page the user is looking at.
+  await refreshCurrentTab();
   await browserReady();
-  await runProductChat(text, opts);
+  return runProductChat(text, opts);
 }
 
 /** Offers browser use until the user turns it on or says not now; once on,
@@ -1137,13 +1253,23 @@ async function refreshBrowserEnableRow() {
   if (!lexiDrivesBrowser()) {
     el.browserEnableRow.hidden = true;
     el.browserModeRow.hidden = true;
+    setBrowserOfferOpen(false);
     return;
   }
   const data = await chrome.storage.local.get([STORAGE_KEYS.BROWSER_OFFER_DISMISSED, STORAGE_KEYS.BRIDGE_MODE]);
   const allowed = await browserUseAllowed();
+  // The empty-state line (CSS hides it once the chat has content). A user
+  // who said "Not now" to the old card keeps it hidden; +more still offers it.
   el.browserEnableRow.hidden = !!data[STORAGE_KEYS.BROWSER_OFFER_DISMISSED] || allowed;
   el.browserModeRow.hidden = !allowed;
+  setBrowserOfferOpen(!allowed);
   showBrowserMode(data[STORAGE_KEYS.BRIDGE_MODE]);
+}
+
+function setBrowserOfferOpen(open) {
+  browserOfferOpen = open;
+  const sep = el.secondaryMenu.querySelector('.lexi-menu-sep');
+  if (sep) sep.hidden = !open;
 }
 
 function showBrowserMode(mode) {
@@ -1158,26 +1284,36 @@ el.browserMode.addEventListener('change', () => {
   chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_MODE]: el.browserMode.value });
 });
 
-el.browserEnableBtn.addEventListener('click', async () => {
-  // Ask first, while the click's user gesture is still live. Lexi works in a
-  // tab the user did not click on, so it needs host access to all sites;
-  // which sites it may actually use is still asked site by site (not in Auto).
-  const granted = await chrome.permissions.request(BRIDGE_HOST_ACCESS).catch(() => false);
+/**
+ * Asks Chrome for the host access browser use needs. Call it straight from a
+ * click, with nothing awaited before it: the prompt needs the user gesture.
+ * Lexi works in a tab the user did not click on, so it needs host access to
+ * all sites; which sites it may actually use is still asked site by site
+ * (not in Auto).
+ * @param {HTMLButtonElement|null} btn - the button pressed, held as
+ *   "Turning on…" while Chrome's dialog is open.
+ */
+async function requestBrowserUse(btn) {
+  const pending = chrome.permissions.request(BRIDGE_HOST_ACCESS);
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Turning on…';
+  }
+  const granted = await pending.catch(() => false);
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = 'Turn on';
+  }
   if (!granted) {
-    renderer.appendSystemNote('Lexi can’t use this browser yet: Chrome’s permission request was declined.');
+    renderer.appendSystemNote('Lexi can’t use this browser yet. Chrome’s permission request was declined.');
     return;
   }
   await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_ENABLED]: true });
   await refreshBrowserEnableRow();
   el.promptInput.focus();
-});
+}
 
-el.browserEnableLater.addEventListener('click', async () => {
-  await chrome.storage.local.set({ [STORAGE_KEYS.BROWSER_OFFER_DISMISSED]: true });
-  el.browserEnableRow.hidden = true;
-  renderer.appendSystemNote('You can let Lexi use this browser later, in Lexi’s settings.');
-  el.promptInput.focus();
-});
+el.browserEnableBtn.addEventListener('click', () => requestBrowserUse(el.browserEnableBtn));
 
 // ---------------------------------------------------------------------------
 // Composer submit
@@ -1244,18 +1380,40 @@ async function chatSendTurn(text) {
     restoreDraft(text);
     return;
   }
-  renderer.appendUser(text);
+  dropUnsentTurn();
+  const userBubble = renderer.appendUser(text);
   // Account mode -> Lexi chat (/llm/chat), which also drives the browser. BYOK
   // escape hatch -> the local Anthropic see-only tool loop.
   if (settings.authMode === 'account') {
-    await sendToLexiChat(text);
+    await sendLexiChatTurn(text, userBubble);
     return;
   }
   try {
     const pageData = await requestExtractPage(currentTab.id);
     await runChatCompletion(buildContentBlocks(text, pageData), { userVisibleText: text });
   } catch (err) {
-    renderer.appendSystemNote(describeError(err));
+    restoreDraft(text);
+    renderer.appendSystemNote(describeError(err, { draftKept: true }));
+  }
+}
+
+/** One typed message to Lexi chat. A turn that fails (offline, server error,
+ * session ended) puts the message back in the box, and its note offers Retry,
+ * which sends it again from there. */
+async function sendLexiChatTurn(text, userBubble) {
+  const outcome = await sendToLexiChat(text, {
+    draftKept: true,
+    userBubble,
+    beforeRetry: () => {
+      if (el.promptInput.value.trim() === text.trim()) {
+        el.promptInput.value = '';
+        autosizePromptInput();
+      }
+    },
+  });
+  if (outcome === 'failed' || outcome === 'withdrawn') {
+    restoreDraft(text);
+    el.promptInput.focus();
   }
 }
 
@@ -1409,8 +1567,59 @@ function safeParseJson(json) {
   }
 }
 
-function describeError(err) {
+/**
+ * The note card for a failed Lexi chat turn (design spec D2): its kind (the
+ * dot), title, sub line and which actions it offers. `kind: 'other'` means not
+ * a known case.
+ */
+function noteFor(err, { draftKept = false, streamMessage = null } = {}) {
   const name = err?.name || '';
+  const message = String(err?.message || '');
+  if (streamMessage) {
+    return { kind: 'error', dot: 'error', title: 'Something went wrong.', sub: `Try again. (${shortReason(streamMessage)})`, full: streamMessage, retry: true };
+  }
+  if (name === 'GenerationBusyError') {
+    return { kind: 'busy', dot: 'wait', title: 'Lexi is still finishing your previous answer.', sub: 'Try again in a moment.', retry: true };
+  }
+  if (name === 'ConnectionLostError') {
+    return { kind: 'lost', dot: 'error', title: 'Lost the connection while answering.', sub: 'The answer may have finished in Lexi.', retry: true, openInLexi: true };
+  }
+  if (isOfflineError(err)) {
+    return {
+      kind: 'offline',
+      dot: 'error',
+      offline: true,
+      title: 'You’re offline, or Lexi can’t be reached.',
+      sub: draftKept ? 'Your message is still in the box.' : 'Check your connection, then retry.',
+      retry: true,
+    };
+  }
+  const status = typeof err?.status === 'number' ? err.status : null;
+  if (name === 'RateLimitError' || name === 'OverloadedError' || status === 429 || (status && status >= 500)) {
+    return { kind: 'server-busy', dot: 'warn', title: 'Lexi is busy right now.', sub: 'Try again in a moment.', retry: true };
+  }
+  const reason = status ? `HTTP ${status}` : shortReason(message || String(err || ''));
+  return { kind: 'other', dot: 'error', title: 'Something went wrong.', sub: reason ? `Try again. (${reason})` : 'Try again.', full: message, retry: true };
+}
+
+function isOfflineError(err) {
+  const message = String(err?.message || '');
+  if (err?.name === 'TypeError' && /failed to fetch|network|load failed/i.test(message)) return true;
+  return /^failed to fetch$|^network ?error$|ERR_NETWORK|ERR_INTERNET_DISCONNECTED/i.test(message);
+}
+
+/** A raw reason short enough for a note's sub line (the full text goes in its tooltip). */
+function shortReason(text) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim().replace(/[.]$/, '');
+  return clean.length > 80 ? `${clean.slice(0, 79)}…` : clean;
+}
+
+function describeError(err, { draftKept = false } = {}) {
+  const name = err?.name || '';
+  const kept = draftKept ? ' Your message is still in the box.' : '';
+  const message = String(err?.message || '');
+  const known = noteFor(err, { draftKept });
+  if (known.kind !== 'other') return `${known.title} ${known.sub}`;
   if (name === 'AuthError') return 'Your API key was rejected. Check it in Settings.';
   if (name === 'RateLimitError') return 'Rate limited by Anthropic — please wait a moment and try again.';
   if (name === 'OverloadedError') return 'Anthropic is currently overloaded — please try again shortly.';
@@ -1428,24 +1637,190 @@ function describeError(err) {
 // Lexi chat (account): the real product pipeline (/llm/chat, v2 block-SSE)
 // ---------------------------------------------------------------------------
 
-/** Captures the current page as a <page_context> payload for product chat.
- * Its `tab_id` lets Lexi chat work in this tab ("click the next page"); the
- * service worker is told first, since it lets chat take only a tab the panel
- * sent. */
-async function capturePageContext() {
-  try {
-    const tabId = currentTab.id;
-    const page = await requestExtractPage(tabId);
-    await offerPanelTab(tabId);
-    return {
-      url: page.url || currentTab.url || '',
-      title: page.title || currentTab.title || '',
-      text: sanitize(page.text || ''),
-      tab_id: tabId,
-    };
-  } catch {
-    return null;
+/** Reads the current tab for a chat turn (page-capture.js): the capture and
+ * its <page_context> payload. A tab that can't be read is still sent,
+ * flagged with the reason; the context line said so before the send and the
+ * caption under the bubble records it. A readable page's `tab_id` lets Lexi
+ * chat work in this tab ("click the next page"); the service worker is told
+ * first, since it lets chat take only a tab the panel sent. */
+async function capturePageContext(query = '') {
+  const capture = await captureCurrentTab('send', query);
+  if (capture.ok) await offerPanelTab(capture.tabId);
+  return { capture, context: pageContextFor(capture) };
+}
+
+/** Captures the tab the panel reads. Safe to call any time (e.g. on a tab
+ * switch, for a context chip); listeners get the state via onCaptureChange. */
+function captureCurrentTab(cause = 'probe', query = '') {
+  return capturePage(currentTab, { extract: requestFullPage, cause, query });
+}
+
+// Read-only hook for the panel UI (a context chip) and tests: the last
+// capture, a way to re-capture, and change events. An extension page global,
+// not reachable from web pages.
+//   probe()            pre-send read of the current tab -> PageCapture
+//   last()             the last capture (probe, send, selection or exclude)
+//   context(opts)      chipContext(last(), opts): the A6 render ctx
+//   onChange(fn)       fn(capture, cause); returns unsubscribe
+//   requestAccess()    asks Chrome for the last capture's site; call it
+//                      straight from a click (user gesture), no await first
+//   exclude(bool)      "Don't send this page" for the current page
+//   isExcluded()
+globalThis.lexiPageCapture = {
+  probe: () => captureCurrentTab('probe'),
+  last: getLastCapture,
+  context: (opts) => chipContext(getLastCapture(), opts),
+  onChange: onCaptureChange,
+  requestAccess: () => requestSiteAccess(getLastCapture()),
+  exclude: (on = true) => setPageExcluded(currentTab, on),
+  isExcluded: () => isPageExcluded(currentTab),
+};
+
+// ---------------------------------------------------------------------------
+// Context line above the composer (design spec A)
+// ---------------------------------------------------------------------------
+
+const contextLine = createContextLine({
+  root: el.contextChip,
+  pop: el.contextPop,
+  live: el.contextLive,
+  actions: {
+    allow: () => allowSiteFromLine(),
+    exclude: () => {
+      if (currentTab) setPageExcluded(currentTab, true);
+    },
+    include: () => {
+      if (!currentTab) return;
+      setPageExcluded(currentTab, false);
+      probeContext({ force: true });
+    },
+    screenshot: () => {
+      const action = allActions().find((a) => a.needs === 'screenshot');
+      if (action) runQuickAction(action);
+    },
+    cancelShot: () => {
+      clearScreenshotArm();
+      el.promptInput.focus();
+    },
+  },
+});
+
+/** The line shows for a signed-in Lexi account (the product chat reads the
+ * tab through page-capture.js), never over the session-ended banner or the
+ * history list. */
+function contextLineWanted() {
+  return settings.authMode === 'account' && !!settings.extensionToken && !sessionExpired && el.historyPanel.hidden;
+}
+
+function updateContextLineVisibility() {
+  const was = contextLine.state() !== null;
+  contextLine.setVisible(contextLineWanted());
+  if (!was && contextLineWanted()) probeContext({ force: true });
+}
+
+/** Test hook only: a drawn state that probes do not overwrite. */
+let lineOverride = null;
+
+function renderContext() {
+  if (lineOverride) {
+    contextLine.render(lineOverride);
+    return;
   }
+  const shot = !!pendingScreenshotAction;
+  const c = getLastCapture();
+  if (c && currentTab && c.tabId !== currentTab.id) {
+    // A read of the tab the panel just left: keep the old line, dimmed,
+    // until the new tab's read lands.
+    contextLine.setChecking(true);
+    return;
+  }
+  let ctx = c ? chipContext(c, { shot }) : null;
+  if (!ctx && shot) ctx = { state: 'shot', title: '', host: '', favIconUrl: '' };
+  contextLine.render(ctx);
+}
+
+onCaptureChange((capture, cause) => {
+  // "Include" republishes the held-back state without the hold; the read
+  // that follows says what the page really is.
+  if (cause === 'exclude' && !capture.excluded) return;
+  renderContext();
+});
+
+let probeSeq = 0;
+let lastProbeAt = 0;
+let probeTimer = null;
+
+/** Reads the tab for the line (nothing is sent). Throttled unless forced. A
+ * read over 300ms dims the line; it is never blanked. */
+async function probeContext({ force = false } = {}) {
+  if (!contextLineWanted() || !currentTab) return;
+  if (!force && Date.now() - lastProbeAt < 1500) return;
+  lastProbeAt = Date.now();
+  const seq = ++probeSeq;
+  const slow = setTimeout(() => contextLine.setChecking(true), 300);
+  try {
+    await captureCurrentTab('probe');
+  } catch {
+    /* the line keeps its last state */
+  } finally {
+    clearTimeout(slow);
+    if (seq === probeSeq) contextLine.setChecking(false);
+  }
+}
+
+function scheduleProbe(ms = 250) {
+  clearTimeout(probeTimer);
+  probeTimer = setTimeout(() => probeContext({ force: true }), ms);
+}
+
+/** "Allow on this site" from the line or its popover. Chrome's prompt needs
+ * the click, so the request goes out before anything is awaited. */
+function allowSiteFromLine() {
+  const pending = requestSiteAccess(getLastCapture());
+  contextLine.setAllowPending(true);
+  pending.then(async (granted) => {
+    contextLine.setAllowPending(false);
+    if (!granted) {
+      contextLine.setAllowDeclined(true);
+      return;
+    }
+    contextLine.setAllowDeclined(false);
+    await refreshCurrentTab();
+    await probeContext({ force: true });
+  });
+}
+
+// Test and screenshot hook, only on a panel opened with ?testTabId (the
+// hermetic suites and the review harness): draws a line state or the
+// permission card without faking Chrome's permission model.
+if (new URLSearchParams(location.search).has('testTabId')) {
+  globalThis.lexiPanelTest = {
+    // Holds until renderLine(null); then the real state is drawn again.
+    renderLine: (ctx) => {
+      lineOverride = ctx || null;
+      renderContext();
+    },
+    permissionCard: (capture) => appendPagePermissionNote(capture),
+  };
+}
+
+/** The caption under a sent user bubble: what that message carried (A3). */
+function setUserCaption(bubble, text) {
+  if (!bubble || !bubble.parentNode) return;
+  let meta = bubble.nextElementSibling;
+  if (!meta || !meta.classList.contains('lexi-msg-meta')) {
+    meta = document.createElement('div');
+    meta.className = 'lexi-msg-meta';
+    bubble.after(meta);
+  }
+  meta.textContent = text;
+}
+
+function removeUserBubble(bubble) {
+  if (!bubble) return;
+  const meta = bubble.nextElementSibling;
+  if (meta && meta.classList.contains('lexi-msg-meta')) meta.remove();
+  bubble.remove();
 }
 
 function offerPanelTab(tabId) {
@@ -1473,13 +1848,22 @@ async function runProductChat(userMessage, opts = {}) {
   el.sendBtn.disabled = true;
   showChatStop(true);
 
+  retireNoteCards();
   const handle = renderer.startAssistant();
   if (opts.previewImage) handle.appendImage(opts.previewImage);
   chatAbortController = new AbortController();
+  // The "still finishing your previous answer" card while a 409'd send waits.
+  let waitCard = null;
+  let withdrawn = false;
 
   // block_index -> {kind, toolId} so a block_stop (which carries only the
   // index + final payload) can settle the right thinking/tool affordance.
   const blockMeta = new Map();
+  // Lexi's own error event for this turn (shown with Retry once the stream ends).
+  let streamError = null;
+  let outcome = 'done';
+  let sentCapture = null;
+  let permissionSurprise = false;
 
   const onEvent = (evt) => {
     switch (evt.type) {
@@ -1490,13 +1874,24 @@ async function runProductChat(userMessage, opts = {}) {
       case 'text':
         handle.pushDelta(evt.delta);
         break;
-      case 'snapshot':
-        if (evt.content) handle.pushDelta(evt.content);
+      // A reconnect's snapshot carries the whole answer so far, and a turn
+      // that ended while the connection was down carries the saved answer:
+      // both replace what is shown rather than add to it.
+      case 'snapshot': {
+        const sofar = blocksText(evt.blocks) || evt.content;
+        if (sofar) handle.replaceText(sofar);
+        for (const block of evt.blocks || []) handle.addSources(collectSources(block));
+        break;
+      }
+      case 'replace_text':
+        if (evt.content) handle.replaceText(evt.content);
         break;
       case 'block_start':
         blockMeta.set(evt.blockIndex, { kind: evt.kind, toolId: evt.toolId });
         if (evt.kind === 'tool') handle.openTool(evt.toolId, evt.name, evt.status);
-        else if (evt.kind === 'artifact') handle.openArtifact(evt.title, artifactDeepLink(evt));
+        else if (evt.kind === 'artifact') {
+          handle.openArtifact(evt.title, artifactDeepLink(evt), { key: evt.blockIndex, kind: evt.artifactKind });
+        }
         else if (evt.kind === 'question') handle.pushDelta(questionCardText(evt));
         break;
       case 'block_delta':
@@ -1508,6 +1903,10 @@ async function runProductChat(userMessage, opts = {}) {
         const meta = blockMeta.get(evt.blockIndex) || {};
         if (meta.kind === 'thinking') handle.settleThinking();
         else if (meta.kind === 'tool' && evt.final) handle.settleTool(meta.toolId, evt.final.status);
+        else if (meta.kind === 'artifact' && evt.final) handle.settleArtifact(evt.blockIndex, evt.final.status);
+        // A tool's sources (web results, case law, documents) come with its
+        // stop, before the text that cites them.
+        if (evt.final) handle.addSources(collectSources(evt.final));
         break;
       }
       case 'thinking':
@@ -1528,21 +1927,60 @@ async function runProductChat(userMessage, opts = {}) {
         break;
       case 'error':
         handle.finalize();
-        renderer.appendSystemNote(evt.message || 'Lexi hit an error.');
+        streamError = evt.message || 'Lexi hit an error.';
+        break;
+      case 'busy_wait':
+        if (evt.waiting && !waitCard) {
+          handle.element.hidden = true;
+          waitCard = appendNoteCard({
+            dot: 'wait',
+            title: 'Lexi is still finishing your previous answer.',
+            sub: 'Your message will send as soon as it’s done.',
+            actions: [
+              {
+                label: 'Cancel',
+                onClick: () => {
+                  // Withdraw this message only; the earlier answer goes on.
+                  withdrawn = true;
+                  chatAbortController?.abort();
+                },
+              },
+            ],
+          });
+          waitCard.dataset.state = 'busy-wait';
+        } else if (!evt.waiting && waitCard) {
+          waitCard.remove();
+          waitCard = null;
+          handle.element.hidden = false;
+        }
         break;
       default:
         break;
     }
   };
 
+  // Stop while waiting out an earlier answer withdraws this message, rather
+  // than stopping the earlier answer on the server.
+  const stopWhileWaiting = () => {
+    if (waitCard) withdrawn = true;
+  };
+  chatAbortController.signal.addEventListener('abort', stopWhileWaiting, { once: true });
+
   try {
-    const pageContext = await capturePageContext();
+    const lineStateAtSend = contextLine.state();
+    const read = await capturePageContext(userMessage);
+    sentCapture = read.capture;
+    // Lexi was told only now that the tab can't be read: the turn ends with
+    // the permission card. When the line already said so, the caption is
+    // enough (one surface).
+    permissionSurprise = sentCapture.reason === 'no_access' && lineStateAtSend !== 'blocked';
+    setUserCaption(opts.userBubble, captionFor(sentCapture, { shot: !!(opts.inlineImages && opts.inlineImages.length) }));
     await streamProductChat({
       baseUrl: channelConfig.api_base,
       token: settings.extensionToken,
       conversationId: productConversationId,
-      userMessage,
-      pageContext,
+      userMessage: withSelection(userMessage, sentCapture),
+      pageContext: read.context,
       inlineImages: opts.inlineImages || [],
       sources: [],
       mode: 'chat',
@@ -1552,21 +1990,38 @@ async function runProductChat(userMessage, opts = {}) {
     handle.finalize();
     // A Stop that lands between reads ends the stream quietly rather than
     // with an AbortError; say so either way.
-    if (chatAbortController.signal.aborted) {
+    if (withdrawn) {
+      outcome = withdrawTurn(handle, opts);
+    } else if (chatAbortController.signal.aborted) {
+      outcome = 'stopped';
       cancelProductTurn();
       renderer.appendSystemNote('Stopped.');
+    } else if (streamError) {
+      outcome = 'failed';
+      appendFailureNote(noteFor(null, { streamMessage: streamError }), handle, userMessage, opts);
+    } else if (permissionSurprise) {
+      appendPagePermissionNote(sentCapture);
     }
   } catch (err) {
     handle.finalize();
-    if (err && err.name === 'AuthError') {
-      handleRefusedRequest('Lexi’s chat service turned this message down.');
+    if (withdrawn) {
+      outcome = withdrawTurn(handle, opts);
     } else if (err && err.name === 'AbortError') {
+      outcome = 'stopped';
       cancelProductTurn();
       renderer.appendSystemNote('Stopped.');
+    } else if (err && err.name === 'AuthError') {
+      outcome = 'failed';
+      if (handle.pruneFailed()) handle.element.remove();
+      handleRefusedRequest('Lexi’s chat service turned this message down.');
     } else {
-      renderer.appendSystemNote(describeError(err));
+      // A lost connection happens after Lexi accepted the message: it stays
+      // a sent turn, and the box is not refilled (Retry resends it).
+      outcome = err && err.name === 'ConnectionLostError' ? 'lost' : 'failed';
+      appendFailureNote(noteFor(err, { draftKept: !!opts.draftKept }), handle, userMessage, opts);
     }
   } finally {
+    if (waitCard) waitCard.remove();
     chatRunActive = false;
     chatAbortController = null;
     el.sendBtn.disabled = sessionExpired;
@@ -1574,6 +2029,167 @@ async function runProductChat(userMessage, opts = {}) {
     applyTabSwitchAfterRun();
     refreshChatTitle();
   }
+  return outcome;
+}
+
+/**
+ * A note card (design spec D2): a dot for its kind, a title, a muted sub line
+ * and its buttons (styled as the ask card's). `full` goes in the sub's tooltip
+ * when the sub is a shortened server reason.
+ */
+function appendNoteCard({ dot, title, sub, full, actions = [] }) {
+  const card = document.createElement('div');
+  card.className = 'lexi-msg lexi-note-card';
+  card.dataset.kind = dot;
+  const dotEl = document.createElement('span');
+  dotEl.className = 'lexi-note-dot';
+  dotEl.setAttribute('aria-hidden', 'true');
+  const text = document.createElement('div');
+  text.className = 'lexi-note-text';
+  const titleEl = document.createElement('span');
+  titleEl.className = 'lexi-note-title';
+  titleEl.textContent = title;
+  text.appendChild(titleEl);
+  if (sub) {
+    const subEl = document.createElement('span');
+    subEl.className = 'lexi-note-sub';
+    subEl.textContent = sub;
+    if (full && full !== sub) subEl.title = full;
+    text.appendChild(subEl);
+  }
+  card.append(dotEl, text);
+  if (actions.length) {
+    const row = document.createElement('div');
+    row.className = 'lexi-note-actions';
+    if (actions.length > 1) card.classList.add('lexi-note-stacked');
+    for (const action of actions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lexi-ask-btn';
+      btn.textContent = action.label;
+      // "Open in Lexi" opens a new tab: it carries the out arrow.
+      if (action.out) {
+        btn.classList.add('lexi-ask-out');
+        btn.appendChild(svgIcon('out', 12));
+      }
+      btn.addEventListener('click', action.onClick);
+      row.appendChild(btn);
+    }
+    card.appendChild(row);
+  }
+  el.messages.appendChild(card);
+  el.messages.scrollTop = el.messages.scrollHeight;
+  return card;
+}
+
+/** Only the latest failed turn keeps live buttons: older cards keep their text. */
+function retireNoteCards() {
+  for (const row of el.messages.querySelectorAll('.lexi-note-card .lexi-note-actions')) {
+    row.closest('.lexi-note-card')?.classList.remove('lexi-note-stacked');
+    row.remove();
+  }
+}
+
+/** A failed turn: settle the stub, then its note card with Retry (and Open in
+ * Lexi when the connection was lost mid-answer). */
+/** A failed turn whose message never reached Lexi and is back in the box
+ * (offline, busy): its bubble is dimmed, so the text is not shown twice as
+ * if sent, and a send from the composer replaces it. */
+let unsentTurn = null;
+const UNSENT_KINDS = new Set(['offline', 'server-busy', 'busy']);
+
+/** A new message from the composer: drop the unsent one it replaces, so the
+ * same text is not in the log twice. */
+function dropUnsentTurn() {
+  if (!unsentTurn) return;
+  const { bubble, card, stub } = unsentTurn;
+  unsentTurn = null;
+  removeUserBubble(bubble);
+  if (card) card.remove();
+  if (stub && stub.parentNode && !stub.textContent.trim()) stub.remove();
+}
+
+function appendFailureNote(note, handle, userMessage, opts) {
+  if (handle.pruneFailed()) handle.element.remove();
+  const actions = [];
+  let card = null;
+  const unsent = UNSENT_KINDS.has(note.kind) && opts.userBubble && opts.userBubble.parentNode;
+  if (note.retry) {
+    actions.push({
+      label: 'Retry',
+      onClick: () => {
+        if (chatBusy()) return;
+        card.remove();
+        if (opts.userBubble) opts.userBubble.classList.remove('is-unsent');
+        if (unsentTurn && unsentTurn.card === card) unsentTurn = null;
+        if (opts.beforeRetry) opts.beforeRetry();
+        oneTurn(async () => {
+          if (!ensureReadyToSend()) return;
+          const outcome = await sendToLexiChat(userMessage, opts);
+          if ((outcome === 'failed' || outcome === 'withdrawn') && opts.draftKept) restoreDraft(userMessage);
+        });
+      },
+    });
+  }
+  if (note.openInLexi) {
+    const link = artifactDeepLink() || channelConfig.connect_origin || '';
+    if (/^https?:\/\//i.test(link)) {
+      actions.push({ label: 'Open in Lexi', out: true, onClick: () => chrome.tabs.create({ url: link }) });
+    }
+  }
+  card = appendNoteCard({ dot: note.dot, title: note.title, sub: note.sub, full: note.full, actions });
+  card.dataset.state = note.kind;
+  if (unsent) {
+    opts.userBubble.classList.add('is-unsent');
+    unsentTurn = { bubble: opts.userBubble, card, stub: handle.element };
+  } else {
+    unsentTurn = null;
+  }
+  return card;
+}
+
+/** Cancel on the "still finishing" card: this message was never sent, so it
+ * leaves the log and goes back in the box (sendLexiChatTurn puts it there). */
+function withdrawTurn(handle, opts) {
+  handle.element.remove();
+  if (opts.userBubble && opts.userBubble.parentNode) removeUserBubble(opts.userBubble);
+  return 'withdrawn';
+}
+
+/** The turn went without the page because Chrome would not let Lexi read the
+ * tab: offer to allow this site. On the store build Chrome hides a blocked
+ * tab's URL, so a per-site ask is only possible when the URL is known;
+ * otherwise the card says to click the Lexi icon on the tab. */
+function appendPagePermissionNote(capture) {
+  const canAsk = !!(capture.access && capture.access.canRequest && capture.access.scope === 'site');
+  const actions = canAsk
+    ? [
+        {
+          label: 'Allow on this site',
+          onClick: () => {
+            // Straight from the click: Chrome needs the user gesture.
+            requestSiteAccess(capture).then(async (granted) => {
+              if (!granted) return;
+              card.remove();
+              if (currentTab && currentTab.id === capture.tabId) {
+                await refreshCurrentTab();
+                captureCurrentTab().catch(() => {});
+              }
+            });
+          },
+        },
+      ]
+    : [];
+  const card = appendNoteCard({
+    dot: 'warn',
+    title: 'Lexi couldn’t read this tab.',
+    sub: canAsk
+      ? 'Your message was sent without the page.'
+      : 'Your message was sent without the page. Click the Lexi icon in the toolbar on that tab, then ask again.',
+    actions,
+  });
+  card.dataset.state = 'page-permission';
+  card.dataset.captureNote = 'no_access';
 }
 
 /** Tells Lexi to stop the turn. Closing the stream alone leaves the server's
@@ -1586,17 +2202,25 @@ function cancelProductTurn() {
   }).catch(() => {});
 }
 
+/** The open chat's page in the Lexi web app (/chat/<public uuid>), or null. */
+function chatPageUrl() {
+  const appOrigin = channelConfig.connect_origin || '';
+  const id = productConversationUuid || productConversationId;
+  if (!appOrigin || !id) return null;
+  return `${appOrigin}/chat/${encodeURIComponent(id)}`;
+}
+
 /** Best-effort Open-in-Lexi deep link for a streamed artifact card. */
 function artifactDeepLink() {
-  const appOrigin = channelConfig.connect_origin || '';
-  if (!appOrigin || !productConversationId) return null;
-  return `${appOrigin}/chat/${productConversationId}`;
+  return chatPageUrl();
 }
 
 /** While a chat answer streams, the composer's Send button becomes Stop. */
 function showChatStop(running) {
   el.sendBtn.hidden = running;
   el.chatStopBtn.hidden = !running;
+  // Beside Stop the long placeholder is cut mid-word at 360.
+  if (!pendingScreenshotAction) el.promptInput.placeholder = running ? 'Ask a follow-up…' : composerPlaceholder();
 }
 
 el.chatStopBtn.addEventListener('click', () => chatAbortController?.abort());
@@ -1640,6 +2264,11 @@ async function boot() {
     port?.postMessage({ type: MSG.PORT_HELLO, tabId: currentTab.id });
   }
   watchActiveTab();
+  // A switch made while boot was still resolving fired before the listeners
+  // existed; look once more now that they do.
+  refreshCurrentTab();
+  updateContextLineVisibility();
+  probeContext({ force: true });
 }
 
 // Keep this already-open panel's cached channel config LIVE across a server-

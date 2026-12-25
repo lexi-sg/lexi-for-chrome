@@ -287,7 +287,7 @@ version of the same disclosures.
 
 | Permission | Why |
 |---|---|
-| `tabs` | Only requested for "Compare with the other tab" — reads the title/URL of your other open tab. |
+| `tabs` | Optional, not requested today ("Compare with the other tab" is hidden until the panel can send a second tab). |
 | `host_permissions: <all_urls>` (optional) | Only requested when you switch on "Let Lexi use this browser": Lexi works in a tab you did not click on, so `activeTab` does not cover it. Which sites it may use is still asked site by site. |
 
 ---

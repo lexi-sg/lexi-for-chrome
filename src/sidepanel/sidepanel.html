@@ -48,7 +48,7 @@
 
     <!-- ============= SESSION-EXPIRY / RE-AUTH BANNER ============= -->
     <div id="key-banner" hidden>
-      <span id="key-banner-text">Your Lexi session ended — sign in again.</span>
+      <span id="key-banner-text">Your Lexi session ended. Sign in again.</span>
       <button id="key-banner-btn" type="button">Sign in</button>
     </div>
 
@@ -80,11 +80,9 @@
 
     <!-- ============ OFFER: LET LEXI USE THIS BROWSER ============ -->
     <div id="browser-enable-row" hidden>
-      <span id="browser-enable-text">Want Lexi to open tabs, search and click for you? It works in a tab of its own, and asks you once for each site it uses.</span>
-      <span id="browser-enable-actions">
-        <button id="browser-enable-later" type="button">Not now</button>
-        <button id="browser-enable-btn" type="button">Let Lexi use this browser</button>
-      </span>
+      <!-- The button wraps with the last words, never alone on a line. -->
+      <span id="browser-enable-text">Lexi can also open tabs, search and click</span>
+      <span class="lexi-nowrap">for you. <button id="browser-enable-btn" type="button" title="Lexi works in a tab of its own and asks once for each site it uses.">Turn on</button></span>
     </div>
 
     <!-- ================ QUICK ACTIONS ROW ================ -->
@@ -94,11 +92,20 @@
       <div id="secondary-actions-menu" hidden></div>
     </div>
 
-    <!-- ================== COST HINT ==================== -->
-    <div id="cost-hint" hidden></div>
-
     <!-- =================== COMPOSER ===================== -->
     <form id="composer" autocomplete="off">
+      <!-- What Lexi will read with the next message (context-line.js). -->
+      <div id="context-chip" class="lexi-ctx" role="group" aria-label="What Lexi will read" hidden>
+        <button type="button" class="lexi-ctx-main" aria-haspopup="dialog" aria-expanded="false" aria-controls="context-pop">
+          <span class="lexi-ctx-icon-slot"></span>
+          <span class="lexi-ctx-lead"></span>
+          <span class="lexi-ctx-title"></span>
+        </button>
+        <button type="button" class="lexi-ctx-action" hidden></button>
+        <button type="button" class="lexi-ctx-toggle" aria-label="Don’t send this page"></button>
+      </div>
+      <span id="context-live" class="lexi-sr-only" aria-live="polite"></span>
+      <div id="context-pop" class="lexi-pop" role="dialog" aria-label="Page context" hidden></div>
       <div id="composer-input-row">
         <textarea
           id="prompt-input"
