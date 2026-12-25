@@ -1276,6 +1276,12 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await expect(lost.locator('.lexi-note-title')).toHaveText('Lost the connection while answering.', { timeout: 15_000 });
     await expect(lost.locator('.lexi-note-sub')).toHaveText('The answer may have finished in Lexi.');
     await expect(lost.locator('button')).toHaveText(['Retry', 'Open in Lexi']);
+    // The message is back in the box, so its bubble is dimmed and its
+    // caption hidden rather than showing the text twice as if sent.
+    await expect(panel.locator('#prompt-input')).toHaveValue('LOST_EARLY: what is the notice period?');
+    const bubble = panel.locator('.lexi-msg-user').last();
+    await expect(bubble).toHaveClass(/is-unsent/);
+    await expect(panel.locator('.lexi-msg-user.is-unsent + .lexi-msg-meta')).toBeHidden();
     await panel.locator('#prompt-input').fill('');
   });
 
@@ -1720,6 +1726,86 @@ test.describe('context line: what the next message reads', () => {
     await expect(card.locator('.lexi-note-sub')).toHaveText('Your message was sent without the page.');
     await expect(card.locator('button')).toHaveText('Allow on this site');
     await expect(card).toHaveAttribute('data-kind', 'warn');
+    await page.close();
+    await panel.close();
+  });
+
+  test('a selection longer than what is sent says so: line, caption and message', async () => {
+    const { page, panel } = await env.openWithPanel(`${env.origin}/msa.html`);
+    await expect(line(panel)).toHaveAttribute('data-state', 'partial', { timeout: 15_000 });
+    const total = await page.evaluate(() => {
+      const range = document.createRange();
+      range.selectNodeContents(document.querySelector('main'));
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+      return String(window.getSelection()).trim().split(/\s+/).length;
+    });
+    await expect(lead(panel)).toHaveText(/^Reading [\d,]+ of [\d,]+ selected words$/, { timeout: 10_000 });
+    const text = await lead(panel).innerText();
+    const [sent, all] = text.match(/[\d,]+/g).map((n) => Number(n.replace(/,/g, '')));
+    expect(all).toBe(total);
+    expect(sent).toBeLessThan(all);
+    await panel.locator('#context-chip .lexi-ctx-main').click();
+    await expect(panel.locator('#context-pop .lexi-pop-body')).toContainText('Your selection is long.');
+    await panel.keyboard.press('Escape');
+    const body = await env.send(panel, 'Summarise this.');
+    expect(body.user_message).toContain(`only the first ${sent.toLocaleString('en-US')} are included here`);
+    await expect(panel.locator('.lexi-msg-meta').last()).toHaveText(
+      `With part of your selection (${sent.toLocaleString('en-US')} of ${all.toLocaleString('en-US')} words)`,
+    );
+    await page.close();
+    await panel.close();
+  });
+
+  test('rendering: a marker after emphasis keeps its word; a half-received table row is held back; Copy failed is marked', async () => {
+    const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
+    const out = await panel.evaluate(async () => {
+      const m = await import(chrome.runtime.getURL('src/sidepanel/chat-render.js'));
+      const box = document.createElement('div');
+      box.style.width = '320px';
+      document.body.appendChild(box);
+      const r = m.createRenderer(box, {});
+      const h = r.startAssistant();
+      h.pushDelta('Later enforced in *Medha Kotwal Lele*[WS4]. Done.');
+      h.finalize();
+      const run = box.querySelector('.lexi-cite-run');
+      return {
+        runHtml: run ? run.innerHTML : null,
+        held: m.streamingText('Intro\n\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | half'),
+        notTable: m.streamingText('A sentence | with a bar'),
+      };
+    });
+    expect(out.runHtml).toMatch(/^<em>Medha Kotwal Lele<\/em><span class="lexi-cite"[^>]*>1<\/span>\.$/);
+    expect(out.held.endsWith('| 1 | 2 |\n')).toBe(true);
+    expect(out.notTable).toBe('A sentence | with a bar');
+
+    // Copy failed: x icon and the error class.
+    await panel.evaluate(() => {
+      navigator.clipboard.write = () => Promise.reject(new Error('denied'));
+      navigator.clipboard.writeText = () => Promise.reject(new Error('denied'));
+    });
+    await env.send(panel, 'Who are the parties?');
+    const copy = panel.locator('.lexi-copy-answer').last();
+    await copy.click();
+    await expect(copy).toHaveText('Copy failed');
+    await expect(copy).toHaveClass(/is-failed/);
+    await page.close();
+    await panel.close();
+  });
+
+  test('clicking a half-visible quick action does not slide the chip strip', async () => {
+    const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
+    await panel.setViewportSize({ width: 360, height: 800 });
+    await expect(line(panel)).toHaveAttribute('data-state', 'page', { timeout: 15_000 });
+    const strip = panel.locator('#quick-actions');
+    expect(await strip.evaluate((n) => n.scrollLeft)).toBe(0);
+    const last = strip.locator('.lexi-chip').last();
+    const box = await last.boundingBox();
+    const stripBox = await strip.boundingBox();
+    // Click the visible sliver of the last chip.
+    await panel.mouse.click(Math.min(box.x + 10, stripBox.x + stripBox.width - 4), box.y + box.height / 2);
+    await panel.waitForTimeout(300);
+    expect(await strip.evaluate((n) => n.scrollLeft)).toBe(0);
     await page.close();
     await panel.close();
   });

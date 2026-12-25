@@ -538,13 +538,23 @@
     if (selectionTimer) clearTimeout(selectionTimer);
     selectionTimer = setTimeout(function () {
       var sel = '';
+      var words = 0;
       try {
-        sel = String(window.getSelection() || '').replace(/\s+/g, ' ').trim().slice(0, 20000);
+        // Same whitespace rule as extract-text.js readSelection, so the count
+        // the line shows matches what a send carries.
+        var full = String(window.getSelection() || '')
+          .replace(/\r\n/g, '\n')
+          .replace(/[ \t]+/g, ' ')
+          .replace(/[ \t]*\n[ \t]*/g, '\n')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim();
+        words = full ? full.split(/\s+/).length : 0;
+        sel = full.slice(0, 20000);
       } catch (e) { /* ignore */ }
       if (sel === lastSelectionSent) return;
       lastSelectionSent = sel;
       try {
-        chrome.runtime.sendMessage({ type: 'LEXI_CS_SELECTION', selection: sel }).catch(function () {});
+        chrome.runtime.sendMessage({ type: 'LEXI_CS_SELECTION', selection: sel, words: words }).catch(function () {});
       } catch (e) { /* extension reloaded: nothing to tell */ }
     }, 400);
   });

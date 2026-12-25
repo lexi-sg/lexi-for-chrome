@@ -76,7 +76,9 @@ export function leadFor(ctx) {
     case 'page':
       return 'Reading';
     case 'selection':
-      return `Reading selection (${words(ctx.selectionWords)})`;
+      return ctx.selectionTrimmed
+        ? `Reading ${fmt(ctx.selectionSentWords)} of ${fmt(ctx.selectionWords)} selected words`
+        : `Reading selection (${words(ctx.selectionWords)})`;
     case 'partial':
       return `Partial: read ${clampPct(ctx.readPct)}% of a long page`;
     case 'pdf':
@@ -124,7 +126,9 @@ function sentenceFor(ctx) {
     case 'page':
       return 'Lexi will read this page with your next message.';
     case 'selection':
-      return 'Lexi will read the text you selected, plus the page for context.';
+      return ctx.selectionTrimmed
+        ? `Your selection is long. Lexi will read its first ${fmt(ctx.selectionSentWords)} words, plus the page for context. Select a shorter part to focus on it.`
+        : 'Lexi will read the text you selected, plus the page for context.';
     case 'partial':
       return 'This page is too long to read in one go. Lexi read the start and the end. Select the part you need and Lexi will read that.';
     case 'pdf':
@@ -210,7 +214,12 @@ function announcementFor(prev, ctx) {
 export function captionFor(capture, { shot = false } = {}) {
   if (shot) return 'With a screenshot';
   if (!capture || capture.excluded || !capture.ok) return 'Page not shared';
-  if (capture.selection && capture.selection.words > 0) return `With your selection (${words(capture.selection.words)})`;
+  if (capture.selection && capture.selection.words > 0) {
+    const sel = capture.selection;
+    return sel.trimmed
+      ? `With part of your selection (${fmt(sel.sentWords)} of ${fmt(sel.words)} words)`
+      : `With your selection (${words(sel.words)})`;
+  }
   if (capture.kind === 'pdf') return 'With this PDF';
   if (capture.truncated) return `With ${clampPct(capture.percentRead)}% of this page`;
   return 'With this page';

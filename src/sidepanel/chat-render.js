@@ -29,6 +29,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
   copy: [['rect', { x: 9, y: 9, width: 11, height: 11, rx: 2 }], ['path', { d: 'M5 15V6a2 2 0 0 1 2-2h9' }]],
   check: [['path', { d: 'M20 6 9 17l-5-5' }]],
+  x: [['path', { d: 'M18 6 6 18M6 6l12 12' }]],
   out: [['path', { d: 'M7 17 17 7M8 7h9v9' }]],
   file: [['path', { d: 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z' }], ['path', { d: 'M14 3v5h5' }]],
 };
@@ -101,13 +102,14 @@ async function copyWithFeedback(btn, build) {
   } catch {
     ok = false;
   }
-  btn.replaceChild(svgIcon(ok ? 'check' : 'copy'), btn.firstChild);
+  btn.replaceChild(svgIcon(ok ? 'check' : 'x'), btn.firstChild);
   label.textContent = ok ? 'Copied' : 'Copy failed';
   btn.classList.toggle('is-done', ok);
+  btn.classList.toggle('is-failed', !ok);
   btn._lexiRevert = setTimeout(() => {
     btn.replaceChild(svgIcon('copy'), btn.firstChild);
     label.textContent = btn.dataset.label;
-    btn.classList.remove('is-done');
+    btn.classList.remove('is-done', 'is-failed');
   }, COPY_FEEDBACK_MS);
 }
 
@@ -376,7 +378,7 @@ export function createRenderer(containerEl, options = {}) {
 
     function render(final) {
       cites = createCiteState(sourceMap);
-      renderMarkdown(body, raw, { cites, final, width: body.clientWidth });
+      renderMarkdown(body, final ? raw : streamingText(raw), { cites, final, width: body.clientWidth });
     }
 
     /** The caret sits at the end of the text (inside its last block), so a
@@ -1383,6 +1385,14 @@ const IS_CITE = whole(CITE_TAG);
 const IS_URL = whole(URL_TOKEN);
 const LINK_PARTS = /^\[([^\]]+)\]\(([^)]+)\)$/;
 
+/** While streaming, a table row still arriving ("| Clause 9.3 | Rent esc")
+ *  is held back until its line ends, so it never shows as raw markdown. */
+export function streamingText(text) {
+  const nl = text.lastIndexOf('\n');
+  const tail = text.slice(nl + 1);
+  return /^\s*\|/.test(tail) ? text.slice(0, nl + 1) : text;
+}
+
 // Punctuation that belongs after a run of source markers ("footing[1][2].").
 const CITE_TRAIL_RE = /^[.,;:!?)\]]+/;
 
@@ -1405,6 +1415,22 @@ function citeRun(el) {
       last.nodeValue = last.nodeValue.replace(/\s+$/, '');
     }
     if (!last.nodeValue) last.remove();
+  } else if (last && last.nodeType === Node.ELEMENT_NODE && /^(EM|STRONG|B|I|A|CODE)$/.test(last.tagName)) {
+    // "*Medha Kotwal Lele*[4]": the marker keeps the emphasis' last word.
+    const text = last.textContent || '';
+    if (text.length <= 24) {
+      run.appendChild(last);
+    } else {
+      let tail = last.lastChild;
+      while (tail && tail.nodeType === Node.ELEMENT_NODE) tail = tail.lastChild;
+      const m = tail && tail.nodeType === Node.TEXT_NODE ? /(\S+)\s*$/.exec(tail.nodeValue) : null;
+      if (m) {
+        tail.nodeValue = tail.nodeValue.slice(0, m.index);
+        const piece = last.cloneNode(false);
+        piece.appendChild(document.createTextNode(m[1]));
+        run.appendChild(piece);
+      }
+    }
   }
   el.appendChild(run);
   return run;

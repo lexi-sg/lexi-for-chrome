@@ -187,6 +187,17 @@
     }
   }
 
+  /** Words in the whole selection, before the cap (the panel says when only
+   * part of it goes to Lexi). */
+  function selectionWordCount() {
+    try {
+      var sel = window.getSelection ? String(window.getSelection() || '').trim() : '';
+      return sel ? sel.split(/\s+/).length : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
   /** Where `needle` (already whitespace-collapsed) starts in `text`, or -1.
    * Tries the whole needle, then its first 200 / 60 chars and its longest
    * line, since innerText and Selection#toString differ around block breaks. */
@@ -378,6 +389,7 @@
       if (text.length > FULL_TEXT_CAP) text = text.slice(0, FULL_TEXT_CAP);
       base.text = text;
       base.selection = readSelection();
+      base.selectionWords = selectionWordCount();
       base.selectionOffset = locate(text, base.selection);
       base.scrollRatio = scrollRatio();
       base.anchorOffset = locate(text, viewportAnchorText());

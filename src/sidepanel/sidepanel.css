@@ -499,6 +499,11 @@ body {
   opacity: 0.55;
 }
 
+/* Nothing went with it, so it records nothing. */
+.lexi-msg-user.is-unsent + .lexi-msg-meta {
+  display: none;
+}
+
 /* Assistant message: no bubble background at all — flat text, left-aligned,
    small left offset in place of an avatar gutter (app RenderMessage recipe). */
 .lexi-msg-assistant {
@@ -913,6 +918,13 @@ body {
   color: var(--lexi-text);
 }
 
+/* "Copy failed": the error colour and an x, so it never reads as a label. */
+.lexi-ghost-btn.is-failed,
+.lexi-ghost-btn.is-failed:hover,
+.lexi-ghost-btn.is-failed:focus-visible {
+  color: var(--lexi-step-error);
+}
+
 .lexi-ghost-btn svg {
   flex: 0 0 auto;
 }
@@ -922,12 +934,12 @@ body {
   display: inline-block;
   position: relative;
   top: -0.45em;
-  min-width: 16px;
+  min-width: 14px;
   height: 16px;
-  padding: 0 4px;
+  padding: 0 3px;
   margin: 0 0 0 2px;
   border-radius: 4px;
-  background: var(--lexi-accent-tint);
+  background: var(--lexi-border);
   color: var(--lexi-chip-text);
   font-size: 10.5px;
   font-weight: 600;
@@ -957,8 +969,8 @@ body {
 
 .lexi-msg-assistant a.lexi-cite:hover,
 .lexi-msg-assistant a.lexi-cite:focus-visible {
-  background: var(--lexi-border);
-  color: var(--lexi-text);
+  background: var(--lexi-chip-text);
+  color: var(--lexi-on-accent);
 }
 
 span.lexi-cite {
@@ -1408,6 +1420,16 @@ span.lexi-cite {
   mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
 }
 
+#quick-actions.has-before {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px);
+  mask-image: linear-gradient(to right, transparent, #000 28px);
+}
+
+#quick-actions.has-before.has-more {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+}
+
 #quick-actions::-webkit-scrollbar {
   display: none;
 }
@@ -1704,6 +1726,25 @@ span.lexi-cite {
 
 .lexi-pop-actions .lexi-ask-btn {
   min-height: 26px;
+}
+
+/* No one-word last lines in prose, notes and the popover. */
+.lexi-pop-body,
+.lexi-note-text,
+.lexi-note,
+.lexi-msg-user,
+.lexi-msg-assistant p,
+.lexi-msg-assistant li,
+.lexi-msg-assistant blockquote {
+  text-wrap: pretty;
+}
+
+.lexi-pop-title,
+.lexi-msg-assistant h1,
+.lexi-msg-assistant h2,
+.lexi-msg-assistant h3,
+.lexi-msg-assistant h4 {
+  text-wrap: balance;
 }
 
 .lexi-sr-only {

@@ -876,7 +876,7 @@ function watchActiveTab() {
   // The tab's selection, live from the content script, for the context line.
   chrome.runtime.onMessage.addListener((msg, sender) => {
     if (!msg || msg.type !== 'LEXI_CS_SELECTION' || !sender || sender.id !== chrome.runtime.id) return;
-    if (sender.tab && currentTab && sender.tab.id === currentTab.id) updateSelection(sender.tab.id, msg.selection);
+    if (sender.tab && currentTab && sender.tab.id === currentTab.id) updateSelection(sender.tab.id, msg.selection, msg.words);
   });
   // A toolbar click grants access to a tab without firing a tab event; coming
   // back to the panel picks up its url and title.
@@ -933,7 +933,29 @@ function renderQuickActions() {
 function updateQuickActionsFade() {
   const row = el.quickActions;
   row.classList.toggle('has-more', row.scrollLeft + row.clientWidth < row.scrollWidth - 1);
+  row.classList.toggle('has-before', row.scrollLeft > 1);
 }
+
+// A click on a half-visible chip must not slide the strip (the first chip
+// would be cut off under the user's pointer); keyboard focus still scrolls a
+// chip into view.
+let chipScrollBefore = null;
+el.quickActions.addEventListener('pointerdown', () => {
+  chipScrollBefore = el.quickActions.scrollLeft;
+});
+el.quickActions.addEventListener('pointerup', () => {
+  setTimeout(() => {
+    chipScrollBefore = null;
+  }, 0);
+});
+el.quickActions.addEventListener('focusin', () => {
+  if (chipScrollBefore === null) return;
+  const left = chipScrollBefore;
+  chipScrollBefore = null;
+  requestAnimationFrame(() => {
+    el.quickActions.scrollLeft = left;
+  });
+});
 
 el.quickActions.addEventListener('scroll', updateQuickActionsFade, { passive: true });
 new ResizeObserver(updateQuickActionsFade).observe(el.quickActions);
@@ -2061,10 +2083,11 @@ function retireNoteCards() {
 
 /** A failed turn: settle the stub, then its note card with Retry (and Open in
  * Lexi when the connection was lost mid-answer). */
-/** A failed turn whose message never reached Lexi (offline, busy): its
- * bubble is dimmed, and a send from the composer replaces it. */
+/** A failed turn whose message is back in the box (offline, busy, or the
+ * connection lost before an answer came): its bubble is dimmed, so the text
+ * is not shown twice as if sent, and a send from the composer replaces it. */
 let unsentTurn = null;
-const UNSENT_KINDS = new Set(['offline', 'server-busy', 'busy']);
+const UNSENT_KINDS = new Set(['offline', 'server-busy', 'busy', 'lost']);
 
 /** A new message from the composer: drop the unsent one it replaces, so the
  * same text is not in the log twice. */

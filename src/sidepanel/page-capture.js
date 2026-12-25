@@ -40,7 +40,9 @@
 //                               // names ("section 26D"), see findReference
 //                               // which part a truncated page kept
 //     ranges: [[start, end]],   // kept char ranges of the page text
-//     selection: null | { text, words, chars },
+//     selection: null | { text, words, chars, sentWords, trimmed },
+//                               // words: the whole selection; sentWords:
+//                               // what goes to Lexi (MAX_SELECTION_IN_MESSAGE)
 //     pdf: null | { pages, pagesRead, pagesShared: number[] },
 //     site: null | 'sso' | 'indiacode',  // site adapter that read the page
 //     access: null | { canRequest, scope: 'site' | 'all_sites', origins,
@@ -118,6 +120,17 @@ function publish(capture, cause = 'probe') {
     }
   }
   return capture;
+}
+
+/** A selection as the panel reports it: its real word count (the content
+ * script counts before capping) and the part that goes into the message. */
+export function makeSelection(text, totalWords) {
+  const t = String(text || '').trim();
+  if (!t) return null;
+  const sent = t.slice(0, MAX_SELECTION_IN_MESSAGE);
+  const words = Math.max(Number(totalWords) || 0, wordCount(t));
+  const sentWords = wordCount(sent);
+  return { text: t, words, chars: t.length, sentWords, trimmed: sentWords < words };
 }
 
 export function wordCount(text) {
@@ -241,10 +254,9 @@ export function clearExclusionOnNavigation(tabId) {
 
 /** The tab's selection changed (content-script event): update the state the
  * context line reads without a full capture. */
-export function updateSelection(tabId, text) {
+export function updateSelection(tabId, text, totalWords) {
   if (!lastCapture || lastCapture.tabId !== tabId || lastCapture.excluded) return;
-  const t = String(text || '').trim();
-  const c = { ...lastCapture, selection: t ? { text: t, words: wordCount(t), chars: t.length } : null };
+  const c = { ...lastCapture, selection: makeSelection(text, totalWords) };
   publish(c, 'selection');
 }
 
@@ -545,7 +557,7 @@ async function captureInner(tab, extract, query) {
   }
 
   if (raw.selection) {
-    state.selection = { text: raw.selection, words: wordCount(raw.selection), chars: raw.selection.length };
+    state.selection = makeSelection(raw.selection, raw.selectionWords);
   }
 
   if (String(raw.contentType || '').toLowerCase() === 'application/pdf' || raw.pdf || raw.pdfError) {
@@ -736,7 +748,11 @@ export function withSelection(message, c) {
   const probe = sel.slice(0, 80);
   if (String(message || '').includes(probe)) return message;
   const quoted = sel.length > MAX_SELECTION_IN_MESSAGE ? `${sel.slice(0, MAX_SELECTION_IN_MESSAGE)} …` : sel;
-  return `The user has selected this text on the page (${c.selection.words} word${c.selection.words === 1 ? '' : 's'}):\n"""\n${quoted}\n"""\n\n${message}`;
+  const n = c.selection.words;
+  const count = c.selection.trimmed
+    ? `${fmt(n)} words; only the first ${fmt(c.selection.sentWords)} are included here`
+    : `${n} word${n === 1 ? '' : 's'}`;
+  return `The user has selected this text on the page (${count}):\n"""\n${quoted}\n"""\n\n${message}`;
 }
 
 /** A short plain-text note for the panel, or null when there is nothing to
@@ -798,6 +814,8 @@ export function chipContext(c, { shot = false } = {}) {
     host: (c && c.host) || '',
     favIconUrl: (c && c.favIconUrl) || '',
     selectionWords: (c && c.selection && c.selection.words) || 0,
+    selectionSentWords: (c && c.selection && c.selection.sentWords) || 0,
+    selectionTrimmed: !!(c && c.selection && c.selection.trimmed),
     readPct: c ? (c.truncated ? c.percentRead : 100) : 0,
     pages: (c && c.pdf && c.pdf.pages) || null,
     canRequestAccess: false,
