@@ -138,8 +138,9 @@ own:
   store the web app uses) with the panel's Lexi session token as a Bearer
   credential, and the open page as context.
 - **Acting in the browser** → the same chat agent, on the server, decides
-  when a task needs the browser and does it in a background tab, in the
-  "Lexi" tab group, through the browser bridge
+  when a task needs the browser and does it in a tab (the tab you are on when
+  it shows nothing you would miss, a tab Lexi opened earlier, or a new
+  background tab in the "Lexi" tab group), through the browser bridge
   ([docs/browser-bridge.md](./docs/browser-bridge.md)). It needs "Let Lexi
   use this browser" (the panel offers it; the same switch is in Options),
   and Chrome asks the user before a new site and before anything that
@@ -250,9 +251,13 @@ chat, or in a small Lexi window when no panel is open
 under the side panel's message box and in Settings, turns the asking off
 altogether. Chat's commands run through the `execTool` gate above, in a
 background tab in a green "Lexi" tab group, scoped to the sites the user
-allowed. Stored Agent Mode grants don't apply. A task typed in the side panel
-runs the same way as one typed on app.getlexi.io. Closing the tab ends the
-session.
+allowed. A new session reuses a tab before it opens one (a spare Lexi tab,
+or the user's tab when it is not in use: `src/agent/tab-reuse.js`). On a
+CAPTCHA or sign-in, chat can hand the tab to the user (`wait_for_user`): a
+banner on the page says what to do, and the session carries on once they
+are through. Stored Agent Mode grants don't apply. A task typed in the side
+panel runs the same way as one typed on app.getlexi.io. Closing the tab ends
+the session.
 Protocol and backend routing: [docs/browser-bridge.md](./docs/browser-bridge.md).
 
 The tools the service worker runs (`src/background/action-executor.js`):

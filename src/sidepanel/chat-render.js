@@ -18,9 +18,105 @@
 //
 // ES module — imported by sidepanel.js only.
 
-// Matches a leading severity label — optionally wrapped in markdown emphasis
-// ("**HIGH** — …", "*MED:* …") — at the start of a paragraph or list item.
-const SEVERITY_RE = /^\s*[*_]{0,3}(HIGH|MED(?:IUM)?|LOW)[*_]{0,3}\b[\s:.\-–—]*/i;
+// Severity labels in "Flag risky terms" answers. A label leads the line
+// ("**HIGH:** ...", "[MEDIUM] ...", "\u{1F534} HIGH: ...", "**HIGH** **Title** ...")
+// or follows its title ("**Auto-renewal** (HIGH): ...", "**Indemnity (MEDIUM)**",
+// "Auto-renewal (HIGH): ..."). See parseSeverity().
+const SEV = '(HIGH|MEDIUM|MED|LOW)';
+const SEV_SUFFIX = '(?:\\s+(?:risk|severity|priority))?';
+const SEV_EMOJI = '(?:[\u{1F534}\u{1F7E0}\u{1F7E1}\u{1F7E2}\u{26AA}\u{26A0}\u{2757}\u{1F53A}]\\uFE0F?\\s*)?';
+const SEV_SEP = '[:.|\\-\\u2013\\u2014]';
+const SEVERITY_LEAD_RE = new RegExp(
+  `^\\s*(${SEV_EMOJI})([*_]{0,3})([\\[(]?)${SEV}${SEV_SUFFIX}\\b([\\])]?)([*_]{0,3})(?:\\s*(${SEV_SEP})([*_]{0,3}))?\\s*`,
+  'iu'
+);
+// "**Title (HIGH)**" and "**Title** (HIGH)", then an optional separator.
+const SEVERITY_IN_BOLD_RE = new RegExp(
+  `^\\s*${SEV_EMOJI}(\\*\\*|__)(.+?)\\s*[\\[(]${SEV}${SEV_SUFFIX}[\\])]\\s*\\1\\s*(?:${SEV_SEP}\\s*)?(.*)$`,
+  'iu'
+);
+const SEVERITY_AFTER_BOLD_RE = new RegExp(
+  `^\\s*${SEV_EMOJI}(\\*\\*|__)(.+?)\\1\\s*(?:[\\[(]${SEV}${SEV_SUFFIX}[\\])]|${SEV_SEP}\\s*(HIGH|MEDIUM|MED|LOW)\\b)\\s*(?:${SEV_SEP}\\s*)?(.*)$`,
+  'u'
+);
+// "Auto-renewal (HIGH): ..." with no emphasis: upper-case labels only.
+const SEVERITY_AFTER_PLAIN_RE = new RegExp(
+  `^\\s*${SEV_EMOJI}([^*_()\\[\\]\\n]{1,80}?)\\s*[\\[(]${SEV}${SEV_SUFFIX}[\\])]\\s*${SEV_SEP}\\s*(.*)$`,
+  'u'
+);
+
+function severityLevel(word) {
+  if (/^high$/i.test(word)) return 'high';
+  if (/^low$/i.test(word)) return 'low';
+  return 'med';
+}
+
+/**
+ * Finds a severity label in a paragraph, list item or heading.
+ * @param {string} text
+ * @returns {{severity: 'high'|'med'|'low', title: string|null, rest: string}|null}
+ *   `title` is set when the label followed a title (shown in bold); `rest` is
+ *   the markdown after the label, with any emphasis the label opened carried
+ *   over to it (so "**HIGH: Unlimited liability**" leaves a bold title, not a
+ *   stray "**").
+ */
+export function parseSeverity(text) {
+  if (typeof text !== 'string' || !text) return null;
+  let m = SEVERITY_IN_BOLD_RE.exec(text);
+  if (m && !m[2].includes(m[1])) {
+    return { severity: severityLevel(m[3]), title: m[2].trim(), rest: m[4].trim() };
+  }
+  m = SEVERITY_AFTER_BOLD_RE.exec(text);
+  if (m && (m[3] || m[4]) && !/[*_]/.test(m[2])) {
+    const word = m[3] || m[4];
+    // A label in brackets may be any case; one after a dash only in capitals.
+    if (m[3] || word === word.toUpperCase()) {
+      return { severity: severityLevel(word), title: m[2].trim(), rest: m[5].trim() };
+    }
+  }
+  m = SEVERITY_AFTER_PLAIN_RE.exec(text);
+  if (m) return { severity: severityLevel(m[2]), title: m[1].trim(), rest: m[3].trim() };
+
+  m = SEVERITY_LEAD_RE.exec(text);
+  if (!m) return null;
+  const [whole, emoji, lead, open, word, close, trail1, sep, trail2 = ''] = m;
+  // "Low interest rates..." is a sentence, not a label: a label is in
+  // capitals, wrapped (emphasis, brackets), after an emoji, or followed by a
+  // separator or "risk".
+  const marked =
+    word === word.toUpperCase() || !!emoji.trim() || !!lead || !!open || !!sep || /\s(?:risk|severity|priority)\b/i.test(whole);
+  if (!marked) return null;
+  // "High Court ..." is a court, never a label; nor is a bare capital word
+  // that opens an all-capitals line ("HIGH COURT OF JUDICATURE").
+  const after = text.slice(whole.length);
+  const afterWord = text.slice(whole.indexOf(word) + word.length).replace(/^[*_\])\s]+/, '');
+  if (/^court\b/i.test(afterWord)) return null;
+  const bare = !emoji.trim() && !lead && !open && !sep;
+  if (bare && /^[A-Z]{2,}\b/.test(after)) return null;
+  if (!!open !== !!close && !lead) return null;
+  // Emphasis opened before the label and not closed right after it runs on
+  // over the title: carry it over. Closers beyond that go back to the text.
+  let rest = text.slice(whole.length);
+  const need = Math.max(lead.length - trail1.length, 0);
+  if (trail2.length > need) rest = `${trail2.slice(need)}${rest}`;
+  const missing = need - Math.min(trail2.length, need);
+  if (missing > 0) {
+    const opener = lead.slice(0, missing);
+    // Only when the text really closes it later; else it would show literally.
+    if (rest.includes(opener)) rest = `${opener}${rest}`;
+  }
+  return { severity: severityLevel(word), title: null, rest: rest.trim() };
+}
+
+const SEVERITY_LABELS = { high: 'High', med: 'Medium', low: 'Low' };
+
+/** The small coloured "HIGH" / "MEDIUM" / "LOW" tag. */
+function severityTag(severity) {
+  const tag = document.createElement('span');
+  tag.className = `lexi-risk-tag lexi-risk-tag-${severity}`;
+  tag.textContent = SEVERITY_LABELS[severity];
+  return tag;
+}
 
 // ---------------------------------------------------------------------------
 // Icons: fixed inline SVG paths (never model text), 24px grid, stroked.
@@ -398,8 +494,39 @@ export function createRenderer(containerEl, options = {}) {
       target.appendChild(caret);
     }
 
+    // While a link in the answer is pressed, the streaming re-render waits:
+    // replacing the node between mousedown and mouseup turns the click into
+    // a click on the answer body, so the link would never open.
+    let linkPressed = false;
+    let flushHeld = false;
+    let pressTimer = null;
+    function releaseLinkPress() {
+      if (!linkPressed) return;
+      linkPressed = false;
+      clearTimeout(pressTimer);
+      document.removeEventListener('pointerup', releaseLinkPress, true);
+      document.removeEventListener('pointercancel', releaseLinkPress, true);
+      if (!flushHeld) return;
+      flushHeld = false;
+      // After the click that follows this pointerup has been dispatched.
+      setTimeout(scheduleFlush, 0);
+    }
+    body.addEventListener('pointerdown', (e) => {
+      if (finalized || linkPressed) return;
+      if (!(e.target instanceof Element) || !e.target.closest('a[href]')) return;
+      linkPressed = true;
+      document.addEventListener('pointerup', releaseLinkPress, true);
+      document.addEventListener('pointercancel', releaseLinkPress, true);
+      // A press that never ends (pointer lost) does not freeze the answer.
+      pressTimer = setTimeout(releaseLinkPress, 2000);
+    });
+
     function flush() {
       rafHandle = null;
+      if (linkPressed && !finalized) {
+        flushHeld = true;
+        return;
+      }
       render(false);
       placeCaret();
       scrollToBottom();
@@ -720,6 +847,7 @@ export function createRenderer(containerEl, options = {}) {
             statusLine.remove();
             statusLine = null;
           }
+          root.classList.remove('lexi-is-waiting');
           return;
         }
         if (!statusLine) {
@@ -727,10 +855,31 @@ export function createRenderer(containerEl, options = {}) {
           statusLine.className = 'lexi-status-line';
           root.appendChild(statusLine);
         }
-        statusLine.textContent = message;
-        // "Connection dropped. Reconnecting…" reads as status, with a pulse dot.
-        if (/Reconnecting…$/.test(message)) statusLine.dataset.kind = 'reconnect';
-        else delete statusLine.dataset.kind;
+        // "Waiting for you in Chrome: <what to do>" (the bridge's wait for the
+        // user, a CAPTCHA or a sign-in): a row of its own with the reason, so
+        // the panel reads as waiting on them, not stalled.
+        const waitingFor = /^Waiting for you in Chrome:\s*(.*)$/s.exec(message);
+        if (waitingFor) {
+          statusLine.textContent = '';
+          const dot = document.createElement('span');
+          dot.className = 'lexi-wait-row-dot';
+          const words = document.createElement('span');
+          const title = document.createElement('strong');
+          title.textContent = 'Waiting for you in Chrome';
+          const reason = document.createElement('span');
+          reason.className = 'lexi-wait-row-reason';
+          reason.textContent = waitingFor[1];
+          words.append(title, reason);
+          statusLine.append(dot, words);
+          statusLine.dataset.kind = 'waiting';
+          root.classList.add('lexi-is-waiting');
+        } else {
+          statusLine.textContent = message;
+          root.classList.remove('lexi-is-waiting');
+          // "Connection dropped. Reconnecting…" reads as status, with a pulse dot.
+          if (/Reconnecting…$/.test(message)) statusLine.dataset.kind = 'reconnect';
+          else delete statusLine.dataset.kind;
+        }
         scrollToBottom();
       },
 
@@ -1065,7 +1214,7 @@ function splitBlocks(raw) {
       continue;
     }
 
-    if (/^\s*#{1,3}\s+/.test(line)) {
+    if (/^\s*#{1,6}\s+/.test(line)) {
       blocks.push({ type: 'heading', lines: [line] });
       i++;
       continue;
@@ -1091,7 +1240,7 @@ function isBlockStart(line) {
   return (
     /^\s*```/.test(line) ||
     /^\s*>/.test(line) ||
-    /^\s*#{1,3}\s+/.test(line) ||
+    /^\s*#{1,6}\s+/.test(line) ||
     LIST_ITEM_RE.test(line) ||
     /^\s*\|.*\|\s*$/.test(line) ||
     HR_RE.test(line)
@@ -1145,43 +1294,52 @@ function renderQuote(lines) {
   return quote;
 }
 
+/** "#" and "##" read as h2, "###" as h3, "####" to "######" as h4 to h6
+ * (all three styled as a small bold heading). A heading that carries a
+ * severity label ("### \u{1F534} HIGH: Arbitration") shows it as a tag. */
 function renderHeading(line) {
-  const match = /^\s*(#{1,3})\s+(.*)$/.exec(line);
+  const match = /^\s*(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/.exec(line);
   const level = match ? match[1].length : 3;
   const text = match ? match[2] : line;
-  const h = document.createElement(`h${Math.min(level + 1, 3)}`);
+  const tag = level <= 2 ? 'h2' : `h${level}`;
+  const h = document.createElement(tag);
+  const sev = parseSeverity(text);
+  if (sev) {
+    h.classList.add('lexi-risk-heading', `lexi-risk-${sev.severity}`);
+    h.appendChild(severityTag(sev.severity));
+    h.appendChild(document.createTextNode(' '));
+    appendInline(h, [sev.title, sev.rest].filter(Boolean).join(': '));
+    return h;
+  }
   appendInline(h, text);
   return h;
 }
 
 function renderParagraph(lines) {
   const joined = lines.join(' ').trim();
-  const severityMatch = SEVERITY_RE.exec(joined);
-  if (severityMatch) {
-    return renderRiskItem(severityMatch[1], joined.slice(severityMatch[0].length));
-  }
+  const sev = parseSeverity(joined);
+  if (sev) return renderRiskItem(sev);
   const p = document.createElement('p');
   appendInline(p, joined);
   return p;
 }
 
-function renderRiskItem(severityRaw, rest) {
-  const severity = /high/i.test(severityRaw)
-    ? 'high'
-    : /low/i.test(severityRaw)
-      ? 'low'
-      : 'med';
-
+/** A flagged term: its severity tag, then the title (bold) and the text. */
+function renderRiskItem({ severity, title, rest }) {
   const item = document.createElement('div');
   item.className = `lexi-risk-item lexi-risk-${severity}`;
 
-  const dot = document.createElement('span');
-  dot.className = 'lexi-risk-dot';
-  item.appendChild(dot);
-
   const body = document.createElement('div');
   body.className = 'lexi-risk-body';
-  appendInline(body, rest);
+  body.appendChild(severityTag(severity));
+  body.appendChild(document.createTextNode(' '));
+  if (title) {
+    const strong = document.createElement('strong');
+    appendInline(strong, title);
+    body.appendChild(strong);
+    if (rest) body.appendChild(document.createTextNode(': '));
+  }
+  if (rest) appendInline(body, rest);
   item.appendChild(body);
 
   return item;
@@ -1227,9 +1385,9 @@ function renderList(lines) {
     // A ranked risk list ("Flag risky terms") usually arrives as a markdown
     // list whose items lead with a severity label — render those with the
     // same severity treatment as standalone paragraphs.
-    const severityMatch = SEVERITY_RE.exec(text);
-    if (severityMatch) {
-      li.appendChild(renderRiskItem(severityMatch[1], text.slice(severityMatch[0].length)));
+    const sev = parseSeverity(text);
+    if (sev) {
+      li.appendChild(renderRiskItem(sev));
     } else {
       appendInline(li, text);
     }
@@ -1510,6 +1668,66 @@ function trimUrl(url) {
   return [url.slice(0, end), url.slice(end)];
 }
 
+/** A markdown link's http(s) destination, or null. Accepts CommonMark's
+ *  `<url>` form and drops a trailing `"title"`. */
+function linkDestination(dest) {
+  let url = String(dest || '').trim();
+  const angled = /^<([^<>]*)>/.exec(url);
+  if (angled) url = angled[1].trim();
+  else url = url.replace(/\s+(["']).*\1$/, '').trim();
+  return /^https?:\/\/[^\s]+$/i.test(url) ? url : null;
+}
+
+// A page address shown as a link: "host/path", "www." and the scheme left
+// out, cut at a path segment with "…" past LINK_LABEL_MAX characters.
+const LINK_LABEL_MAX = 40;
+
+/** The short text for a link to `url`: "delhihighcourt.nic.in/web/cause-lists/…".
+ *  The query and fragment are left out (the full address is the title). */
+export function shortUrlLabel(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return url;
+  }
+  const host = u.hostname.replace(/^www\./i, '');
+  const segs = u.pathname.split('/').filter(Boolean).map((seg) => {
+    try {
+      return decodeURIComponent(seg);
+    } catch {
+      return seg;
+    }
+  });
+  const full = segs.length ? `${host}/${segs.join('/')}` : host;
+  if (full.length <= LINK_LABEL_MAX) return full;
+  while (segs.length) {
+    segs.pop();
+    const label = `${host}/${segs.length ? `${segs.join('/')}/` : ''}…`;
+    if (label.length <= LINK_LABEL_MAX) return label;
+  }
+  return `${host.slice(0, LINK_LABEL_MAX - 1)}…`;
+}
+
+/** An http(s) address with a dotted host, as a link with its short label;
+ *  null for anything else (javascript:, a bare word, "http://localhost"). */
+function urlLink(url) {
+  if (!/^https?:\/\/[^/?#\s]+\.[^/?#\s]/i.test(url)) return null;
+  const a = document.createElement('a');
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.title = url;
+  a.textContent = shortUrlLabel(url);
+  return a;
+}
+
+/** A code span that is nothing but one http(s) address: the address. */
+function codeSpanUrl(content) {
+  const t = String(content).trim();
+  return /^https?:\/\/[^\s<>"'\x60]+$/i.test(t) ? t : null;
+}
+
 /** A numbered source marker: a link to the source, or a plain marker. */
 function renderCite(entry, pinpoint) {
   const src = entry.src;
@@ -1537,6 +1755,14 @@ function renderCite(entry, pinpoint) {
  */
 function appendInline(el, text) {
   const parts = String(text ?? '').split(INLINE_RE);
+  // "( https://x )": the spaces just inside the brackets around a link go.
+  for (let i = 1; i < parts.length; i += 2) {
+    const tok = parts[i];
+    const isUrl = IS_URL.test(tok) || (IS_CODE.test(tok) && codeSpanUrl(tok.slice(1, -1)));
+    if (!isUrl) continue;
+    if (/[(\[]\s+$/.test(parts[i - 1] || '')) parts[i - 1] = parts[i - 1].replace(/\s+$/, '');
+    if (/^\s+[)\]]/.test(parts[i + 1] || '')) parts[i + 1] = parts[i + 1].replace(/^\s+/, '');
+  }
   parts.forEach((part, index) => {
     if (!part) return;
     // split() puts the matched tokens at odd indexes, plain text between.
@@ -1553,6 +1779,16 @@ function appendInline(el, text) {
     }
 
     if (IS_CODE.test(part)) {
+      // `https://...` on its own: the model wrote a page address as code. It
+      // is a link like any other (link-open.js opens it).
+      const codeUrl = codeSpanUrl(part.slice(1, -1));
+      const [url, rest] = codeUrl ? trimUrl(codeUrl) : [null, ''];
+      const a = url ? urlLink(url) : null;
+      if (a) {
+        el.appendChild(a);
+        if (rest) el.appendChild(document.createTextNode(rest));
+        return;
+      }
       const code = document.createElement('code');
       code.textContent = part.slice(1, -1);
       // Short code (a date, a section number) stays on one line.
@@ -1563,15 +1799,20 @@ function appendInline(el, text) {
 
     const linkMatch = LINK_PARTS.exec(part);
     if (linkMatch) {
-      const a = document.createElement('a');
-      a.textContent = linkMatch[1];
+      const href = linkDestination(linkMatch[2]);
       // Only allow http(s) targets; anything else renders as plain text to
       // avoid a javascript: URL sneaking through from injected page content.
-      if (/^https?:\/\//i.test(linkMatch[2])) {
-        a.href = linkMatch[2];
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
+      // (Not an <a> without href: that is styled like a link and clicks on it
+      // do nothing.)
+      if (!href) {
+        el.appendChild(document.createTextNode(linkMatch[1]));
+        return;
       }
+      const a = document.createElement('a');
+      a.textContent = linkMatch[1];
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
       el.appendChild(a);
       return;
     }
@@ -1589,13 +1830,8 @@ function appendInline(el, text) {
 
     if (IS_URL.test(part)) {
       const [url, rest] = trimUrl(part);
-      if (/^https?:\/\/[^/?#\s]+\.[^/?#\s]/i.test(url)) {
-        const a = document.createElement('a');
-        a.href = url;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        a.title = url;
-        a.textContent = url.replace(/^https?:\/\//i, '').replace(/\/$/, '');
+      const a = urlLink(url);
+      if (a) {
         el.appendChild(a);
       } else {
         el.appendChild(document.createTextNode(url));

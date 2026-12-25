@@ -80,6 +80,11 @@ function sleep(ms, signal) {
  * @param {Array<{base64:string,media_type?:string}>} [opts.inlineImages]
  * @param {string[]} [opts.sources]             - tools_to_be_invoked hints
  * @param {'chat'|'deep'|'draft'} [opts.mode]
+ * @param {string|null|(()=>Promise<string|null>)} [opts.bridgeConnectionId] -
+ *   this browser's bridge connection (the `welcome` frame's id), so browser
+ *   commands for the turn go to this Chrome and not another one signed in to
+ *   the same account. A function is called before every POST (a send that
+ *   waited out a busy chat may go on a newer connection).
  * @param {(evt:object)=>void} opts.onEvent     - normalized-event sink
  * @param {AbortSignal} [opts.signal]
  * @returns {Promise<{conversationId:number|string}>}
@@ -93,6 +98,7 @@ export async function streamProductChat({
   inlineImages,
   sources,
   mode,
+  bridgeConnectionId,
   onEvent,
   signal,
 }) {
@@ -114,7 +120,16 @@ export async function streamProductChat({
       draft_mode: mode === 'draft',
     },
   };
-  const post = () => fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
+  const post = async () => {
+    // Omitted when this browser has no live bridge connection: the server
+    // then picks one of the user's connections itself.
+    const id = typeof bridgeConnectionId === 'function'
+      ? await (async () => bridgeConnectionId())().catch(() => null)
+      : bridgeConnectionId;
+    if (typeof id === 'string' && id) body.metadata.bridge_connection_id = id;
+    else delete body.metadata.bridge_connection_id;
+    return fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
+  };
 
   // Per-turn stream state (shared with reconnect passes).
   const st = { convId: conversationId || 0, lastSeq: 0, terminal: false };

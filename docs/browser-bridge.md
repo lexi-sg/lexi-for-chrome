@@ -27,7 +27,8 @@ web chat → POST /api/chat (Deep Agents turn, any worker)
    wss /api/extension/bridge/ws ⇄ extension service worker
                                    → ask the user in Chrome (a new site; not in Auto)
                                    → execTool (policy, run scope, denylist)
-                                   → a background tab in the "Lexi" tab group
+                                   → a tab: a spare Lexi tab, the user's idle tab,
+                                     or a new background tab in the "Lexi" group
 ```
 
 ## What the user controls
@@ -69,7 +70,14 @@ web chat → POST /api/chat (Deep Agents turn, any worker)
   refused outright, as are password and payment fields. Stored "always
   allow" grants from earlier versions do not apply to remote sessions.
 - **Visible.** The tab sits in a green "Lexi" tab group with the red acting
-  border. Closing the tab ends the session; the server is told.
+  border (the user's own tab, when Lexi works in it, gets the border but stays
+  where it is). Closing the tab ends the session; the server is told.
+- **Few tabs.** A new session reuses a tab before it opens one: a tab Lexi
+  opened earlier that no session holds now, else the user's active tab when
+  it shows nothing they would miss (see `open`).
+- **Their turn.** On a CAPTCHA or a sign-in, chat can hand the tab to the user
+  (`wait_for_user`): it comes to the front with a banner saying what to do,
+  Lexi does nothing there, and it carries on once they are through.
 
 ## Auth
 
@@ -111,6 +119,17 @@ refuses anything that needs a confirmation.
 | `pong` | — |
 | `command` | `id`, `session`, `op`, `args` |
 
+`connection_id` names this socket. The side panel reads it from the service
+worker (`GET_BRIDGE_STATUS`, field `connectionId`) right before each chat
+POST, and before the re-POST after a busy (409) wait, and sends it as
+`metadata.bridge_connection_id` (a string) on `POST /llm/chat`, so the turn's
+browser commands go to the Chrome the user typed in, not to another profile
+or machine signed in to the same account that connected later. A reconnect
+gets a new id, and the next message carries it. The field is left out when
+the user doesn't let Lexi use this browser or the bridge isn't connected; the
+server then picks one of the user's connections as before. The server should
+treat an id that isn't one of the user's live connections the same way.
+
 `id` is unique per command; `session` is chosen by the server and groups the
 commands on one tab. Lexi chat keeps a tab's `session` for the whole
 conversation, so a later message goes on in the same tab; it ends when chat
@@ -123,7 +142,33 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
   cover it. Asks the user about any of `allowed_hosts` not on their list,
   then opens a background tab at `url` in the "Lexi" tab group, scoped to
   `allowed_hosts`, and waits for it to load. If the session already has a
-  tab, navigates it instead. `result: {url, title}`.
+  tab, navigates it instead. `result: {url, title, reused}`.
+
+  A new session (no tab yet, or its tab is gone) does not always open a tab.
+  After the ask (a no leaves every tab as it was), it takes, in order:
+
+  1. a **spare Lexi tab**: a tab Lexi opened for an earlier session that no
+     live session holds now (that session was closed with `keep_tab`,
+     released after 5 idle minutes, stopped by the user, or ended) and that
+     still exists; the most recently used one, those in the focused window
+     first. It stays in the "Lexi" group. `reused: "lexi_tab"`.
+  2. the **user's active tab** in the last-focused normal window, when it is
+     not in use: a new tab page, `about:blank`, an empty tab, Lexi's own
+     sign-in pages (`/extension/connect` and the rest of `/extension/` on
+     app.getlexi.io / staging.getlexi.io), or the extension's settings page.
+     The list is in one helper, `src/agent/tab-reuse.js`. The tab is treated
+     like an offered tab (`userTab`): not moved into the group, navigated in
+     place, shown with the acting border, and never closed by `close` or the
+     idle sweep. `reused: "blank_tab"`. Chrome shows the extension a new
+     tab's or `about:blank`'s address only with the optional `tabs`
+     permission; without it such a tab counts as in use (Lexi's sign-in pages
+     are seen either way).
+  3. else a new background tab, as above. `reused: null`.
+
+  A tab a live session holds is never taken. `reused` is `null` when the
+  session navigated its own tab, and absent from extensions before 1.4.1, so
+  the server reads a missing `reused` as `null`. Chat can use it to say it
+  went on in the same tab.
 
   With `tab_id` (an integer), the session works in the user's own tab
   instead: the tab the side panel had open when it sent the message, given
@@ -139,8 +184,12 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
 - **`tool`** `args: {name, input}`. Runs one tool on the session's tab.
   `name` is one of `read_page`, `find_text`, `click`, `type_text`,
   `select_option`, `press_key`, `scroll`, `navigate`, `go_back`, `wait_for`,
-  `download`; `input` is that tool's input as defined in `src/agent/tools.js`
-  (`download`'s below). A `navigate` elsewhere, or a tab that a link took
+  `download`, and since 1.4.1 `focus_tab` and `wait_for_user`; `input` is
+  that tool's input as defined in `src/agent/tools.js` (`download`'s,
+  `focus_tab`'s and `wait_for_user`'s below). An extension before 1.4.1
+  answers the last two `bad_request` "Unknown tool: ...": the server falls
+  back to telling the user in chat (`hello`'s `extension_version` says which
+  it is talking to). A `navigate` elsewhere, or a tab that a link took
   elsewhere, asks about the new site first. Nothing else is asked.
   `result` is the tool's result plus `page: {url, title}` (where the tab is
   after the call).
@@ -166,10 +215,36 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
   that fails is `tool_failed`; a `url` (or tab page) that isn't http(s) is
   `bad_request`, asked about nowhere. Needs the `downloads` permission; an
   extension from before it answers `bad_request` "Unknown tool: download".
+- **`focus_tab`** (a `tool`, 1.4.1) `input: {}`. Makes the session's tab the
+  active tab of its window and focuses that window. `result: {page}`.
+- **`wait_for_user`** (a `tool`, 1.4.1) `input: {timeout_ms?, reason?}`.
+  Hands the tab to the user, for a CAPTCHA or a sign-in only they can get
+  past: brings it to the front (as `focus_tab`) and shows a banner on the page,
+  "Lexi is waiting for you" over `reason` (a short instruction such as "solve
+  the CAPTCHA, then press Search"; a default from the page's signal when
+  empty) and "Lexi carries on by itself once you are through." The banner and
+  the acting border never take a click or a key, and Lexi does nothing on the
+  tab meanwhile: any other `tool` call on the session is `tool_failed`.
+  The banner comes back on every page the user reaches while it waits.
+  It ends when the user is through, either
+  - no blocking signal shows (the `read_page` signals `captcha` / `loginWall`
+    with `blocking: true`) AND the page changed since the wait started (it
+    loaded again or moved to another URL, or the challenge that showed at the
+    start went away), `how: "navigated"` or `"cleared"`; or
+  - the user pressed a button or sent a form there and the page's text then
+    changed and held still for a second (a result loaded in place, under a
+    fresh CAPTCHA), `how: "submitted"`;
+
+  or after `timeout_ms` (default 90000, at most 120000), `how: "timeout"`.
+  `result: {done, how, signals, page}`: `done` is false only on the timeout,
+  `signals` what the page shows last. The session's idle clock is kept fresh
+  meanwhile. The user closing the tab is `tab_closed`; the session closed
+  meanwhile is `no_session`. Afterwards the banner goes and the acting border
+  comes back.
 - **`close`** `args: {keep_tab?: boolean}`. Ends the session: clears the scope,
   removes the overlay, detaches the debugger, and closes the tab unless
-  `keep_tab` is true. `result: {closed: true}`, also for a session that is
-  already gone.
+  `keep_tab` is true (a Lexi tab kept is a spare the next session reuses).
+  `result: {closed: true}`, also for a session that is already gone.
 
 A session nobody uses for 5 minutes is released the same way (tab kept), so a
 turn that dies without `close` doesn't leave the tab scoped and bordered.
@@ -189,7 +264,8 @@ turn that dies without `close` doesn't leave the tab scoped and bordered.
 
 ### Timeouts (server side)
 
-`open` 90 s, `tool` 140 s, `close` 10 s. They cover the user deciding: an
+`open` 90 s, `tool` 140 s, `close` 10 s (`wait_for_user` waits at most
+120 s, so it answers inside the `tool` timeout). They cover the user deciding: an
 ask waits up to 45 s, a `tool` may ask twice (the site, then the action), and
 on the extension `wait_for` waits up to 20 s, navigation settles up to 10 s,
 a new tab loads up to 30 s and a `download` waits up to 20 s (two asks and

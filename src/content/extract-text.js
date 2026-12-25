@@ -403,5 +403,7 @@
     extractReadable: extractReadable,
     extractFull: extractFull,
     collapseWhitespace: collapseWhitespace,
+    isPdfDocument: isPdfDocument,
+    embeddedPdfUrl: embeddedPdfUrl,
   };
 })();

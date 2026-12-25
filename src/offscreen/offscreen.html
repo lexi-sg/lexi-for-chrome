@@ -1,0 +1,13 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Lexi PDF reader</title>
+<!-- Offscreen document for the browser agent: reads a PDF tab's text with the
+     vendored pdf.js (a service worker cannot start pdf.js's worker) and runs
+     find_text's matcher over it. No UI, nothing remote. -->
+<script src="../content/find-text.js"></script>
+<script type="module" src="offscreen.js"></script>
+</head>
+<body></body>
+</html>

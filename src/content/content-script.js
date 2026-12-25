@@ -36,6 +36,8 @@
     CS_TEXT_FOUND: 'CS_TEXT_FOUND',
     CS_FIELD_INFO: 'CS_FIELD_INFO',
     CS_FIELD: 'CS_FIELD',
+    CS_WAIT_POLL: 'CS_WAIT_POLL',
+    CS_WAIT_END: 'CS_WAIT_END',
   };
 
   function lexi() {
@@ -84,6 +86,11 @@
         response.truncated = extracted.truncated;
         response.title = extracted.title;
         response.url = extracted.url;
+        // So the SW can tell a PDF tab (Chrome's viewer has no DOM text) or a
+        // page that only frames one, and read it with pdf.js instead.
+        var et = lexi().extractText;
+        response.contentType = String(document.contentType || '');
+        response.embeddedPdf = !!(extracted.text.length < 2000 && et.embeddedPdfUrl && et.embeddedPdfUrl());
       }
       if (mode === 'interactive' || mode === 'both') {
         var index = lexi().domIndex.buildIndex();
@@ -156,7 +163,7 @@
   }
 
   // ---------------------------------------------------------------------
-  // CS_FIELD_INFO{ref?} -> CS_FIELD{found, isSearch, isLink, nothingFocused, name}
+  // CS_FIELD_INFO{ref?} -> CS_FIELD{found, isSearch, isLink, nothingFocused, name, sensitive}
   // ---------------------------------------------------------------------
   function handleFieldInfo(message, sendResponse) {
     try {
@@ -168,6 +175,7 @@
         isLink: !!info.isLink,
         nothingFocused: !!info.nothingFocused,
         name: info.name || '',
+        sensitive: !!info.sensitive,
       });
     } catch (err) {
       sendResponse({ type: MSG.CS_FIELD, found: false, isSearch: false, isLink: false, error: errMessage(err) });
@@ -180,6 +188,101 @@
   function handleOverlay(message, sendResponse) {
     try {
       lexi().overlay.setActing(!!(message && message.show));
+      sendResponse({ ok: true });
+    } catch (err) {
+      sendResponse({ ok: false, error: errMessage(err) });
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // CS_WAIT_POLL{text} -> {signals, url, submitted, changedAfterSubmit}
+  // CS_WAIT_END -> banner off
+  //
+  // The bridge's wait_for_user: the tab is the user's until they get past a
+  // CAPTCHA or a sign-in. Each poll (re)shows the banner (a navigation drops
+  // this script, so the SW asks again on the new page) and reports the
+  // page's blocking signals, plus whether the user pressed a button / sent a
+  // form here and the page's text changed after it (results loading in
+  // place while a fresh CAPTCHA shows). Nothing here acts on the page.
+  // ---------------------------------------------------------------------
+  var waitState = null;
+
+  function pageTextSignature() {
+    var text = '';
+    try {
+      text = (document.body && document.body.innerText) || '';
+    } catch (_e) {
+      text = '';
+    }
+    var h = 5381;
+    for (var i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+    return text.length + ':' + h;
+  }
+
+  // Capture phase: this runs before the page's own handlers, so the text is
+  // read as it was when the user pressed the button.
+  function markSubmitted() {
+    if (!waitState) return;
+    waitState.submitted = true;
+    waitState.submitSignature = pageTextSignature();
+    waitState.lastSignature = waitState.submitSignature;
+    waitState.changedAfterSubmit = false;
+  }
+
+  function onWaitClick(event) {
+    var el = event.target && event.target.closest
+      ? event.target.closest('button, input[type="submit" i], input[type="button" i], input[type="image" i], [role="button"], a[href]')
+      : null;
+    if (el) markSubmitted();
+  }
+
+  function onWaitKey(event) {
+    if (event.key !== 'Enter') return;
+    var t = event.target;
+    if (t && t.tagName && /^(INPUT|SELECT)$/i.test(t.tagName)) markSubmitted();
+  }
+
+  function startWaiting() {
+    waitState = { submitted: false, submitSignature: null, lastSignature: null, changedAfterSubmit: false };
+    document.addEventListener('submit', markSubmitted, true);
+    document.addEventListener('click', onWaitClick, true);
+    document.addEventListener('keydown', onWaitKey, true);
+  }
+
+  function stopWaiting() {
+    waitState = null;
+    document.removeEventListener('submit', markSubmitted, true);
+    document.removeEventListener('click', onWaitClick, true);
+    document.removeEventListener('keydown', onWaitKey, true);
+  }
+
+  function handleWaitPoll(message, sendResponse) {
+    try {
+      if (!waitState) startWaiting();
+      lexi().overlay.setWaiting(String((message && message.text) || 'Lexi will continue on its own when you are done.'));
+      // Changed since the press, and the same as at the last poll: the
+      // result is in (not a "Loading" note on its way to it).
+      if (waitState.submitted && waitState.submitSignature !== null && !waitState.changedAfterSubmit) {
+        var now = pageTextSignature();
+        waitState.changedAfterSubmit = now !== waitState.submitSignature && now === waitState.lastSignature;
+        waitState.lastSignature = now;
+      }
+      sendResponse({
+        ok: true,
+        signals: lexi().domIndex.detectSignals(),
+        url: location.href,
+        submitted: !!waitState.submitted,
+        changedAfterSubmit: !!waitState.changedAfterSubmit,
+      });
+    } catch (err) {
+      sendResponse({ ok: false, error: errMessage(err) });
+    }
+  }
+
+  function handleWaitEnd(message, sendResponse) {
+    try {
+      stopWaiting();
+      lexi().overlay.setWaiting(null);
       sendResponse({ ok: true });
     } catch (err) {
       sendResponse({ ok: false, error: errMessage(err) });
@@ -305,6 +408,19 @@
     return { key: mainKey, modifiers: modifiers };
   }
 
+  // Keys that only move focus, the caret or the page. Mirrors
+  // NAVIGATION_KEYS in src/background/action-executor.js.
+  var NAVIGATION_KEYS = [
+    'tab', 'escape', 'esc', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright',
+    'up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown',
+  ];
+
+  function isNavigationCombo(combo) {
+    var m = combo.modifiers;
+    if (m.ctrl || m.alt || m.meta) return false;
+    return NAVIGATION_KEYS.indexOf(String(combo.key || '').toLowerCase()) !== -1;
+  }
+
   function nativeValueSetterFor(el) {
     var proto =
       el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
@@ -385,9 +501,21 @@
     if (!combo.key) return { ok: false, error: 'no key specified' };
 
     var target = document.activeElement || document.body;
+    var sensitive = false;
     if (ref) {
       var info = lexi().domIndex.resolveRef(ref);
-      if (info && info.found && info.element) target = info.element;
+      if (info && info.found && info.element) {
+        target = info.element;
+        sensitive = !!info.sensitive;
+      }
+    } else {
+      sensitive = lexi().domIndex.focusedSensitive();
+    }
+    // Same rule as the trusted path (action-executor.js execPressKey): in a
+    // password / OTP / CAPTCHA / payment field only keys that move focus or
+    // the caret are allowed; no characters, Enter, Backspace or shortcuts.
+    if (sensitive && !isNavigationCombo(combo)) {
+      return { ok: false, error: 'refusing to type into a password/payment field; call ask_user instead' };
     }
 
     try {
@@ -592,6 +720,12 @@
         return true;
       case MSG.CS_FIELD_INFO:
         handleFieldInfo(message, sendResponse);
+        return true;
+      case MSG.CS_WAIT_POLL:
+        handleWaitPoll(message, sendResponse);
+        return true;
+      case MSG.CS_WAIT_END:
+        handleWaitEnd(message, sendResponse);
         return true;
       default:
         return false;

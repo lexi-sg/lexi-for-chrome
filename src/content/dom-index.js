@@ -12,6 +12,9 @@
 // window.__lexi.domIndex.refFor(el)        -> ref for any element (scroll target)
 // window.__lexi.domIndex.fieldInfo(ref?)   -> {found, isSearch, isLink, nothingFocused}
 // window.__lexi.domIndex.detectSignals()   -> {loginWall, captcha} ({reason, blocking} | null each)
+// window.__lexi.domIndex.captchaElements() -> [{el, kind}] every visible CAPTCHA (frame, widget, code input/image)
+// window.__lexi.domIndex.isSensitive(el)    -> password / OTP / CAPTCHA / payment control?
+// window.__lexi.domIndex.focusedSensitive() -> is keyboard focus in such a field?
 
 (function () {
   if (window.__lexi && window.__lexi.domIndex) {
@@ -154,11 +157,6 @@
     return tag;
   }
 
-  // Words in a field's name/id/placeholder/label that mark it as a one-time
-  // code or CAPTCHA answer — the user types those, never the agent.
-  var CODE_FIELD_TOKENS = ['otp', 'totp', '2fa', 'mfa', 'passcode', 'captcha'];
-  var CODE_FIELD_PAIRS = [['one', 'time'], ['verification', 'code'], ['security', 'code'], ['auth', 'code']];
-
   function hintTokens(el) {
     var raw = [
       el.getAttribute('name'),
@@ -175,26 +173,217 @@
       .filter(Boolean);
   }
 
-  function isCodeField(el) {
-    var tokens = hintTokens(el);
-    if (tokens.some(function (t) { return CODE_FIELD_TOKENS.indexOf(t) !== -1 || t.indexOf('captcha') !== -1; })) {
-      return true;
+  // ---------------------------------------------------------------------
+  // Sensitive fields: passwords, one-time codes, CAPTCHA answers and
+  // payment details. The agent never types, picks, clicks or presses keys in
+  // them; the user does (ask_user). Checked for input, textarea, select and
+  // contenteditable controls from their type, autocomplete and their own
+  // labelling (label[for], a wrapping label, aria-label, aria-labelledby,
+  // placeholder, title, name, id), never from what the field holds.
+  // ---------------------------------------------------------------------
+
+  // One word is enough (exact token).
+  var SENSITIVE_TOKENS = [
+    'password', 'passwd', 'passphrase', 'passcode', 'mpin', 'tpin', 'upipin',
+    'otp', 'totp', '2fa', 'mfa', 'captcha',
+    'cvv', 'cvv2', 'cvc', 'cvc2', 'csc', 'iban',
+    'cardnumber', 'cardno', 'cardnum', 'ccnumber', 'ccnum', 'ccno', 'creditcard', 'debitcard',
+    'ccexp', 'cardexpiry', 'expmonth', 'expyear', 'expdate', 'accountnumber', 'acctnumber', 'accountno',
+  ];
+  // Part of a longer word ("confirmPassword" as one token, "txtCaptcha").
+  var SENSITIVE_SUBSTRINGS = ['password', 'passwd', 'captcha'];
+  // Two words in a row.
+  var SENSITIVE_PAIRS = [
+    ['one', 'time'], ['verification', 'code'], ['security', 'code'], ['auth', 'code'],
+    ['authentication', 'code'], ['access', 'code'], ['card', 'number'], ['card', 'no'], ['card', 'num'],
+    ['cc', 'number'], ['cc', 'num'], ['cc', 'exp'], ['credit', 'card'], ['debit', 'card'], ['card', 'verification'],
+    ['account', 'number'], ['account', 'no'], ['acct', 'number'], ['acct', 'no'], ['upi', 'pin'], ['atm', 'pin'],
+    ['card', 'pin'], ['exp', 'month'], ['exp', 'year'], ['exp', 'date'], ['security', 'pin'],
+  ];
+  // Expiry words count only next to card context (a licence "expiry date"
+  // on a court or government form is not a payment field).
+  var EXPIRY_TOKENS = ['expiry', 'expiration', 'expires', 'exp', 'mm', 'yy', 'mmyy', 'yyyy'];
+  var CARD_CONTEXT_TOKENS = ['card', 'cc', 'credit', 'debit', 'payment', 'billing'];
+  // Cards that are identity or office documents, not payment cards: a
+  // "Ration card number" or "PAN card no" is a plain field.
+  var NON_PAYMENT_CARD = [
+    'ration', 'pan', 'aadhaar', 'aadhar', 'adhaar', 'voter', 'id', 'identity', 'election', 'epic', 'job',
+    'health', 'ayushman', 'smart', 'report', 'score', 'membership', 'library', 'student', 'employee', 'staff',
+    'business', 'visiting', 'kisan', 'labour', 'labor', 'driving', 'sim', 'index', 'green', 'time', 'bar',
+  ];
+
+  function isPaymentCardWord(tokens, i) {
+    return tokens[i] === 'card' && NON_PAYMENT_CARD.indexOf(tokens[i - 1]) === -1;
+  }
+
+  function splitTokens(raw) {
+    return String(raw || '')
+      .replace(/([a-z])([A-Z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean);
+  }
+
+  /** Text of a label without the text of the control inside it (a wrapping
+   * label around a <select> would otherwise carry every option). */
+  function labelTextWithout(label, el) {
+    var text = label.textContent || '';
+    if (el && label.contains(el)) {
+      var inner = el.textContent || '';
+      if (inner) text = text.replace(inner, ' ');
     }
-    return CODE_FIELD_PAIRS.some(function (pair) {
-      var i = tokens.indexOf(pair[0]);
-      return i !== -1 && tokens[i + 1] === pair[1];
+    return text.replace(/\s+/g, ' ').trim();
+  }
+
+  function fieldLabelText(el) {
+    var parts = [
+      el.getAttribute('name'),
+      el.id,
+      el.getAttribute('placeholder'),
+      el.getAttribute('aria-label'),
+      el.getAttribute('title'),
+      el.getAttribute('data-placeholder'),
+    ];
+    var labelledBy = el.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      labelledBy.split(/\s+/).forEach(function (id) {
+        var node = id && document.getElementById(id);
+        if (node && node !== el) parts.push(labelTextWithout(node, el));
+      });
+    }
+    var labels = [];
+    if (el.labels) {
+      for (var i = 0; i < el.labels.length; i++) labels.push(el.labels[i]);
+    }
+    if (el.id) {
+      try {
+        var forLabel = document.querySelector('label[for="' + cssEscape(el.id) + '"]');
+        if (forLabel && labels.indexOf(forLabel) === -1) labels.push(forLabel);
+      } catch (e) { /* odd id */ }
+    }
+    var wrap = typeof el.closest === 'function' ? el.closest('label') : null;
+    if (wrap && labels.indexOf(wrap) === -1) labels.push(wrap);
+    labels.forEach(function (l) { parts.push(labelTextWithout(l, el)); });
+    return parts.filter(Boolean).join(' ');
+  }
+
+  function tokensLookSensitive(tokens) {
+    for (var i = 0; i < tokens.length; i++) {
+      var t = tokens[i];
+      if (SENSITIVE_TOKENS.indexOf(t) !== -1) return true;
+      for (var s = 0; s < SENSITIVE_SUBSTRINGS.length; s++) {
+        if (t.indexOf(SENSITIVE_SUBSTRINGS[s]) !== -1) return true;
+      }
+      // A PIN, but not the Indian postal "PIN code" / "PIN number".
+      if (t === 'pin' && ['code', 'number', 'no'].indexOf(tokens[i + 1]) === -1) return true;
+      var next = tokens[i + 1];
+      if (t === 'card' && !isPaymentCardWord(tokens, i)) continue;
+      for (var p = 0; p < SENSITIVE_PAIRS.length; p++) {
+        if (SENSITIVE_PAIRS[p][0] === t && SENSITIVE_PAIRS[p][1] === next) return true;
+      }
+    }
+    var hasExpiry = tokens.some(function (x) { return EXPIRY_TOKENS.indexOf(x) !== -1 && x !== 'mm' && x !== 'yy'; });
+    var hasCard = tokens.some(function (x, i) {
+      return x === 'card' ? isPaymentCardWord(tokens, i) : CARD_CONTEXT_TOKENS.indexOf(x) !== -1;
     });
+    return hasExpiry && hasCard;
+  }
+
+  function hasSensitiveAutocomplete(el) {
+    var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    if (!ac) return false;
+    return /(^|\s)cc-/.test(ac) || /(^|\s)(one-time-code|current-password|new-password|transaction-currency)(\s|$)/.test(ac);
+  }
+
+  /** A card-number or card-security field in the same form: makes a bare
+   * "Expiry" / "MM" / "YY" control next to it a payment field too. */
+  function formHasCardField(el) {
+    var scope = el.form || (typeof el.closest === 'function' && el.closest('form, fieldset'));
+    if (!scope) return false;
+    var fields = scope.querySelectorAll('input, select, textarea');
+    for (var i = 0; i < fields.length && i < 200; i++) {
+      var f = fields[i];
+      if (f === el) continue;
+      if (/(^|\s)cc-(number|csc)/i.test(f.getAttribute('autocomplete') || '')) return true;
+      var tokens = splitTokens(fieldLabelText(f));
+      for (var j = 0; j < tokens.length; j++) {
+        var t = tokens[j];
+        var n = tokens[j + 1];
+        if (['cardnumber', 'cardno', 'ccnumber', 'cvv', 'cvc'].indexOf(t) !== -1) return true;
+        if (isPaymentCardWord(tokens, j) && (n === 'number' || n === 'no')) return true;
+      }
+    }
+    return false;
+  }
+
+  var NEVER_SENSITIVE_INPUT_TYPES = [
+    'hidden', 'submit', 'button', 'image', 'reset', 'checkbox', 'radio', 'file', 'range', 'color', 'search',
+  ];
+
+  function isEditableControl(el) {
+    var tag = el.tagName.toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+    if (el.isContentEditable) return true;
+    var role = (el.getAttribute('role') || '').toLowerCase();
+    return role === 'textbox' || role === 'spinbutton';
   }
 
   function isSensitive(el) {
-    if (el.tagName.toLowerCase() !== 'input') return false;
-    var type = (el.getAttribute('type') || '').toLowerCase();
-    if (type === 'password') return true;
-    var autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
-    if (/(^|\s)cc-/.test(autocomplete)) return true;
-    if (/(^|\s)one-time-code(\s|$)/.test(autocomplete)) return true;
-    if (['', 'text', 'tel', 'number'].indexOf(type) !== -1 && isCodeField(el)) return true;
-    return false;
+    if (!el || !el.tagName || !isEditableControl(el)) return false;
+    var tag = el.tagName.toLowerCase();
+    if (tag === 'input') {
+      var type = (el.getAttribute('type') || 'text').toLowerCase();
+      if (type === 'password') return true;
+      if (NEVER_SENSITIVE_INPUT_TYPES.indexOf(type) !== -1) return false;
+    }
+    if (hasSensitiveAutocomplete(el)) return true;
+    var tokens = splitTokens(fieldLabelText(el));
+    if (!tokens.length) return false;
+    if (tokensLookSensitive(tokens)) return true;
+    // "Expiry", "MM", "YY" alone: sensitive only beside a card field.
+    var expiryish = tokens.some(function (x) { return EXPIRY_TOKENS.indexOf(x) !== -1; });
+    return expiryish && formHasCardField(el);
+  }
+
+  /** The element that really holds keyboard focus: into open shadow roots
+   * and same-origin frames. A cross-origin frame is returned as the frame. */
+  function deepActiveElement() {
+    var el = document.activeElement;
+    for (var depth = 0; el && depth < 10; depth++) {
+      if (el.shadowRoot && el.shadowRoot.activeElement) {
+        el = el.shadowRoot.activeElement;
+        continue;
+      }
+      var tag = el.tagName ? el.tagName.toLowerCase() : '';
+      if (tag === 'iframe' || tag === 'frame') {
+        var inner = null;
+        try { inner = el.contentDocument && el.contentDocument.activeElement; } catch (e) { inner = null; }
+        if (inner && inner !== el.contentDocument.body) { el = inner; continue; }
+      }
+      break;
+    }
+    return el;
+  }
+
+  /** A focused frame we cannot look into: sensitive when its own name,
+   * title or src says it is a card / payment / password widget (Stripe,
+   * Razorpay and the like put each card field in its own frame). */
+  function isSensitiveFrame(el) {
+    var tag = el && el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag !== 'iframe' && tag !== 'frame') return false;
+    var raw = [el.getAttribute('name'), el.id, el.getAttribute('title'), el.getAttribute('aria-label')].join(' ');
+    var tokens = splitTokens(raw);
+    if (tokensLookSensitive(tokens)) return true;
+    var src = String(el.getAttribute('src') || '').toLowerCase();
+    return /(^|[./])(js\.stripe\.com|checkout\.stripe\.com|api\.razorpay\.com|checkout\.razorpay\.com|paytm|payu|ccavenue|billdesk|braintreegateway|adyen|paypal)/.test(src) ||
+      /card|payment|cvv|password|otp|captcha/.test(src.split('?')[0]);
+  }
+
+  /** Is keyboard focus in a sensitive field right now? */
+  function focusedSensitive() {
+    var el = deepActiveElement();
+    if (!el || el === document.body || el === document.documentElement) return false;
+    return isSensitive(el) || isSensitiveFrame(el);
   }
 
   // A text box whose Enter runs a search (not a form that files, sends or
@@ -268,30 +457,41 @@
     return isVisible(frame);
   }
 
-  function detectCaptcha() {
+  /** Every visible CAPTCHA on the page, in the order detectCaptcha checks
+   *  them: challenge frames, widgets, then code inputs and images. Each is
+   *  {el, kind: 'challenge' | 'code'}. The waiting banner uses the elements
+   *  to keep off them. */
+  function captchaElements() {
+    var out = [];
     var frames = document.querySelectorAll('iframe');
     for (var i = 0; i < frames.length; i++) {
-      if (isCaptchaFrame(frames[i])) return { reason: 'A CAPTCHA challenge is showing.', blocking: true };
+      if (isCaptchaFrame(frames[i])) out.push({ el: frames[i], kind: 'challenge' });
     }
     var widgets = document.querySelectorAll('.g-recaptcha, .h-captcha, .cf-turnstile');
     for (var w = 0; w < widgets.length; w++) {
       if (widgets[w].getAttribute('data-size') === 'invisible') continue;
-      if (isVisible(widgets[w])) return { reason: 'A CAPTCHA challenge is showing.', blocking: true };
+      if (isVisible(widgets[w])) out.push({ el: widgets[w], kind: 'challenge' });
     }
     var inputs = document.querySelectorAll('input');
     for (var k = 0; k < inputs.length; k++) {
       if (isVisible(inputs[k]) && hintTokens(inputs[k]).some(function (t) { return t.indexOf('captcha') !== -1; })) {
-        return { reason: 'The page asks for a CAPTCHA code.', blocking: true };
+        out.push({ el: inputs[k], kind: 'code' });
       }
     }
     var imgs = document.querySelectorAll('img');
     for (var m = 0; m < imgs.length; m++) {
       var hint = (imgs[m].getAttribute('src') || '') + ' ' + (imgs[m].alt || '') + ' ' + (imgs[m].id || '');
-      if (/captcha/i.test(hint) && isVisible(imgs[m])) {
-        return { reason: 'The page asks for a CAPTCHA code.', blocking: true };
-      }
+      if (/captcha/i.test(hint) && isVisible(imgs[m])) out.push({ el: imgs[m], kind: 'code' });
     }
-    return null;
+    return out;
+  }
+
+  function detectCaptcha() {
+    var found = captchaElements()[0];
+    if (!found) return null;
+    return found.kind === 'challenge'
+      ? { reason: 'A CAPTCHA challenge is showing.', blocking: true }
+      : { reason: 'The page asks for a CAPTCHA code.', blocking: true };
   }
 
   function detectSignals() {
@@ -441,6 +641,7 @@
       isLink: isPlainLink(el),
       nothingFocused: nothingFocused,
       name: nothingFocused ? '' : accessibleName(el),
+      sensitive: ref ? isSensitive(el) : focusedSensitive(),
     };
   }
 
@@ -527,5 +728,8 @@
     refFor: refFor,
     fieldInfo: fieldInfo,
     detectSignals: detectSignals,
+    captchaElements: captchaElements,
+    isSensitive: isSensitive,
+    focusedSensitive: focusedSensitive,
   };
 })();

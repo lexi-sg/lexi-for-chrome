@@ -249,6 +249,13 @@ justification fields.
 > the user can always see which tab Lexi is using. Lexi never groups or
 > reads the user's other tabs.
 
+**`offscreen`** (full build only)
+> When Lexi chat, using the user's browser, is asked to read a PDF (a court
+> cause list or judgment open in Chrome's PDF viewer), a hidden extension page
+> extracts its text with the bundled pdf.js, the same reader the side panel
+> uses. The PDF never leaves the browser for this step; nothing is loaded
+> from the network.
+
 **Host permission `https://api.getlexi.io/*`**
 > Sends the signed-in user's page content (and, for Screenshot & ask, a
 > screenshot) plus their Lexi session token to Lexi's own backend, which

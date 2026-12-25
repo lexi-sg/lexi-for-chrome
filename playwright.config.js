@@ -26,10 +26,15 @@ const isAgentTools = !!process.env.LEXI_AGENT_TOOLS;
 // Browser bridge suite (Lexi's server-side chat driving a tab, against a mock
 // backend) — test/bridge.spec.js, opt-in behind LEXI_BRIDGE.
 const isBridge = !!process.env.LEXI_BRIDGE;
+// Side panel answer links (click opens in the current tab or next to it) -
+// test/panel-links.spec.js, opt-in behind LEXI_PANEL_LINKS.
+const isPanelLinks = !!process.env.LEXI_PANEL_LINKS;
 
 module.exports = {
   testDir: './test',
-  testMatch: isBridge
+  testMatch: isPanelLinks
+    ? /panel-links\.spec\.js$/
+    : isBridge
     ? /bridge\.spec\.js$/
     : isAgentTools
     ? /agent-tools\.spec\.js$/

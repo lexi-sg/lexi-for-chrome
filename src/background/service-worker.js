@@ -577,6 +577,14 @@ const bridge = createBridge({
     await detach(tabId).catch(() => {});
     await sendToContentScript(tabId, { type: MSG.CS_OVERLAY, show: false }).catch(() => {});
   },
+  // wait_for_user: the banner on the page, and what the page shows now.
+  waitPoll: (tabId, text) => sendToContentScript(tabId, { type: MSG.CS_WAIT_POLL, text }),
+  // The wait is over and the session goes on: banner off, acting border on
+  // (also on a page the user reached meanwhile).
+  waitEnd: async (tabId) => {
+    await sendToContentScript(tabId, { type: MSG.CS_WAIT_END });
+    await sendToContentScript(tabId, { type: MSG.CS_OVERLAY, show: true });
+  },
   onAuthExpired: async () => {
     await clearAccountKeys();
     broadcast({ type: MSG.AUTH_CHANGED, expired: true });

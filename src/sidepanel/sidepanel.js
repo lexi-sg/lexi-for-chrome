@@ -55,6 +55,7 @@ import {
   updateSelection,
 } from './page-capture.js';
 import { createContextLine, captionFor } from './context-line.js';
+import { installAnswerLinks } from './link-open.js';
 
 // ---------------------------------------------------------------------------
 // DOM handles
@@ -98,6 +99,8 @@ const el = {
 
 // chatLink: the open chat in the Lexi web app ("Open this chat in Lexi").
 const renderer = createRenderer(el.messages, { chatLink: () => chatPageUrl() });
+// Links in answers open in the tab Lexi is attached to, or next to it.
+installAnswerLinks(el.messages, () => currentTab?.id);
 
 // ---------------------------------------------------------------------------
 // Module state
@@ -1237,6 +1240,24 @@ async function browserReady() {
   renderer.appendSystemNote(`This answer can’t use your browser: ${(status && status.error) || 'Could not reach Lexi.'}`);
 }
 
+const BRIDGE_ID_WAIT_MS = 1000;
+
+/** This browser's bridge connection id, read from the service worker right
+ * before a send so a reconnect's new id is the one used. Null when the user
+ * doesn't let Lexi use this browser or it isn't connected: the turn then goes
+ * without one. A socket that just opened gets a moment for its `welcome`. */
+async function bridgeConnectionId() {
+  if (!lexiDrivesBrowser() || !(await browserUseAllowed())) return null;
+  const deadline = Date.now() + BRIDGE_ID_WAIT_MS;
+  for (;;) {
+    const status = await chrome.runtime.sendMessage({ type: MSG.GET_BRIDGE_STATUS }).catch(() => null);
+    if (!status || !status.connected) return null;
+    if (typeof status.connectionId === 'string' && status.connectionId) return status.connectionId;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
 /** A signed-in user's message to Lexi chat, once the browser is ready for it. */
 async function sendToLexiChat(text, opts) {
   // Re-read the active tab before the message is read for it: a tab event
@@ -1984,6 +2005,7 @@ async function runProductChat(userMessage, opts = {}) {
       inlineImages: opts.inlineImages || [],
       sources: [],
       mode: 'chat',
+      bridgeConnectionId,
       signal: chatAbortController.signal,
       onEvent,
     });
