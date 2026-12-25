@@ -74,6 +74,27 @@ const LINK_ANSWER = [
   'Done.',
 ].join('\n');
 
+// A typical "Flag risky terms" answer, in the shapes models write it.
+const RISK_ANSWER = [
+  '#### Risky terms in this lease',
+  '',
+  '1. **Auto-renewal** (HIGH): renews for 12 months unless cancelled 90 days ahead.',
+  '2. **Indemnity (MEDIUM)**: the tenant covers all claims, even the landlord\'s own.',
+  '',
+  '- **HIGH** **Unlimited liability** No cap on damages.',
+  '- **LOW:** Notice by email only.',
+  '',
+  '**HIGH: Arbitration seat** abroad, in Singapore.',
+  '',
+  '### \u{1F534} HIGH: Arbitration',
+  '',
+  '##### Smaller heading',
+  '',
+  '###### Smallest heading',
+  '',
+  'HIGH COURT OF JUDICATURE AT BOMBAY stays a plain line.',
+].join('\n');
+
 const LINK_SOURCES = [{ marker: 'WS1', type: 'ws', title: 'Cause list source', url: SOURCE_URL }];
 
 // ---------------------------------------------------------------------------
@@ -133,6 +154,11 @@ function startMockBackend() {
         }
         writeSse(res, 'block_delta', { seq: 2 + n, block_index: 0, delta: { kind: 'text', text: n === 130 ? ' Finished.' : ' ' } });
       }, 30);
+      return;
+    }
+    if (/RISK_ANSWER/.test(userMessage)) {
+      writeSse(res, 'block_delta', { seq: 2, block_index: 0, delta: { kind: 'text', text: RISK_ANSWER } });
+      done(3);
       return;
     }
     writeSse(res, 'block_delta', { seq: 2, block_index: 0, delta: { kind: 'text', text: LINK_ANSWER } });
@@ -553,6 +579,45 @@ test.describe('side panel answer links (store permissions: host access, no "tabs
     await env.panel.bringToFront();
     await expect(env.answer()).toContainText('Finished.', { timeout: 15_000 });
   });
+
+  // Last: it adds an answer, and the tests above aim at the links one.
+  test('a risk answer shows its severity tags, clean bold titles and h4 to h6 headings', async () => {
+    const panel = env.panel;
+    await panel.locator('#prompt-input').fill('Flag risky terms RISK_ANSWER');
+    await panel.locator('#send-btn').click();
+    const answer = env.answer();
+    await expect(answer.locator('h6')).toHaveText('Smallest heading', { timeout: 20_000 });
+    await expect(answer.locator('h4')).toHaveText('Risky terms in this lease');
+    await expect(answer.locator('h5')).toHaveText('Smaller heading');
+    // No literal markdown left anywhere.
+    expect(await answer.innerText()).not.toMatch(/\*\*|#{2,}/);
+
+    const items = answer.locator('.lexi-risk-item');
+    await expect(items).toHaveCount(5);
+    const tags = await items.locator('.lexi-risk-tag').allTextContents();
+    expect(tags).toEqual(['High', 'Medium', 'High', 'Low', 'High']);
+    await expect(items.nth(0).locator('.lexi-risk-tag')).toBeVisible();
+    await expect(items.nth(0).locator('.lexi-risk-tag')).toHaveCSS('text-transform', 'uppercase');
+    await expect(items.nth(0).locator('strong')).toHaveText('Auto-renewal');
+    await expect(items.nth(0)).toHaveClass(/lexi-risk-high/);
+    await expect(items.nth(1).locator('strong')).toHaveText('Indemnity');
+    await expect(items.nth(1)).toHaveClass(/lexi-risk-med/);
+    await expect(items.nth(2).locator('strong')).toHaveText('Unlimited liability');
+    await expect(items.nth(3)).toContainText('Notice by email only.');
+    await expect(items.nth(4).locator('strong')).toHaveText('Arbitration seat');
+
+    const heading = answer.locator('h3.lexi-risk-heading');
+    await expect(heading.locator('.lexi-risk-tag')).toHaveText('High');
+    await expect(heading).toHaveText('High Arbitration');
+    // A court's name is never a label.
+    await expect(answer.locator('p', { hasText: 'HIGH COURT OF JUDICATURE' })).toHaveCount(1);
+
+    const shots = process.env.LEXI_SHOTS_DIR || '/tmp/t2210/shots';
+    fs.mkdirSync(shots, { recursive: true });
+    await answer.scrollIntoViewIfNeeded();
+    await answer.screenshot({ path: path.join(shots, 'v4-risk.png') });
+  });
+
 });
 
 test.describe('side panel answer links (with the optional "tabs" permission)', () => {

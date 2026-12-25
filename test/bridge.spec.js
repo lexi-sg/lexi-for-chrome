@@ -203,7 +203,17 @@ async function startSiteServer() {
 // ---------------------------------------------------------------------------
 
 function startMockLexi() {
-  const state = { ticketCalls: [], tickets: new Set(), frames: [], closes: [], socket: null, chats: [], cancels: [] };
+  const state = {
+    ticketCalls: [],
+    tickets: new Set(),
+    frames: [],
+    closes: [],
+    socket: null,
+    chats: [],
+    cancels: [],
+    connections: 0,
+    connectionId: null,
+  };
   const sse = (res, event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   const server = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url.startsWith('/api/extension/auth/session')) {
@@ -295,7 +305,10 @@ function startMockLexi() {
         return;
       }
       state.socket = ws;
-      ws.send(JSON.stringify({ type: 'welcome', connection_id: 'conn-1' }));
+      // A new id per connection, like the server: a reconnect gets a new one.
+      state.connections += 1;
+      state.connectionId = `conn-${state.connections}`;
+      ws.send(JSON.stringify({ type: 'welcome', connection_id: state.connectionId }));
       ws.on('message', (data) => {
         const frame = JSON.parse(String(data));
         state.frames.push(frame);
@@ -1264,6 +1277,33 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect(sent.body.user_message).toBe(task);
     expect(sent.body.metadata.page_context.url).toBe(`${SCC}/`);
     await expect(panel.locator('#messages')).toContainText(task);
+    await panel.close();
+    await page.close();
+  });
+
+  test('a message names this browser\'s bridge connection, and a reconnect\'s new one after it', async () => {
+    // Two Chromes signed in to one account: the server routes the turn's
+    // browser commands to the connection the message names.
+    const { page, panel } = await openPanel();
+    await expect.poll(() => mock.state.socket && mock.state.connectionId).toBeTruthy();
+    const first = mock.state.connectionId;
+    let before = mock.state.chats.length;
+    await panel.locator('#prompt-input').fill('What does this page say?');
+    await panel.locator('#send-btn').click();
+    await expect.poll(() => mock.state.chats.length).toBe(before + 1);
+    expect(mock.state.chats[before].body.metadata.bridge_connection_id).toBe(first);
+    await expect(panel.locator('#messages')).toContainText(CHAT_ANSWER, { timeout: 20000 });
+
+    // The server drops the socket; the bridge reconnects with a new id.
+    mock.state.socket.close(1012, 'restart');
+    await expect.poll(() => mock.state.connectionId, { timeout: 30000 }).not.toBe(first);
+    const second = mock.state.connectionId;
+    before = mock.state.chats.length;
+    await panel.locator('#prompt-input').fill('And the next one?');
+    await panel.locator('#send-btn').click();
+    await expect.poll(() => mock.state.chats.length, { timeout: 20000 }).toBe(before + 1);
+    expect(mock.state.chats[before].body.metadata.bridge_connection_id).toBe(second);
+    await expect(panel.locator('#messages')).toContainText(CHAT_ANSWER, { timeout: 20000 });
     await panel.close();
     await page.close();
   });

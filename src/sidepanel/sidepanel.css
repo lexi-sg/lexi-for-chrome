@@ -534,6 +534,16 @@ body {
   color: var(--lexi-text);
 }
 
+/* "####" to "######": a small bold heading, a step under h3. */
+.lexi-msg-assistant h4,
+.lexi-msg-assistant h5,
+.lexi-msg-assistant h6 {
+  font-size: 13.5px;
+  font-weight: 600;
+  margin: 10px 0 4px;
+  color: var(--lexi-text);
+}
+
 .lexi-msg-assistant ul,
 .lexi-msg-assistant ol {
   margin: 0 0 8px;
@@ -1221,30 +1231,44 @@ span.lexi-cite {
   border-left-color: var(--lexi-ok);
 }
 
-.lexi-risk-dot {
-  flex: 0 0 auto;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  margin-top: 5px;
-  background: var(--lexi-muted);
-}
-
-.lexi-risk-high .lexi-risk-dot {
-  background: var(--lexi-risk);
-}
-
-.lexi-risk-med .lexi-risk-dot {
-  background: var(--lexi-warn);
-}
-
-.lexi-risk-low .lexi-risk-dot {
-  background: var(--lexi-ok);
-}
-
 .lexi-risk-body {
   flex: 1 1 auto;
   min-width: 0;
+}
+
+/* The severity tag ("HIGH", "MEDIUM", "LOW") in a flagged term or heading. */
+.lexi-risk-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  margin-right: 2px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 16px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  vertical-align: 1px;
+  color: var(--lexi-muted);
+  background: color-mix(in srgb, var(--lexi-muted) 14%, transparent);
+}
+
+.lexi-risk-tag-high {
+  color: var(--lexi-risk);
+  background: color-mix(in srgb, var(--lexi-risk) 13%, transparent);
+}
+
+.lexi-risk-tag-med {
+  color: color-mix(in srgb, var(--lexi-warn) 70%, var(--lexi-text));
+  background: color-mix(in srgb, var(--lexi-warn) 15%, transparent);
+}
+
+.lexi-risk-tag-low {
+  color: var(--lexi-ok);
+  background: color-mix(in srgb, var(--lexi-ok) 14%, transparent);
+}
+
+.lexi-risk-heading .lexi-risk-tag {
+  vertical-align: 2px;
 }
 
 /* Streaming caret */
@@ -1753,7 +1777,9 @@ span.lexi-cite {
 .lexi-msg-assistant h1,
 .lexi-msg-assistant h2,
 .lexi-msg-assistant h3,
-.lexi-msg-assistant h4 {
+.lexi-msg-assistant h4,
+.lexi-msg-assistant h5,
+.lexi-msg-assistant h6 {
   text-wrap: balance;
 }
 

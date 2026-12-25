@@ -119,6 +119,17 @@ refuses anything that needs a confirmation.
 | `pong` | — |
 | `command` | `id`, `session`, `op`, `args` |
 
+`connection_id` names this socket. The side panel reads it from the service
+worker (`GET_BRIDGE_STATUS`, field `connectionId`) right before each chat
+POST, and before the re-POST after a busy (409) wait, and sends it as
+`metadata.bridge_connection_id` (a string) on `POST /llm/chat`, so the turn's
+browser commands go to the Chrome the user typed in, not to another profile
+or machine signed in to the same account that connected later. A reconnect
+gets a new id, and the next message carries it. The field is left out when
+the user doesn't let Lexi use this browser or the bridge isn't connected; the
+server then picks one of the user's connections as before. The server should
+treat an id that isn't one of the user's live connections the same way.
+
 `id` is unique per command; `session` is chosen by the server and groups the
 commands on one tab. Lexi chat keeps a tab's `session` for the whole
 conversation, so a later message goes on in the same tab; it ends when chat
