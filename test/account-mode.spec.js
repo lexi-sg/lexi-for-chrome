@@ -1696,6 +1696,7 @@ test.describe('context line: what the next message reads', () => {
   test('a blocked site with a known URL offers Allow on this site; access lost mid-turn ends with one card', async () => {
     const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
     await expect(line(panel)).toHaveAttribute('data-state', 'page', { timeout: 15_000 });
+    await expect(lead(panel)).toHaveText('Reading');
     await panel.evaluate(() =>
       globalThis.lexiPanelTest.renderLine({
         state: 'blocked', title: 'Lease', host: 'portal.example.com', favIconUrl: '',
