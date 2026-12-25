@@ -70,6 +70,13 @@ const HISTORY = [
   },
 ];
 
+// A dropped answer: what streamed before the drop, and the rest after reconnect.
+const DROP_HEAD = 'The lease runs for';
+const DROP_TAIL = ' three years and renews automatically.';
+// The earlier turn's answer a 409'd send waits out, and the waiting line.
+const BUSY_TITLE = 'Lexi is still finishing your previous answer.';
+const BUSY_SUB = 'Your message will send as soon as it’s done.';
+
 // The name Lexi gives a new chat, once it has made one.
 const NEW_CHAT_NAME = 'A fresh question about the lease';
 
@@ -109,6 +116,13 @@ function startMockBackend() {
   let sessionDead = false;
   // How often the panel has asked for a new chat's name (see below).
   let newChatLooks = 0;
+  // What GET /llm/chat/{id}/status answers next: 'idle' (JSON), 'resume'
+  // (SSE: snapshot + the rest of a dropped answer), 'done' (JSON: the turn
+  // ended while the client was away, with the saved answer) or 'busy' (SSE:
+  // an earlier turn finishing slowly, then idle).
+  let statusPlan = 'idle';
+  // A BUSY_ONCE / BUSY_HOLD message answers 409 the first time it is sent.
+  const busyServed = new Set();
 
   function writeSse(res, event, data) {
     res.write(`event: ${event}\n`);
@@ -136,7 +150,32 @@ function startMockBackend() {
     }
     const userMessage = parsed.user_message || '';
 
+    if (/BUSY_ONCE|BUSY_HOLD/.test(userMessage) && !busyServed.has(userMessage)) {
+      // The earlier turn still holds the conversation's generation lock.
+      busyServed.add(userMessage);
+      statusPlan = /BUSY_HOLD/.test(userMessage) ? 'hold' : 'busy';
+      res.writeHead(409, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          detail: { code: 'generation_in_progress', message: 'Still answering in this conversation' },
+        }),
+      );
+      return;
+    }
+
     if (/TRIGGER_DEAD/.test(userMessage)) sessionDead = true;
+    if (/TRIGGER_503/.test(userMessage)) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end('{"detail":"Service Unavailable"}');
+      return;
+    }
+    if (/LOST_EARLY/.test(userMessage)) {
+      // The connection dies before stream_start names the conversation.
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(': keep-alive\n\n');
+      setTimeout(() => res.socket && res.socket.destroy(), 200);
+      return;
+    }
     if (/TRIGGER_401|TRIGGER_DEAD/.test(userMessage)) {
       res.writeHead(401, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ detail: 'Invalid or expired token' }));
@@ -172,6 +211,21 @@ function startMockBackend() {
       });
     }
 
+    if (/DROP_MIDWAY|DROP_DONE/.test(userMessage)) {
+      // Part of the answer, then the connection dies (as on ERR_NETWORK_CHANGED).
+      // The server goes on generating; the status endpoint has the rest.
+      writeSse(res, 'block_delta', { seq: 2, block_index: 0, delta: { kind: 'text', text: DROP_HEAD } });
+      statusPlan = /DROP_DONE/.test(userMessage) ? 'done' : 'resume';
+      setTimeout(() => res.socket && res.socket.destroy(), 300);
+      return;
+    }
+
+    if (/STREAM_ERROR/.test(userMessage)) {
+      writeSse(res, 'error', { error: 'Lexi hit an error while answering.' });
+      res.end();
+      return;
+    }
+
     if (/SLOW_STREAM/.test(userMessage)) {
       writeSse(res, 'block_delta', { seq: 2, block_index: 0, delta: { kind: 'text', text: 'The lease runs for' } });
       res.on('close', () => {
@@ -196,7 +250,74 @@ function startMockBackend() {
     else finish();
   }
 
+  function handleStatus(req, res) {
+    calls.push({ url: req.url, method: req.method, headers: req.headers, body: '' });
+    const plan = statusPlan;
+    if (plan === 'hold') {
+      // An earlier answer that keeps going until the client leaves.
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      writeSse(res, 'snapshot', { seq: 1, content: 'Earlier answer', messages: [] });
+      res.on('close', () => {
+        statusPlan = 'idle';
+      });
+      return;
+    }
+    if (plan === 'resume' || plan === 'busy') {
+      statusPlan = 'idle';
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      if (plan === 'resume') {
+        writeSse(res, 'snapshot', {
+          seq: 2,
+          content: DROP_HEAD,
+          blocks: [{ type: 'text', text: DROP_HEAD }],
+          messages: [],
+        });
+        writeSse(res, 'block_delta', { seq: 3, block_index: 0, delta: { kind: 'text', text: DROP_TAIL } });
+        writeSse(res, 'block_stop', { seq: 4, block_index: 0, final: { status: 'done' } });
+        writeSse(res, 'stream_complete', { seq: 5 });
+        res.end();
+        return;
+      }
+      // An earlier answer finishing: slow enough for the waiting line to show.
+      writeSse(res, 'snapshot', { seq: 1, content: 'Earlier answer', messages: [] });
+      setTimeout(() => {
+        writeSse(res, 'stream_complete', { seq: 2 });
+        res.end();
+      }, 1500);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (plan === 'done') {
+      statusPlan = 'idle';
+      res.end(
+        JSON.stringify({
+          status: 'completed',
+          messages: [
+            { is_user_message: true, content: 'DROP_DONE question' },
+            {
+              is_user_message: false,
+              content: DROP_HEAD + DROP_TAIL,
+              content_blocks: [{ type: 'text', text: DROP_HEAD + DROP_TAIL }],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    res.end(JSON.stringify({ status: 'idle', messages: [] }));
+  }
+
   const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && /^\/llm\/chat\/[^/]+\/status/.test(req.url)) {
+      handleStatus(req, res);
+      return;
+    }
+    if (req.method === 'POST' && /^\/llm\/chat\/[^/]+\/cancel/.test(req.url)) {
+      calls.push({ url: req.url, method: req.method, headers: req.headers, body: '' });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"status":"cancelled"}');
+      return;
+    }
     if (req.method === 'GET' && req.url.startsWith('/api/extension/auth/session')) {
       handleSession(req, res);
       return;
@@ -478,7 +599,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await expect(panel.locator('#send-btn')).toBeHidden();
 
     await panel.locator('#chat-stop-btn').click();
-    await expect(panel.locator('#messages .lexi-injection-flag').last()).toHaveText('Stopped.', { timeout: 10_000 });
+    await expect(panel.locator('#messages .lexi-note').last()).toHaveText('Stopped.', { timeout: 10_000 });
     await expect(panel.locator('#chat-stop-btn')).toBeHidden();
     await expect(panel.locator('#send-btn')).toBeVisible();
     await expect(panel.locator('#send-btn')).toBeEnabled();
@@ -695,6 +816,138 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await panel.locator('#new-chat-btn').click();
     await expect(panel.locator('#chat-stop-btn')).toBeHidden({ timeout: 10_000 });
     await expect(panel.locator('#messages .lexi-msg')).toHaveCount(0);
+  });
+
+  test('an answer whose connection drops mid-way reconnects through status and finishes in place', async () => {
+    mockCalls.length = 0;
+    await panel.locator('#prompt-input').fill('DROP_MIDWAY: how long is the lease?');
+    await panel.locator('#send-btn').click();
+
+    const body = panel.locator('.lexi-msg-assistant .lexi-msg-body').last();
+    await expect(body).toHaveText(DROP_HEAD + DROP_TAIL, { timeout: 20_000 });
+    const statusCalls = mockCalls.filter((c) => /^\/llm\/chat\/4242\/status/.test(c.url));
+    expect(statusCalls.length, 'the panel never re-attached through the status endpoint').toBeGreaterThan(0);
+    expect(statusCalls[0].headers.authorization).toBe(`Bearer ${FAKE_TOKEN}`);
+    // No error, no second send, the text not doubled by the snapshot, and Thinking settled.
+    await expect(panel.locator('#messages .lexi-note-card')).toHaveCount(0);
+    await expect(panel.locator('#messages')).not.toContainText('Something went wrong');
+    expect(mockCalls.filter((c) => c.url === '/llm/chat').length).toBe(1);
+    await expect(panel.locator('.lexi-thinking-line').last()).toHaveClass(/lexi-thinking-settled/);
+    await expect(panel.locator('#send-btn')).toBeEnabled();
+  });
+
+  test('a turn that ended while the connection was down shows the saved answer', async () => {
+    await panel.locator('#prompt-input').fill('DROP_DONE: and the renewal?');
+    await panel.locator('#send-btn').click();
+    const body = panel.locator('.lexi-msg-assistant .lexi-msg-body').last();
+    await expect(body).toHaveText(DROP_HEAD + DROP_TAIL, { timeout: 20_000 });
+    await expect(panel.locator('#messages .lexi-note-card')).toHaveCount(0);
+  });
+
+  test('a send that finds the previous answer still running (409) waits for it, then sends', async () => {
+    mockCalls.length = 0;
+    await panel.locator('#prompt-input').fill('BUSY_ONCE: is there a break clause?');
+    await panel.locator('#send-btn').click();
+
+    const wait = panel.locator('#messages .lexi-note-card[data-kind="wait"]');
+    await expect(wait.locator('.lexi-note-title')).toHaveText(BUSY_TITLE, { timeout: 10_000 });
+    await expect(wait.locator('.lexi-note-sub')).toHaveText(BUSY_SUB);
+    await expect(wait.locator('button')).toHaveText('Cancel');
+    const answer = panel.locator('.lexi-msg-assistant').last();
+    await expect(answer.locator('.lexi-msg-body')).toHaveText(ANSWER_TEXT, { timeout: 20_000 });
+    await expect(wait).toHaveCount(0);
+    const sends = mockCalls.filter((c) => c.url === '/llm/chat');
+    expect(sends.length, 'the message was not sent again once Lexi was free').toBe(2);
+    expect(JSON.parse(sends[1].body).user_message).toBe('BUSY_ONCE: is there a break clause?');
+    await expect(panel.locator('#messages')).not.toContainText('HTTP 409');
+    await expect(panel.locator('#messages .lexi-note-card')).toHaveCount(0);
+  });
+
+  test('an offline send keeps the message in the box, says so plainly, and Retry sends it', async () => {
+    const question = 'Who pays for repairs under this lease?';
+    const usersBefore = await panel.locator('.lexi-msg-user').count();
+    await context.setOffline(true);
+    try {
+      await panel.locator('#prompt-input').fill(question);
+      await panel.locator('#send-btn').click();
+      const note = panel.locator('#messages .lexi-note-card').last();
+      await expect(note.locator('.lexi-note-title')).toHaveText('You’re offline, or Lexi can’t be reached.', {
+        timeout: 15_000,
+      });
+      await expect(note.locator('.lexi-note-sub')).toHaveText('Your message is still in the box.');
+      await expect(note).toHaveAttribute('data-kind', 'error');
+      await expect(panel.locator('#prompt-input')).toBeFocused();
+      await expect(panel.locator('#prompt-input')).toHaveValue(question);
+      await expect(note.locator('button.lexi-ask-btn')).toHaveText('Retry');
+    } finally {
+      await context.setOffline(false);
+    }
+
+    mockCalls.length = 0;
+    await panel.locator('#messages .lexi-note-card').last().locator('button').click();
+    await expect(panel.locator('.lexi-msg-assistant .lexi-msg-body').last()).toHaveText(ANSWER_TEXT, {
+      timeout: 15_000,
+    });
+    await expect(panel.locator('#messages .lexi-note-card')).toHaveCount(0);
+    await expect(panel.locator('#prompt-input')).toHaveValue('');
+    expect(JSON.parse(mockCalls.find((c) => c.url === '/llm/chat').body).user_message).toBe(question);
+    // Retry did not post the question a second time in the log.
+    await expect(panel.locator('.lexi-msg-user')).toHaveCount(usersBefore + 1);
+  });
+
+  test('a server error mid-answer settles Thinking, keeps the message, and offers Retry', async () => {
+    await panel.locator('#prompt-input').fill('STREAM_ERROR: summarise the lease.');
+    await panel.locator('#send-btn').click();
+    const note = panel.locator('#messages .lexi-note-card').last();
+    await expect(note.locator('.lexi-note-title')).toHaveText('Something went wrong.', { timeout: 15_000 });
+    await expect(note.locator('.lexi-note-sub')).toHaveText('Try again. (Lexi hit an error while answering)');
+    await expect(note.locator('button')).toHaveText('Retry');
+    // The failed stub had no answer: its Thinking row is gone, not left spinning.
+    await expect(panel.locator('#messages > :nth-last-child(2)')).toHaveClass(/lexi-msg-user/);
+    await expect(panel.locator('#prompt-input')).toHaveValue('STREAM_ERROR: summarise the lease.');
+    await panel.locator('#prompt-input').fill('');
+  });
+
+  test('a new send leaves older note cards without buttons; a 503 says Lexi is busy', async () => {
+    await panel.locator('#prompt-input').fill('TRIGGER_503 please.');
+    await panel.locator('#send-btn').click();
+    const busy = panel.locator('#messages .lexi-note-card').last();
+    await expect(busy.locator('.lexi-note-title')).toHaveText('Lexi is busy right now.', { timeout: 15_000 });
+    await expect(busy).toHaveAttribute('data-kind', 'warn');
+    await expect(busy.locator('.lexi-note-sub')).toHaveText('Try again in a moment.');
+    await expect(busy.locator('button')).toHaveText('Retry');
+    // The earlier STREAM_ERROR card lost its Retry when this turn started.
+    await expect(panel.locator('#messages .lexi-note-card button')).toHaveCount(1);
+    await panel.locator('#prompt-input').fill('');
+  });
+
+  test('Cancel while waiting out the previous answer puts the message back and leaves that answer running', async () => {
+    mockCalls.length = 0;
+    const question = 'BUSY_HOLD: one more thing.';
+    const usersBefore = await panel.locator('.lexi-msg-user').count();
+    await panel.locator('#prompt-input').fill(question);
+    await panel.locator('#send-btn').click();
+    const wait = panel.locator('#messages .lexi-note-card[data-kind="wait"]');
+    await expect(wait.locator('button')).toHaveText('Cancel', { timeout: 10_000 });
+    await wait.locator('button').click();
+    await expect(wait).toHaveCount(0);
+    await expect(panel.locator('#prompt-input')).toHaveValue(question);
+    await expect(panel.locator('.lexi-msg-user')).toHaveCount(usersBefore);
+    await expect(panel.locator('#messages')).not.toContainText('Stopped.');
+    await expect(panel.locator('#send-btn')).toBeEnabled();
+    expect(mockCalls.filter((c) => /\/cancel$/.test(c.url)).length, 'Cancel stopped the earlier answer').toBe(0);
+    await panel.locator('#prompt-input').fill('');
+  });
+
+  test('a connection lost before the answer started offers Retry and Open in Lexi', async () => {
+    await panel.locator('#new-chat-btn').click();
+    await panel.locator('#prompt-input').fill('LOST_EARLY: what is the notice period?');
+    await panel.locator('#send-btn').click();
+    const lost = panel.locator('#messages .lexi-note-card').last();
+    await expect(lost.locator('.lexi-note-title')).toHaveText('Lost the connection while answering.', { timeout: 15_000 });
+    await expect(lost.locator('.lexi-note-sub')).toHaveText('The answer may have finished in Lexi.');
+    await expect(lost.locator('button')).toHaveText(['Retry', 'Open in Lexi']);
+    await panel.locator('#prompt-input').fill('');
   });
 
   test('a chat 401 while the session is still valid keeps the user signed in', async () => {

@@ -47,7 +47,7 @@ export function createRenderer(containerEl) {
    */
   function appendSystemNote(text) {
     const el = document.createElement('div');
-    el.className = 'lexi-msg lexi-injection-flag';
+    el.className = 'lexi-msg lexi-note';
     el.textContent = text;
     containerEl.appendChild(el);
     scrollToBottom();
@@ -159,6 +159,17 @@ export function createRenderer(containerEl) {
       pushDelta(delta) {
         if (finalized || !delta) return;
         raw += delta;
+        scheduleFlush();
+      },
+
+      /**
+       * Replaces the answer text so far (a reconnect's snapshot, or the saved
+       * answer once a dropped stream's turn has ended).
+       * @param {string} text
+       */
+      replaceText(text) {
+        if (finalized || typeof text !== 'string') return;
+        raw = text;
         scheduleFlush();
       },
 
@@ -308,8 +319,7 @@ export function createRenderer(containerEl) {
         if (opts.injectionFlagged) {
           const flag = document.createElement('div');
           flag.className = 'lexi-injection-flag';
-          flag.textContent =
-            '⚠ This page appears to contain a hidden instruction — Lexi ignored it.';
+          flag.textContent = 'This page contains a hidden instruction. Lexi ignored it.';
           root.insertBefore(flag, body);
         }
 
@@ -318,6 +328,9 @@ export function createRenderer(containerEl) {
           statusLine = null;
         }
 
+        // A turn that ended, failed or was stopped is done thinking.
+        if (thinkingLine) thinkingLine.classList.add('lexi-thinking-settled');
+
         // A turn that ended (or was stopped) leaves no tool spinning.
         for (const card of toolCards.values()) {
           if (card.dataset.status === 'running') setToolStatus(card, 'done');
@@ -325,6 +338,24 @@ export function createRenderer(containerEl) {
 
         caret.remove();
         scrollToBottom();
+        return root;
+      },
+
+      /**
+       * After a failed turn: drops the Thinking row when no answer text came,
+       * keeping any tool steps. Returns true when the message is left empty
+       * (nothing worth keeping above the error note).
+       */
+      pruneFailed() {
+        if (!raw.trim() && thinkingLine) {
+          thinkingLine.remove();
+          thinkingLine = null;
+        }
+        return !raw.trim() && !toolSteps && !artifactsWrap && !root.querySelector('.lexi-msg-image');
+      },
+
+      /** The message's root element. */
+      get element() {
         return root;
       },
 
@@ -347,6 +378,7 @@ export function createRenderer(containerEl) {
  *   pushDelta: (delta: string) => void,
  *   addTokensSaved: (count: number) => void,
  *   appendImage: (dataUrl: string) => void,
+ *   replaceText: (text: string) => void,
  *   pushThinking: (delta: string) => void,
  *   settleThinking: () => void,
  *   openTool: (id: string, name: string, status?: string) => void,
@@ -355,6 +387,8 @@ export function createRenderer(containerEl) {
  *   setStatusLine: (message: string) => void,
  *   showBanner: (message: string) => void,
  *   finalize: (opts?: { injectionFlagged?: boolean }) => HTMLElement,
+ *   pruneFailed: () => boolean,
+ *   element: HTMLElement,
  *   text: string,
  * }} AssistantHandle
  */

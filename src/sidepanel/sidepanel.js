@@ -40,7 +40,7 @@ import {
 } from '../prompts/system-prompts.js';
 import { QUICK_ACTIONS, SECONDARY } from '../prompts/quick-action-templates.js';
 import { createRenderer } from './chat-render.js';
-import { streamProductChat, questionCardText } from './product-chat-client.js';
+import { streamProductChat, questionCardText, blocksText } from './product-chat-client.js';
 
 // ---------------------------------------------------------------------------
 // DOM handles
@@ -523,7 +523,7 @@ async function handleRefusedRequest(what) {
 
 function showSessionExpiredBanner() {
   sessionExpired = true;
-  if (el.keyBannerText) el.keyBannerText.textContent = 'Your Lexi session ended — sign in again.';
+  if (el.keyBannerText) el.keyBannerText.textContent = 'Your Lexi session ended. Sign in again.';
   if (el.keyBannerBtn) el.keyBannerBtn.textContent = 'Sign in';
   if (el.keyBanner) el.keyBanner.hidden = false;
   if (el.signinScreen) el.signinScreen.hidden = true;
@@ -1128,7 +1128,7 @@ async function browserReady() {
 /** A signed-in user's message to Lexi chat, once the browser is ready for it. */
 async function sendToLexiChat(text, opts) {
   await browserReady();
-  await runProductChat(text, opts);
+  return runProductChat(text, opts);
 }
 
 /** Offers browser use until the user turns it on or says not now; once on,
@@ -1244,18 +1244,39 @@ async function chatSendTurn(text) {
     restoreDraft(text);
     return;
   }
-  renderer.appendUser(text);
+  const userBubble = renderer.appendUser(text);
   // Account mode -> Lexi chat (/llm/chat), which also drives the browser. BYOK
   // escape hatch -> the local Anthropic see-only tool loop.
   if (settings.authMode === 'account') {
-    await sendToLexiChat(text);
+    await sendLexiChatTurn(text, userBubble);
     return;
   }
   try {
     const pageData = await requestExtractPage(currentTab.id);
     await runChatCompletion(buildContentBlocks(text, pageData), { userVisibleText: text });
   } catch (err) {
-    renderer.appendSystemNote(describeError(err));
+    restoreDraft(text);
+    renderer.appendSystemNote(describeError(err, { draftKept: true }));
+  }
+}
+
+/** One typed message to Lexi chat. A turn that fails (offline, server error,
+ * session ended) puts the message back in the box, and its note offers Retry,
+ * which sends it again from there. */
+async function sendLexiChatTurn(text, userBubble) {
+  const outcome = await sendToLexiChat(text, {
+    draftKept: true,
+    userBubble,
+    beforeRetry: () => {
+      if (el.promptInput.value.trim() === text.trim()) {
+        el.promptInput.value = '';
+        autosizePromptInput();
+      }
+    },
+  });
+  if (outcome === 'failed' || outcome === 'withdrawn') {
+    restoreDraft(text);
+    el.promptInput.focus();
   }
 }
 
@@ -1409,8 +1430,59 @@ function safeParseJson(json) {
   }
 }
 
-function describeError(err) {
+/**
+ * The note card for a failed Lexi chat turn (design spec D2): its kind (the
+ * dot), title, sub line and which actions it offers. `kind: 'other'` means not
+ * a known case.
+ */
+function noteFor(err, { draftKept = false, streamMessage = null } = {}) {
   const name = err?.name || '';
+  const message = String(err?.message || '');
+  if (streamMessage) {
+    return { kind: 'error', dot: 'error', title: 'Something went wrong.', sub: `Try again. (${shortReason(streamMessage)})`, full: streamMessage, retry: true };
+  }
+  if (name === 'GenerationBusyError') {
+    return { kind: 'busy', dot: 'wait', title: 'Lexi is still finishing your previous answer.', sub: 'Try again in a moment.', retry: true };
+  }
+  if (name === 'ConnectionLostError') {
+    return { kind: 'lost', dot: 'error', title: 'Lost the connection while answering.', sub: 'The answer may have finished in Lexi.', retry: true, openInLexi: true };
+  }
+  if (isOfflineError(err)) {
+    return {
+      kind: 'offline',
+      dot: 'error',
+      offline: true,
+      title: 'You’re offline, or Lexi can’t be reached.',
+      sub: draftKept ? 'Your message is still in the box.' : 'Check your connection, then retry.',
+      retry: true,
+    };
+  }
+  const status = typeof err?.status === 'number' ? err.status : null;
+  if (name === 'RateLimitError' || name === 'OverloadedError' || status === 429 || (status && status >= 500)) {
+    return { kind: 'server-busy', dot: 'warn', title: 'Lexi is busy right now.', sub: 'Try again in a moment.', retry: true };
+  }
+  const reason = status ? `HTTP ${status}` : shortReason(message || String(err || ''));
+  return { kind: 'other', dot: 'error', title: 'Something went wrong.', sub: reason ? `Try again. (${reason})` : 'Try again.', full: message, retry: true };
+}
+
+function isOfflineError(err) {
+  const message = String(err?.message || '');
+  if (err?.name === 'TypeError' && /failed to fetch|network|load failed/i.test(message)) return true;
+  return /^failed to fetch$|^network ?error$|ERR_NETWORK|ERR_INTERNET_DISCONNECTED/i.test(message);
+}
+
+/** A raw reason short enough for a note's sub line (the full text goes in its tooltip). */
+function shortReason(text) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim().replace(/[.]$/, '');
+  return clean.length > 80 ? `${clean.slice(0, 79)}…` : clean;
+}
+
+function describeError(err, { draftKept = false } = {}) {
+  const name = err?.name || '';
+  const kept = draftKept ? ' Your message is still in the box.' : '';
+  const message = String(err?.message || '');
+  const known = noteFor(err, { draftKept });
+  if (known.kind !== 'other') return `${known.title} ${known.sub}`;
   if (name === 'AuthError') return 'Your API key was rejected. Check it in Settings.';
   if (name === 'RateLimitError') return 'Rate limited by Anthropic — please wait a moment and try again.';
   if (name === 'OverloadedError') return 'Anthropic is currently overloaded — please try again shortly.';
@@ -1432,7 +1504,10 @@ function describeError(err) {
  * Its `tab_id` lets Lexi chat work in this tab ("click the next page"); the
  * service worker is told first, since it lets chat take only a tab the panel
  * sent. */
+let lastCaptureError = null;
+
 async function capturePageContext() {
+  lastCaptureError = null;
   try {
     const tabId = currentTab.id;
     const page = await requestExtractPage(tabId);
@@ -1443,7 +1518,8 @@ async function capturePageContext() {
       text: sanitize(page.text || ''),
       tab_id: tabId,
     };
-  } catch {
+  } catch (err) {
+    lastCaptureError = err;
     return null;
   }
 }
@@ -1473,13 +1549,20 @@ async function runProductChat(userMessage, opts = {}) {
   el.sendBtn.disabled = true;
   showChatStop(true);
 
+  retireNoteCards();
   const handle = renderer.startAssistant();
   if (opts.previewImage) handle.appendImage(opts.previewImage);
   chatAbortController = new AbortController();
+  // The "still finishing your previous answer" card while a 409'd send waits.
+  let waitCard = null;
+  let withdrawn = false;
 
   // block_index -> {kind, toolId} so a block_stop (which carries only the
   // index + final payload) can settle the right thinking/tool affordance.
   const blockMeta = new Map();
+  // Lexi's own error event for this turn (shown with Retry once the stream ends).
+  let streamError = null;
+  let outcome = 'done';
 
   const onEvent = (evt) => {
     switch (evt.type) {
@@ -1490,8 +1573,16 @@ async function runProductChat(userMessage, opts = {}) {
       case 'text':
         handle.pushDelta(evt.delta);
         break;
-      case 'snapshot':
-        if (evt.content) handle.pushDelta(evt.content);
+      // A reconnect's snapshot carries the whole answer so far, and a turn
+      // that ended while the connection was down carries the saved answer:
+      // both replace what is shown rather than add to it.
+      case 'snapshot': {
+        const sofar = blocksText(evt.blocks) || evt.content;
+        if (sofar) handle.replaceText(sofar);
+        break;
+      }
+      case 'replace_text':
+        if (evt.content) handle.replaceText(evt.content);
         break;
       case 'block_start':
         blockMeta.set(evt.blockIndex, { kind: evt.kind, toolId: evt.toolId });
@@ -1528,12 +1619,44 @@ async function runProductChat(userMessage, opts = {}) {
         break;
       case 'error':
         handle.finalize();
-        renderer.appendSystemNote(evt.message || 'Lexi hit an error.');
+        streamError = evt.message || 'Lexi hit an error.';
+        break;
+      case 'busy_wait':
+        if (evt.waiting && !waitCard) {
+          handle.element.hidden = true;
+          waitCard = appendNoteCard({
+            dot: 'wait',
+            title: 'Lexi is still finishing your previous answer.',
+            sub: 'Your message will send as soon as it’s done.',
+            actions: [
+              {
+                label: 'Cancel',
+                onClick: () => {
+                  // Withdraw this message only; the earlier answer goes on.
+                  withdrawn = true;
+                  chatAbortController?.abort();
+                },
+              },
+            ],
+          });
+          waitCard.dataset.state = 'busy-wait';
+        } else if (!evt.waiting && waitCard) {
+          waitCard.remove();
+          waitCard = null;
+          handle.element.hidden = false;
+        }
         break;
       default:
         break;
     }
   };
+
+  // Stop while waiting out an earlier answer withdraws this message, rather
+  // than stopping the earlier answer on the server.
+  const stopWhileWaiting = () => {
+    if (waitCard) withdrawn = true;
+  };
+  chatAbortController.signal.addEventListener('abort', stopWhileWaiting, { once: true });
 
   try {
     const pageContext = await capturePageContext();
@@ -1552,21 +1675,36 @@ async function runProductChat(userMessage, opts = {}) {
     handle.finalize();
     // A Stop that lands between reads ends the stream quietly rather than
     // with an AbortError; say so either way.
-    if (chatAbortController.signal.aborted) {
+    if (withdrawn) {
+      outcome = withdrawTurn(handle, opts);
+    } else if (chatAbortController.signal.aborted) {
+      outcome = 'stopped';
       cancelProductTurn();
       renderer.appendSystemNote('Stopped.');
+    } else if (streamError) {
+      outcome = 'failed';
+      appendFailureNote(noteFor(null, { streamMessage: streamError }), handle, userMessage, opts);
+    } else if (lastCaptureError && isPermissionError(lastCaptureError)) {
+      appendPagePermissionNote();
     }
   } catch (err) {
     handle.finalize();
-    if (err && err.name === 'AuthError') {
-      handleRefusedRequest('Lexi’s chat service turned this message down.');
+    if (withdrawn) {
+      outcome = withdrawTurn(handle, opts);
     } else if (err && err.name === 'AbortError') {
+      outcome = 'stopped';
       cancelProductTurn();
       renderer.appendSystemNote('Stopped.');
+    } else if (err && err.name === 'AuthError') {
+      outcome = 'failed';
+      if (handle.pruneFailed()) handle.element.remove();
+      handleRefusedRequest('Lexi’s chat service turned this message down.');
     } else {
-      renderer.appendSystemNote(describeError(err));
+      outcome = 'failed';
+      appendFailureNote(noteFor(err, { draftKept: !!opts.draftKept }), handle, userMessage, opts);
     }
   } finally {
+    if (waitCard) waitCard.remove();
     chatRunActive = false;
     chatAbortController = null;
     el.sendBtn.disabled = sessionExpired;
@@ -1574,6 +1712,134 @@ async function runProductChat(userMessage, opts = {}) {
     applyTabSwitchAfterRun();
     refreshChatTitle();
   }
+  return outcome;
+}
+
+/**
+ * A note card (design spec D2): a dot for its kind, a title, a muted sub line
+ * and its buttons (styled as the ask card's). `full` goes in the sub's tooltip
+ * when the sub is a shortened server reason.
+ */
+function appendNoteCard({ dot, title, sub, full, actions = [] }) {
+  const card = document.createElement('div');
+  card.className = 'lexi-msg lexi-note-card';
+  card.dataset.kind = dot;
+  const dotEl = document.createElement('span');
+  dotEl.className = 'lexi-note-dot';
+  dotEl.setAttribute('aria-hidden', 'true');
+  const text = document.createElement('div');
+  text.className = 'lexi-note-text';
+  const titleEl = document.createElement('span');
+  titleEl.className = 'lexi-note-title';
+  titleEl.textContent = title;
+  text.appendChild(titleEl);
+  if (sub) {
+    const subEl = document.createElement('span');
+    subEl.className = 'lexi-note-sub';
+    subEl.textContent = sub;
+    if (full && full !== sub) subEl.title = full;
+    text.appendChild(subEl);
+  }
+  card.append(dotEl, text);
+  if (actions.length) {
+    const row = document.createElement('div');
+    row.className = 'lexi-note-actions';
+    if (actions.length > 1) card.classList.add('lexi-note-stacked');
+    for (const action of actions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lexi-ask-btn';
+      btn.textContent = action.label;
+      btn.addEventListener('click', action.onClick);
+      row.appendChild(btn);
+    }
+    card.appendChild(row);
+  }
+  el.messages.appendChild(card);
+  el.messages.scrollTop = el.messages.scrollHeight;
+  return card;
+}
+
+/** Only the latest failed turn keeps live buttons: older cards keep their text. */
+function retireNoteCards() {
+  for (const row of el.messages.querySelectorAll('.lexi-note-card .lexi-note-actions')) {
+    row.closest('.lexi-note-card')?.classList.remove('lexi-note-stacked');
+    row.remove();
+  }
+}
+
+/** A failed turn: settle the stub, then its note card with Retry (and Open in
+ * Lexi when the connection was lost mid-answer). */
+function appendFailureNote(note, handle, userMessage, opts) {
+  if (handle.pruneFailed()) handle.element.remove();
+  const actions = [];
+  let card = null;
+  if (note.retry) {
+    actions.push({
+      label: 'Retry',
+      onClick: () => {
+        if (chatBusy()) return;
+        card.remove();
+        if (opts.beforeRetry) opts.beforeRetry();
+        oneTurn(async () => {
+          if (!ensureReadyToSend()) return;
+          const outcome = await sendToLexiChat(userMessage, opts);
+          if ((outcome === 'failed' || outcome === 'withdrawn') && opts.draftKept) restoreDraft(userMessage);
+        });
+      },
+    });
+  }
+  if (note.openInLexi) {
+    const link = artifactDeepLink() || channelConfig.connect_origin || '';
+    if (/^https?:\/\//i.test(link)) {
+      actions.push({ label: 'Open in Lexi', onClick: () => chrome.tabs.create({ url: link }) });
+    }
+  }
+  card = appendNoteCard({ dot: note.dot, title: note.title, sub: note.sub, full: note.full, actions });
+  card.dataset.state = note.kind;
+  return card;
+}
+
+/** Cancel on the "still finishing" card: this message was never sent, so it
+ * leaves the log and goes back in the box (sendLexiChatTurn puts it there). */
+function withdrawTurn(handle, opts) {
+  handle.element.remove();
+  if (opts.userBubble && opts.userBubble.parentNode) opts.userBubble.remove();
+  return 'withdrawn';
+}
+
+function isPermissionError(err) {
+  return /cannot access contents of the page|must request permission/i.test(err?.message || '');
+}
+
+/** The turn went without the page because Chrome would not let Lexi read the
+ * tab: offer to allow this site. */
+function appendPagePermissionNote() {
+  let origin = '';
+  try {
+    const u = new URL(currentTab?.url || '');
+    if (/^https?:$/.test(u.protocol)) origin = u.origin;
+  } catch {
+    /* not a web page */
+  }
+  const actions = origin
+    ? [
+        {
+          label: 'Allow on this site',
+          onClick: async () => {
+            const granted = await chrome.permissions.request({ origins: [`${origin}/*`] }).catch(() => false);
+            if (granted) card.remove();
+          },
+        },
+      ]
+    : [];
+  const card = appendNoteCard({
+    dot: 'warn',
+    title: 'Lexi couldn’t read this tab.',
+    sub: 'Your message was sent without the page.',
+    actions,
+  });
+  card.dataset.state = 'page-permission';
 }
 
 /** Tells Lexi to stop the turn. Closing the stream alone leaves the server's
