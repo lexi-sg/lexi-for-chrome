@@ -25,6 +25,7 @@ const { WebSocketServer } = require('ws');
 const selfsigned = require('selfsigned');
 const { pathToFileURL } = require('node:url');
 const { test, expect, chromium } = require('@playwright/test');
+const { makePdf } = require('./make-pdf.js');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 
@@ -118,6 +119,12 @@ const SCC_PAGES = {
 };
 
 const ORDER_PDF_PATH = '/files/order.pdf';
+// A court cause list with a text layer: what read_page must return text for.
+const CAUSE_LIST_PATH = '/files/cause-list.pdf';
+const CAUSE_LIST_PDF = makePdf([
+  ['SUPREME COURT OF INDIA', 'DAILY CAUSE LIST FOR 2 JANUARY 2027', 'COURT NO. 1'],
+  ['Item 7: Civil Appeal 4567/2026 Rao v State of Example', 'For orders on the application for stay'],
+]);
 const MOVED_PDF_PATH = '/files/moved.pdf';
 const REPORT_PATH = '/files/report';
 const REPORT_EXE = 'MZ not really a program';
@@ -151,6 +158,11 @@ async function startSiteServer() {
       return;
     }
     const pathname = new URL(req.url, 'https://x').pathname;
+    if (host !== 'indiankanoon.org' && pathname === CAUSE_LIST_PATH) {
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': CAUSE_LIST_PDF.length });
+      res.end(CAUSE_LIST_PDF);
+      return;
+    }
     if (host === 'app.getlexi.io') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(CONNECT_HTML);
@@ -636,6 +648,29 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     expect(saved.result).toMatchObject({ state: 'complete', url: file, bytes: Buffer.byteLength(ORDER_PDF) });
     expect((await downloads()).length).toBe(before + 1);
     expect(await mock.command('close', 'pdf', {})).toMatchObject({ ok: true });
+  });
+
+  test('read_page on a PDF tab returns the PDF text with page markers; a PDF with no text fails instead of empty success', async () => {
+    const opened = await mock.command('open', 'pdfr', { url: `${SCC}${CAUSE_LIST_PATH}`, allowed_hosts: ['scconline.com'] });
+    expect(opened.ok, JSON.stringify(opened)).toBe(true);
+    const read = await mock.command('tool', 'pdfr', { name: 'read_page', input: { mode: 'text' } });
+    expect(read.ok, JSON.stringify(read)).toBe(true);
+    expect(read.result.pdf).toEqual({ pages: 2, pagesRead: 2 });
+    expect(read.result.truncated).toBe(false);
+    expect(read.result.text).toContain('[Page 1]\nSUPREME COURT OF INDIA');
+    expect(read.result.text).toContain('[Page 2]\nItem 7: Civil Appeal 4567/2026 Rao v State of Example');
+
+    const found = await mock.command('tool', 'pdfr', { name: 'find_text', input: { query: 'application for stay' } });
+    expect(found.ok, JSON.stringify(found)).toBe(true);
+    expect(found.result.results[0]).toMatchObject({ page: '2' });
+
+    // order.pdf is one blank page: nothing to read, said so.
+    const nav = await mock.command('tool', 'pdfr', { name: 'navigate', input: { url: `${SCC}${ORDER_PDF_PATH}` } });
+    expect(nav.ok, JSON.stringify(nav)).toBe(true);
+    const blank = await mock.command('tool', 'pdfr', { name: 'read_page', input: { mode: 'text' } });
+    expect(blank.ok).toBe(false);
+    expect(blank.error).toMatch(/no text layer/);
+    expect(await mock.command('close', 'pdfr', {})).toMatchObject({ ok: true });
   });
 
   test('download refuses an address that is not http(s) without asking', async () => {

@@ -37,7 +37,8 @@
     "alarms",
     "tabGroups",
     "debugger",
-    "downloads"
+    "downloads",
+    "offscreen"
   ],
   "host_permissions": [
     "https://api.getlexi.io/*",

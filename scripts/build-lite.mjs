@@ -78,8 +78,9 @@ delete manifest.optional_host_permissions;
 // tabGroups only labels the browser bridge's tabs, and the bridge is part of
 // Agent Mode. debugger (declared at install in the full build, because Chrome
 // will not take it as optional) exists only for Agent Mode's trusted input.
+// offscreen hosts the browser agent's PDF reader (read_page on a PDF tab).
 manifest.permissions = (manifest.permissions || []).filter(
-  (p) => p !== 'tabGroups' && p !== 'debugger',
+  (p) => p !== 'tabGroups' && p !== 'debugger' && p !== 'offscreen',
 );
 // Prod store build declares BOTH Lexi backend hosts: the runtime channel
 // switch means one published ZIP may talk to EITHER api.getlexi.io (prod) or
