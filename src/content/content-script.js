@@ -60,6 +60,23 @@
       elements: [],
     };
 
+    // The side panel's chat capture: the whole text plus selection/scroll
+    // offsets (or a PDF's bytes). Async: site adapters and PDFs fetch.
+    if (message && message.full) {
+      Promise.resolve()
+        .then(function () { return lexi().extractText.extractFull({ noPdfBytes: !!message.noPdfBytes }); })
+        .then(function (full) {
+          for (var k in full) response[k] = full[k];
+          response.truncated = false;
+          sendResponse(response);
+        })
+        .catch(function (err) {
+          response.error = errMessage(err);
+          sendResponse(response);
+        });
+      return;
+    }
+
     try {
       if (mode === 'text' || mode === 'both') {
         var extracted = lexi().extractText.extractReadable();
@@ -509,6 +526,28 @@
 
     sendResponse({ type: MSG.CS_ACTION_RESULT, ok: !!result.ok, error: result.error || null, result: result.result || null });
   }
+
+  // ---------------------------------------------------------------------
+  // Selection changes -> the side panel (its context line shows "Reading
+  // selection (n words)" before the user sends). Debounced; only the
+  // selection text goes, capped, and only to this extension.
+  // ---------------------------------------------------------------------
+  var selectionTimer = null;
+  var lastSelectionSent = '';
+  document.addEventListener('selectionchange', function () {
+    if (selectionTimer) clearTimeout(selectionTimer);
+    selectionTimer = setTimeout(function () {
+      var sel = '';
+      try {
+        sel = String(window.getSelection() || '').replace(/\s+/g, ' ').trim().slice(0, 20000);
+      } catch (e) { /* ignore */ }
+      if (sel === lastSelectionSent) return;
+      lastSelectionSent = sel;
+      try {
+        chrome.runtime.sendMessage({ type: 'LEXI_CS_SELECTION', selection: sel }).catch(function () {});
+      } catch (e) { /* extension reloaded: nothing to tell */ }
+    }, 400);
+  });
 
   // ---------------------------------------------------------------------
   // Router

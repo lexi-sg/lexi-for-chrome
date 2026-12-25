@@ -57,6 +57,7 @@ self.__lexiCdp = { isAttached, wasEverAttached };
 // ---------------------------------------------------------------------------
 const CONTENT_SCRIPT_FILES = [
   'src/content/extract-text.js',
+  'src/content/site-adapters.js',
   'src/content/dom-index.js',
   'src/content/find-text.js',
   'src/content/overlay.js',
@@ -167,6 +168,20 @@ async function captureScreenshot(input, tabId) {
 async function extractPage(input, tabId) {
   const mode = (input && input.mode) || 'both';
   const result = { mode, truncated: false };
+
+  // The panel's chat capture (page-capture.js): whole text + selection/scroll
+  // offsets, or a PDF's bytes. A content-script error is passed back as
+  // `error`, so the panel can tell "no access" from "this page broke".
+  if (input && input.full) {
+    const page = await sendToContentScript(tabId, {
+      type: MSG.CS_EXTRACT,
+      mode: 'text',
+      full: true,
+      noPdfBytes: !!input.noPdfBytes,
+    });
+    const { type: _csType, ...fields } = page || {};
+    return { ...fields, ...result, mode: 'text', full: true };
+  }
 
   if (mode === 'text' || mode === 'both') {
     const page = await sendToContentScript(tabId, { type: MSG.CS_EXTRACT, mode });
@@ -782,6 +797,8 @@ chrome.runtime.onConnect.addListener((port) => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!sender || sender.id !== chrome.runtime.id) return false;
+  // A tab's selection change is for the side panel (page-capture.js), not us.
+  if (message && message.type === 'LEXI_CS_SELECTION') return false;
   if (message && message.type === MSG.BRIDGE_ASK_ANSWER) {
     // Needs the sender (only the ask page in its own window may answer).
     sendResponse({ ok: answerAsk(message.id, message.answer, sender) });

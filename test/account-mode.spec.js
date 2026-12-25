@@ -27,6 +27,7 @@ const http = require('node:http');
 const { test, expect, chromium } = require('@playwright/test');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
+const { makePdf } = require('./make-pdf.js');
 const FIXTURES_FILE = path.join(__dirname, 'test-fixtures.html');
 
 // Mirrors src/config.js's MSG / STORAGE_KEYS byte-for-byte (plain
@@ -249,7 +250,7 @@ function startMockBackend() {
 // same `<all_urls>` host_permissions promotion so content-script injection
 // works against the loopback fixtures page.
 // ---------------------------------------------------------------------------
-function buildAccountModeExtensionCopy(mockOrigin) {
+function buildAccountModeExtensionCopy(mockOrigin, { strict = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexi-account-mode-ext-'));
   for (const entry of ['manifest.json', 'icons', 'src']) {
     fs.cpSync(path.join(REPO_ROOT, entry), path.join(dir, entry), { recursive: true });
@@ -257,7 +258,13 @@ function buildAccountModeExtensionCopy(mockOrigin) {
 
   const manifestPath = path.join(dir, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  manifest.host_permissions = [...(manifest.host_permissions || []), '<all_urls>', `${mockOrigin}/*`];
+  // strict: the store's permission model (no host access to pages until the
+  // user grants it); only the mock backend is reachable.
+  manifest.host_permissions = [
+    ...(manifest.host_permissions || []),
+    ...(strict ? [] : ['<all_urls>']),
+    `${mockOrigin}/*`,
+  ];
   const csp = manifest.content_security_policy || {};
   if (csp.extension_pages && !csp.extension_pages.includes(mockOrigin)) {
     csp.extension_pages = `${csp.extension_pages} ${mockOrigin}`;
@@ -723,5 +730,287 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
         message: 'composer send button was not disabled after session expiry',
       })
       .toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Page reading (task 2174): what a message carries about the open tab. PDFs
+// with page markers, the selection on a typed question, long-page windowing
+// metadata, "little text", "don't send this page", and, on the store's
+// permission model, a tab Lexi has no access to (flagged, never silent).
+// ---------------------------------------------------------------------------
+
+const CLAUSE_40A =
+  'Clause 40A. Termination for convenience. Either party may terminate this Agreement for convenience on fifteen (15) days written notice to the other party.';
+
+function longMsaHtml() {
+  const para = (n) =>
+    `<p>Clause ${n}. The Supplier shall perform the Services described in Schedule ${n} with reasonable skill and care, ` +
+    `in accordance with Good Industry Practice and the Service Levels, and shall keep records of performance for audit. </p>`;
+  const parts = [];
+  for (let n = 1; n <= 520; n++) {
+    parts.push(para(n));
+    if (n === 260) parts.push(`<p id="c40a">${CLAUSE_40A}</p>`);
+  }
+  return `<!doctype html><title>Master Services Agreement</title><main><h1>Master Services Agreement</h1>${parts.join('')}</main>`;
+}
+
+const NDA_PDF = makePdf([
+  ['MUTUAL NON-DISCLOSURE AGREEMENT', '1. Parties. Acme Pte Ltd and Beta LLP.', '2. Purpose. Evaluating a possible deal.'],
+  ['6. Term. This Agreement lasts three (3) years from the Effective Date.', '7. Return of materials on request.'],
+  ['9. Governing law. The laws of Singapore govern this Agreement.', '10. Signatures.'],
+]);
+
+function startPageFixtures() {
+  const server = http.createServer((req, res) => {
+    const url = req.url || '/';
+    if (url.startsWith('/nda.pdf')) {
+      res.writeHead(200, { 'Content-Type': 'application/pdf' });
+      res.end(NDA_PDF);
+    } else if (url.startsWith('/msa.html')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(longMsaHtml());
+    } else if (url.startsWith('/short.html')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<title>Exhibit B (scan)</title><main><p>Exhibit B. Scanned copy attached.</p><img alt="" src="data:,"></main>');
+    } else if (url.startsWith('/lease.html')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(fs.readFileSync(FIXTURES_FILE));
+    } else {
+      res.writeHead(404);
+      res.end('not found');
+    }
+  });
+  return server;
+}
+
+async function launchPageReading({ strict = false } = {}) {
+  const fixtures = startPageFixtures();
+  await new Promise((resolve) => fixtures.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${fixtures.address().port}`;
+  const mock = startMockBackend();
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const mockOrigin = `http://127.0.0.1:${mock.server.address().port}`;
+  const extDir = buildAccountModeExtensionCopy(mockOrigin, { strict });
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexi-page-reading-'));
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    headless: false,
+    channel: 'chromium',
+    args: [`--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, '--no-first-run'],
+  });
+  let [sw] = context.serviceWorkers();
+  if (!sw) sw = await context.waitForEvent('serviceworker', { timeout: 15000 });
+  const extensionId = new URL(sw.url()).host;
+  await sw.evaluate(
+    async ({ keys, token, account }) => {
+      await chrome.storage.local.set({
+        [keys.AUTH_MODE]: 'account',
+        [keys.EXTENSION_TOKEN]: token,
+        [keys.ACCOUNT_INFO]: account,
+      });
+    },
+    { keys: STORAGE_KEYS, token: FAKE_TOKEN, account: MOCK_ACCOUNT },
+  );
+
+  /** Opens `url` in a tab and a panel pinned to it. */
+  async function openWithPanel(url) {
+    const page = await context.newPage();
+    await page.goto(url, { waitUntil: 'load' }).catch(() => {}); // a PDF viewer may never fire load
+    await expect
+      .poll(() => sw.evaluate((u) => chrome.tabs.query({}).then((t) => t.some((x) => x.status === 'complete')), url))
+      .toBe(true);
+    const tabId = await sw.evaluate(
+      () => new Promise((resolve) => chrome.tabs.query({ active: true, lastFocusedWindow: true }, (t) => resolve(t[0]?.id))),
+    );
+    const panel = await context.newPage();
+    await panel.goto(`chrome-extension://${extensionId}/src/sidepanel/sidepanel.html?testTabId=${tabId}`, { waitUntil: 'load' });
+    await expect(panel.locator('#new-chat-btn')).toBeVisible({ timeout: 10_000 });
+    return { page, panel, tabId };
+  }
+
+  async function send(panel, text) {
+    const before = mock.calls.filter((c) => c.url === '/llm/chat').length;
+    await panel.locator('#prompt-input').fill(text);
+    await panel.locator('#send-btn').click();
+    await expect.poll(() => mock.calls.filter((c) => c.url === '/llm/chat').length, { timeout: 30_000 }).toBe(before + 1);
+    await expect(panel.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
+    const call = mock.calls.filter((c) => c.url === '/llm/chat')[before];
+    return JSON.parse(call.body);
+  }
+
+  async function close() {
+    await context.close();
+    for (const server of [fixtures, mock.server]) await new Promise((resolve) => server.close(resolve));
+    for (const dir of [userDataDir, extDir]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  return { context, sw, origin, openWithPanel, send, close };
+}
+
+test.describe('page reading: what a message carries about the tab', () => {
+  let env;
+  test.beforeAll(async () => {
+    env = await launchPageReading();
+  });
+  test.afterAll(async () => {
+    if (env) await env.close();
+  });
+
+  test('a PDF tab is read with pdf.js, with [Page n] markers Lexi can cite', async () => {
+    const { panel } = await env.openWithPanel(`${env.origin}/nda.pdf`);
+    const body = await env.send(panel, 'How long does clause 6 last?');
+    const ctx = body.metadata.page_context;
+    expect(ctx, JSON.stringify(ctx)).toMatchObject({ readable: true });
+    expect(ctx.kind).toBe('pdf');
+    expect(ctx.pdf_pages).toBe(3);
+    expect(ctx.text).toContain('[Page 1]');
+    expect(ctx.text).toMatch(/\[Page 2\]\n6\. Term\. This Agreement lasts three \(3\) years/);
+    expect(ctx.text).toContain('[Page 3]');
+    expect(ctx.text).toContain('Governing law');
+    expect(ctx.text).toMatch(/^\[Lexi for Chrome: PDF, 3 pages/);
+    const chip = await panel.evaluate(() => globalThis.lexiPageCapture.context());
+    expect(chip.state).toBe('pdf');
+    expect(chip.pages).toBe(3);
+    // A second message reuses the parsed PDF.
+    const again = await env.send(panel, 'And clause 9?');
+    expect(again.metadata.page_context.text).toContain('[Page 3]');
+    await panel.close();
+  });
+
+  test('a typed question carries the page selection, and a long page is windowed around it, with metadata', async () => {
+    const { page, panel } = await env.openWithPanel(`${env.origin}/msa.html`);
+    // Probe first (as the context line does), then select: the selection
+    // reaches the panel's state before anything is sent.
+    await panel.evaluate(() => globalThis.lexiPageCapture.probe());
+    await page.evaluate(() => {
+      const el = document.getElementById('c40a');
+      el.scrollIntoView();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    });
+    await expect
+      .poll(() => panel.evaluate(() => globalThis.lexiPageCapture.context()), { timeout: 10_000 })
+      .toMatchObject({ state: 'selection', selectionWords: CLAUSE_40A.split(/\s+/).length });
+
+    const body = await env.send(panel, 'Explain this clause. Is a 15 day notice period normal?');
+    expect(body.user_message).toContain('The user has selected this text on the page');
+    expect(body.user_message).toContain('fifteen (15) days written notice');
+    expect(body.user_message).toMatch(/Is a 15 day notice period normal\?$/);
+    const ctx = body.metadata.page_context;
+    expect(ctx.selection).toContain('Clause 40A');
+    expect(ctx.truncated).toBe(true);
+    expect(ctx.total_chars).toBeGreaterThan(100000);
+    expect(ctx.percent_read).toBeGreaterThan(0);
+    expect(ctx.percent_read).toBeLessThan(100);
+    expect(ctx.text.length).toBeLessThan(48000);
+    // The middle clause is in the window, the gaps are marked, and Lexi is told.
+    expect(ctx.text).toContain('Clause 40A. Termination for convenience');
+    expect(ctx.text).toMatch(/\[… [\d,]+ characters of the page not shared here \(\d+%\) …\]/);
+    expect(ctx.text).toContain('Clause 1. The Supplier');
+    expect(ctx.text).toMatch(/around the user’s selection/);
+    const state = await panel.evaluate(() => globalThis.lexiPageCapture.last());
+    expect(state).toMatchObject({ ok: true, truncated: true, focus: 'selection' });
+    expect(state.percentRead).toBe(ctx.percent_read);
+    await expect(panel.locator('[data-capture-note="truncated"]')).toContainText(/Long page: Lexi read about \d+% around your selection/);
+
+    // No selection, scrolled to the clause: the window follows the scroll.
+    await page.evaluate(() => {
+      window.getSelection().removeAllRanges();
+      document.getElementById('c40a').scrollIntoView({ block: 'center' });
+    });
+    const scrolled = await env.send(panel, 'What does the clause on screen say?');
+    expect(scrolled.user_message).toBe('What does the clause on screen say?');
+    expect(scrolled.metadata.page_context.text).toContain('Clause 40A. Termination for convenience');
+    expect(scrolled.metadata.page_context.selection).toBeUndefined();
+    await page.close();
+    await panel.close();
+  });
+
+  test('a page with little text says so and points to Screenshot & ask', async () => {
+    const { page, panel } = await env.openWithPanel(`${env.origin}/short.html`);
+    const body = await env.send(panel, 'What does this exhibit say?');
+    const ctx = body.metadata.page_context;
+    expect(ctx.readable).toBe(true);
+    expect(ctx.reason).toBe('little_text');
+    expect(ctx.text).toContain('Screenshot & ask');
+    await expect(panel.locator('[data-capture-note="little_text"]')).toContainText('Screenshot & ask');
+    expect((await panel.evaluate(() => globalThis.lexiPageCapture.context())).state).toBe('thin');
+    await page.close();
+    await panel.close();
+  });
+
+  test('“Don’t send this page” sends nothing of it until the tab navigates', async () => {
+    const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
+    await panel.evaluate(() => globalThis.lexiPageCapture.exclude(true));
+    expect((await panel.evaluate(() => globalThis.lexiPageCapture.context())).state).toBe('off');
+    await page.evaluate(() => {
+      const range = document.createRange();
+      range.selectNodeContents(document.body);
+      window.getSelection().addRange(range);
+    });
+    const body = await env.send(panel, 'Anything risky?');
+    expect(body.metadata.page_context ?? null).toBeNull();
+    expect(body.user_message).toBe('Anything risky?');
+    // Navigating ends the hold.
+    await page.goto(`${env.origin}/short.html`);
+    await expect.poll(() => panel.evaluate(() => globalThis.lexiPageCapture.isExcluded())).toBe(false);
+    const after = await env.send(panel, 'And now?');
+    expect(after.metadata.page_context.readable).toBe(true);
+    await page.close();
+    await panel.close();
+  });
+
+  test('a chrome:// tab is reported as restricted, and the question still goes', async () => {
+    const { page, panel } = await env.openWithPanel('chrome://version');
+    const body = await env.send(panel, 'What is this?');
+    const ctx = body.metadata.page_context;
+    expect(ctx.readable).toBe(false);
+    expect(ctx.reason).toBe('restricted');
+    expect(ctx.text).toContain('NOT shared');
+    await expect(panel.locator('[data-capture-note="restricted"]')).toBeVisible();
+    await page.close();
+    await panel.close();
+  });
+
+  test('“Compare with the other tab” is not offered', async () => {
+    const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
+    await expect(panel.locator('#secondary-actions-menu')).not.toContainText('Compare with the other tab');
+    await panel.locator('#prompt-input').fill('/comp');
+    await expect(panel.locator('#slash-menu')).not.toContainText('compare');
+    await page.close();
+    await panel.close();
+  });
+});
+
+test.describe('page reading on the store permission model (no host access)', () => {
+  let env;
+  test.beforeAll(async () => {
+    env = await launchPageReading({ strict: true });
+  });
+  test.afterAll(async () => {
+    if (env) await env.close();
+  });
+
+  test('a tab without access is flagged no_access, the panel says so with an allow action, and the question still goes', async () => {
+    const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
+    const body = await env.send(panel, 'Who are the parties?');
+    expect(body.user_message).toBe('Who are the parties?');
+    const ctx = body.metadata.page_context;
+    expect(ctx.readable).toBe(false);
+    expect(ctx.reason).toBe('no_access');
+    expect(ctx.text).toMatch(/NOT shared, because the extension does not have access to this site yet/);
+    expect(ctx.tab_id).toBeUndefined();
+    const note = panel.locator('[data-capture-note="no_access"]');
+    await expect(note).toContainText('Lexi can’t read this tab yet');
+    const chip = await panel.evaluate(() => globalThis.lexiPageCapture.context());
+    expect(chip.state).toBe('blocked');
+    expect(chip.canRequestAccess).toBe(true);
+    const state = await panel.evaluate(() => globalThis.lexiPageCapture.last());
+    expect(state.access.origins.length).toBe(1);
+    await page.close();
+    await panel.close();
   });
 });
