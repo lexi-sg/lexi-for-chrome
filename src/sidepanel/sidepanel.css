@@ -545,11 +545,13 @@ body {
 
 .lexi-msg-assistant pre {
   margin: 0 0 8px;
-  padding: 10px;
+  padding: 10px 10px 6px;
   background: var(--lexi-surface);
   border: 1px solid var(--lexi-border);
   border-radius: 8px;
   overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--lexi-border) transparent;
 }
 
 .lexi-msg-assistant pre code {
@@ -573,6 +575,11 @@ body {
   padding: 0 4px;
   border-radius: 4px;
   font-size: 12.5px;
+}
+
+/* Short code (a date, a section number) never breaks mid-way. */
+.lexi-msg-assistant :not(pre) > code.lexi-code-short {
+  white-space: nowrap;
 }
 
 .lexi-hr {
@@ -642,12 +649,24 @@ body {
   font-size: 12px;
   font-weight: 600;
   color: var(--lexi-text);
-  background: var(--lexi-surface);
+  /* On the page colour: the bar above is the table's only surface band. */
+  background: transparent;
 }
 
 .lexi-table th:first-child,
 .lexi-table td:first-child {
   max-width: 40%;
+}
+
+/* Two columns: the first holds short terms ("Effective date"), so it gets
+   room and never breaks inside a word. */
+.lexi-table[data-cols="2"] th:first-child,
+.lexi-table[data-cols="2"] td:first-child {
+  width: 36%;
+  min-width: 11ch;
+  overflow-wrap: normal;
+  word-break: normal;
+  hyphens: none;
 }
 
 .lexi-table tbody tr:last-child td {
@@ -727,6 +746,27 @@ body {
   display: none;
 }
 
+/* A first column that repeats (a party, a category) is a small label; the
+   second cell is the line you scan. */
+.lexi-table-wide[data-head="category"] tbody td:first-child {
+  margin-bottom: 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--lexi-muted);
+}
+
+.lexi-table-wide[data-head="category"] tbody td:nth-child(2):not([data-empty]) {
+  display: block;
+  padding: 0 0 4px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--lexi-text);
+}
+
+.lexi-table-wide[data-head="category"] tbody td:nth-child(2):not([data-empty])::before {
+  content: none;
+}
+
 @container (max-width: 419.98px) {
   .lexi-table[data-cols="3"] thead {
     position: absolute;
@@ -788,6 +828,25 @@ body {
 
   .lexi-table[data-cols="3"] tbody td[data-empty]:not(:first-child) {
     display: none;
+  }
+
+  .lexi-table[data-cols="3"][data-head="category"] tbody td:first-child {
+    margin-bottom: 2px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--lexi-muted);
+  }
+
+  .lexi-table[data-cols="3"][data-head="category"] tbody td:nth-child(2):not([data-empty]) {
+    display: block;
+    padding: 0 0 4px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--lexi-text);
+  }
+
+  .lexi-table[data-cols="3"][data-head="category"] tbody td:nth-child(2):not([data-empty])::before {
+    content: none;
   }
 }
 
@@ -851,7 +910,7 @@ body {
   min-width: 16px;
   height: 16px;
   padding: 0 4px;
-  margin: 0 1px;
+  margin: 0 0 0 2px;
   border-radius: 4px;
   background: var(--lexi-accent-tint);
   color: var(--lexi-chip-text);
@@ -863,6 +922,15 @@ body {
   font-variant-numeric: tabular-nums;
   overflow-wrap: normal;
   transition: background-color 120ms ease, color 120ms ease;
+}
+
+/* A word, its markers and the punctuation after them stay on one line. */
+.lexi-cite-run {
+  white-space: nowrap;
+}
+
+.lexi-msg-assistant .lexi-cite + .lexi-cite {
+  margin-left: 2px;
 }
 
 /* A 24px click target around the 16px marker. */
@@ -1038,6 +1106,26 @@ span.lexi-cite {
   text-decoration: underline;
 }
 
+/* The one closing block of a reopened chat. */
+.lexi-reopen-end {
+  align-self: stretch;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  margin-top: 4px;
+  padding: 10px 4px 0;
+  border-top: 1px solid var(--lexi-border);
+  font-size: 12px;
+  color: var(--lexi-muted);
+}
+
+.lexi-reopen-end .lexi-open-in-lexi {
+  padding: 2px 0;
+  color: var(--lexi-text);
+  font-weight: 600;
+}
+
 /* --------------------------- Focus + motion ------------------------------- */
 .lexi-ghost-btn:focus-visible,
 .lexi-table-more:focus-visible,
@@ -1058,7 +1146,8 @@ span.lexi-cite {
   .lexi-msg,
   .lexi-tool-steps-running .lexi-tool-steps-dot,
   .lexi-artifact-dot,
-  .lexi-note-card[data-kind="wait"] .lexi-note-dot {
+  .lexi-note-card[data-kind="wait"] .lexi-note-dot,
+  .lexi-status-line[data-kind="reconnect"]::before {
     animation: none;
   }
   .lexi-msg-actions {
@@ -1128,6 +1217,12 @@ span.lexi-cite {
   animation: lexi-cursor-fade 1.1s ease-in-out infinite;
 }
 
+/* Never a caret on a line of its own under a card or status line. */
+.lexi-artifact-cards ~ .lexi-caret,
+.lexi-status-line ~ .lexi-caret {
+  display: none;
+}
+
 .lexi-tokens-saved {
   margin-top: 8px;
   padding-top: 8px;
@@ -1136,22 +1231,18 @@ span.lexi-cite {
   color: var(--lexi-muted);
 }
 
-/* The hidden-instruction notice: a plain note with a warn dot. */
-.lexi-injection-flag {
+/* The hidden-instruction notice: a plain note (.lexi-note) with a warn dot. */
+.lexi-note.lexi-injection-flag {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
-  color: var(--lexi-muted);
   margin-bottom: 6px;
+  padding: 0;
 }
 
-.lexi-injection-flag::before {
-  content: "";
+.lexi-injection-flag .lexi-note-dot {
   flex: 0 0 auto;
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
+  margin-top: 0;
   background: var(--lexi-warn);
 }
 
@@ -1816,6 +1907,13 @@ a.lexi-artifact-card:focus-visible {
 
 /* Narrow panel: the out icon alone; the words stay for screen readers. */
 @media (max-width: 380px) {
+  /* The arrow alone has to read as the action. */
+  .lexi-artifact-open svg {
+    width: 14px;
+    height: 14px;
+    color: var(--lexi-muted);
+  }
+
   .lexi-artifact-open-text {
     position: absolute;
     width: 1px;
@@ -1835,6 +1933,24 @@ a.lexi-artifact-card:focus-visible {
   color: var(--lexi-muted);
   margin-top: 6px;
   font-style: italic;
+}
+
+/* Reconnecting is status, not an aside: upright, with the accent pulse dot. */
+.lexi-status-line[data-kind="reconnect"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-style: normal;
+}
+
+.lexi-status-line[data-kind="reconnect"]::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--lexi-accent);
+  animation: lexi-note-pulse 1.2s ease-in-out infinite;
 }
 
 .lexi-context-banner {
@@ -2013,7 +2129,14 @@ a.lexi-artifact-card:focus-visible {
 
 .lexi-note-card[data-kind="wait"] .lexi-note-dot {
   background: var(--lexi-accent);
-  animation: lexi-tool-pulse 1.2s ease-in-out infinite;
+  animation: lexi-note-pulse 1.2s ease-in-out infinite;
+}
+
+/* Note dots never fade far enough to read as a dead grey dot. */
+@keyframes lexi-note-pulse {
+  50% {
+    opacity: 0.45;
+  }
 }
 
 .lexi-note-text {
@@ -2045,6 +2168,17 @@ a.lexi-artifact-card:focus-visible {
 .lexi-note-actions .lexi-ask-btn {
   min-height: 24px;
   transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+/* "Open in Lexi" opens a new tab: label, then the out arrow. */
+.lexi-note-actions .lexi-ask-btn.lexi-ask-out {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.lexi-ask-out svg {
+  flex: 0 0 auto;
 }
 
 /* Two buttons (or a narrow panel): the actions go under the text. */

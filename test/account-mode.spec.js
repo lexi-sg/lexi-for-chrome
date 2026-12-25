@@ -128,6 +128,13 @@ const TABLE_ANSWER = [
   '| Notice period | 30 days |',
 ].join('\n');
 
+// Eight records with a unique first column: collapsed to 4, no category head.
+const TABLE8_ANSWER = [
+  '| Clause | Obligation | Deadline | Condition |',
+  '|---|---|---|---|',
+  ...Array.from({ length: 8 }, (_, i) => `| Clause ${i + 1} | Duty ${i + 1} | Day ${i + 1} | None |`),
+].join('\n');
+
 // A web-search answer: the tool's stop carries the sources, the text cites
 // them out of order and repeats one; "[2020] SGCA 1" is not a source tag.
 const WEB_SOURCES = [
@@ -313,6 +320,8 @@ function startMockBackend() {
           kind: 'text',
           text: /MARKDOWN_SAMPLE/.test(userMessage)
             ? MARKDOWN_ANSWER
+            : /TABLE8_SAMPLE/.test(userMessage)
+              ? TABLE8_ANSWER
             : /TABLE_SAMPLE/.test(userMessage)
               ? TABLE_ANSWER
               : /CITE_SAMPLE/.test(userMessage)
@@ -738,7 +747,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
   }
   const lastClip = (page) => page.evaluate(() => window.__clip[window.__clip.length - 1]);
 
-  test('tables: four columns read as records at 400px, two stay a grid; long tables open on 8 rows; Copy table gives TSV + HTML', async () => {
+  test('tables: four columns read as records at 400px, two stay a grid; long record tables open on 4 rows; Copy table gives TSV + HTML', async () => {
     const size = panel.viewportSize();
     await panel.setViewportSize({ width: 400, height: 900 });
     await stubClipboard(panel);
@@ -773,10 +782,17 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     const r = await narrow.locator('tbody tr').first().locator('td').evaluateAll((ns) => ns.map((n) => n.getBoundingClientRect().y));
     expect(Math.abs(r[0] - r[1])).toBeLessThan(2);
 
-    // 14 rows: 8 shown, then "Show all".
+    // A repeating first column (Customer, Atlassian, Both Parties…) is a
+    // category label, not the record's heading; the 2-column grid has none.
+    await expect(wide).toHaveAttribute('data-head', 'category');
+    await expect(narrow).not.toHaveAttribute('data-head', /.*/);
+    const label = await firstRow.locator('td').first().evaluate((n) => getComputedStyle(n).fontSize);
+    expect(label).toBe('11.5px');
+
+    // 14 records: 4 shown, then "Show all".
     const rows = wide.locator('tbody tr');
-    await expect(rows.nth(7)).toBeVisible();
-    await expect(rows.nth(8)).toBeHidden();
+    await expect(rows.nth(3)).toBeVisible();
+    await expect(rows.nth(4)).toBeHidden();
     const more = wide.locator('.lexi-table-more');
     await expect(more).toHaveText('Show all 14 rows');
 
@@ -796,9 +812,22 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await more.click();
     await expect(rows.nth(13)).toBeVisible();
     await expect(more).toHaveCount(0);
-    await expect(rows.nth(8)).toBeFocused();
+    await expect(rows.nth(4)).toBeFocused();
 
     await panel.setViewportSize(size);
+  });
+
+  test('tables: eight records show 4 and Show all; a unique first column stays the heading', async () => {
+    await panel.locator('#prompt-input').fill('TABLE8_SAMPLE please.');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
+    const table = panel.locator('.lexi-msg-assistant').last().locator('.lexi-table[data-cols="4"]');
+    await expect(table.locator('.lexi-table-count')).toHaveText('Table, 8 rows');
+    await expect(table).not.toHaveAttribute('data-head', /.*/);
+    const rows = table.locator('tbody tr');
+    await expect(rows.nth(3)).toBeVisible();
+    await expect(rows.nth(4)).toBeHidden();
+    await expect(table.locator('.lexi-table-more')).toHaveText('Show all 8 rows');
   });
 
   test('web sources: [WS] markers become numbered links in order, a Sources list follows; rules, bare links and Copy answer work', async () => {
@@ -834,6 +863,14 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     const order = await msg.evaluate((n) => [...n.children].map((c) => c.className));
     expect(order.slice(-3)).toEqual(['lexi-msg-body', 'lexi-sources', 'lexi-msg-actions']);
 
+    // A marker run holds the word before it and the punctuation after it, so
+    // it never breaks across lines; no space is left before the first marker.
+    const runs = body.locator('.lexi-cite-run');
+    await expect(runs).toHaveText(['guidelines123.', 'mind2,']);
+    expect(await runs.first().evaluate((n) => getComputedStyle(n).whiteSpace)).toBe('nowrap');
+    expect(await body.locator('p').first().textContent()).toBe('The Act came out of the Vishaka guidelines123.');
+    expect(await body.locator('p').first().evaluate((n) => /[\u00a0\u2060]/.test(n.textContent))).toBe(false);
+
     // A rule and a bare link (trailing ")." outside it); inline code stays code.
     await expect(body.locator('hr.lexi-hr')).toHaveCount(1);
     const auto = body.locator('a', { hasText: 'indiankanoon.org/doc/1031794' });
@@ -852,6 +889,8 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     expect(clip['text/plain']).toContain('[2020] SGCA 1');
     expect(clip['text/plain']).toContain(`Sources\n1. ${WEB_RESULT_SOURCES[0].title} (${WEB_RESULT_SOURCES[0].url})`);
     expect(clip['text/html']).toContain('guidelines [1][2][3].');
+    expect(clip['text/html']).toContain('in mind [2], as in');
+    expect(clip['text/plain']).toContain('in mind [2], as in');
     expect(clip['text/html']).toContain('<hr>');
     expect(clip['text/html']).toContain(`<li><a href="${WEB_SOURCES[1].url}">`);
     expect(clip['text/html']).not.toContain('class=');
@@ -1017,12 +1056,18 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await expect(messages.locator('.lexi-msg-user')).toHaveText([HISTORY[0].messages[0].text]);
     await expect(messages.locator('.lexi-msg-assistant strong')).toHaveText('Vishaka v. State of Rajasthan');
     await expect(messages).not.toContainText('auto-renewal'); // the earlier log is gone
-    // Its document card, a plain marker (no saved sources), and the way into Lexi.
+    // Its document card, a plain marker (no saved sources) with no per-answer
+    // sources line, and one closing block for the whole chat.
     const reopened = messages.locator('.lexi-msg-assistant').first();
     await expect(reopened.locator('a.lexi-artifact-card .lexi-artifact-title')).toHaveText('Vishaka_Case_Note.docx');
+    await expect(reopened.locator('a.lexi-artifact-card')).toHaveAttribute('data-state', 'ready');
     await expect(reopened.locator('span.lexi-cite')).toHaveText('1');
-    await expect(reopened.locator('.lexi-sources-fallback')).toContainText('Sources for this answer are in Lexi.');
-    const openInLexi = messages.locator(':scope > a.lexi-open-in-lexi');
+    await expect(messages.locator('.lexi-sources-fallback, .lexi-sources')).toHaveCount(0);
+    const end = messages.locator(':scope > .lexi-reopen-end');
+    await expect(end).toHaveCount(1);
+    await expect(messages.locator(':scope > :last-child')).toHaveClass('lexi-reopen-end');
+    await expect(end.locator('.lexi-reopen-text')).toHaveText('Documents and sources for this chat are in Lexi.');
+    const openInLexi = end.locator('a.lexi-open-in-lexi');
     await expect(openInLexi).toHaveText('Open this chat in Lexi');
     await expect(openInLexi).toHaveAttribute('href', `https://app.getlexi.io/chat/${HISTORY[0].id}`);
     await expect(panel.locator('#chat-title')).toHaveText(HISTORY[0].name);
