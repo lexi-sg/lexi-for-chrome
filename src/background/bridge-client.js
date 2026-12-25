@@ -727,7 +727,7 @@ export function createBridge({ execTool, setRunScope, startControl, endControl, 
     }
     lead = lead.charAt(0).toUpperCase() + lead.slice(1);
     if (!/[.!?]$/.test(lead)) lead += '.';
-    return `${lead} Lexi carries on by itself once you are through.`;
+    return `${lead} Lexi will continue on its own when you are done.`;
   }
 
   const blockingOf = (signals) =>

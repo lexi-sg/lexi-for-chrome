@@ -12,6 +12,7 @@
 // window.__lexi.domIndex.refFor(el)        -> ref for any element (scroll target)
 // window.__lexi.domIndex.fieldInfo(ref?)   -> {found, isSearch, isLink, nothingFocused}
 // window.__lexi.domIndex.detectSignals()   -> {loginWall, captcha} ({reason, blocking} | null each)
+// window.__lexi.domIndex.captchaElements() -> [{el, kind}] every visible CAPTCHA (frame, widget, code input/image)
 
 (function () {
   if (window.__lexi && window.__lexi.domIndex) {
@@ -268,30 +269,41 @@
     return isVisible(frame);
   }
 
-  function detectCaptcha() {
+  /** Every visible CAPTCHA on the page, in the order detectCaptcha checks
+   *  them: challenge frames, widgets, then code inputs and images. Each is
+   *  {el, kind: 'challenge' | 'code'}. The waiting banner uses the elements
+   *  to keep off them. */
+  function captchaElements() {
+    var out = [];
     var frames = document.querySelectorAll('iframe');
     for (var i = 0; i < frames.length; i++) {
-      if (isCaptchaFrame(frames[i])) return { reason: 'A CAPTCHA challenge is showing.', blocking: true };
+      if (isCaptchaFrame(frames[i])) out.push({ el: frames[i], kind: 'challenge' });
     }
     var widgets = document.querySelectorAll('.g-recaptcha, .h-captcha, .cf-turnstile');
     for (var w = 0; w < widgets.length; w++) {
       if (widgets[w].getAttribute('data-size') === 'invisible') continue;
-      if (isVisible(widgets[w])) return { reason: 'A CAPTCHA challenge is showing.', blocking: true };
+      if (isVisible(widgets[w])) out.push({ el: widgets[w], kind: 'challenge' });
     }
     var inputs = document.querySelectorAll('input');
     for (var k = 0; k < inputs.length; k++) {
       if (isVisible(inputs[k]) && hintTokens(inputs[k]).some(function (t) { return t.indexOf('captcha') !== -1; })) {
-        return { reason: 'The page asks for a CAPTCHA code.', blocking: true };
+        out.push({ el: inputs[k], kind: 'code' });
       }
     }
     var imgs = document.querySelectorAll('img');
     for (var m = 0; m < imgs.length; m++) {
       var hint = (imgs[m].getAttribute('src') || '') + ' ' + (imgs[m].alt || '') + ' ' + (imgs[m].id || '');
-      if (/captcha/i.test(hint) && isVisible(imgs[m])) {
-        return { reason: 'The page asks for a CAPTCHA code.', blocking: true };
-      }
+      if (/captcha/i.test(hint) && isVisible(imgs[m])) out.push({ el: imgs[m], kind: 'code' });
     }
-    return null;
+    return out;
+  }
+
+  function detectCaptcha() {
+    var found = captchaElements()[0];
+    if (!found) return null;
+    return found.kind === 'challenge'
+      ? { reason: 'A CAPTCHA challenge is showing.', blocking: true }
+      : { reason: 'The page asks for a CAPTCHA code.', blocking: true };
   }
 
   function detectSignals() {
@@ -527,5 +539,6 @@
     refFor: refFor,
     fieldInfo: fieldInfo,
     detectSignals: detectSignals,
+    captchaElements: captchaElements,
   };
 })();

@@ -67,7 +67,7 @@ ${paras.join('\n')}
 </body></html>`;
 }
 
-function captchaHtml(action, buttonType) {
+function captchaHtml(action, buttonType, { top = false } = {}) {
   const img = (n) =>
     `data:image/svg+xml,${encodeURIComponent(
       `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#eee"/><text x="14" y="27" font-size="20" font-family="monospace">x7Kq${n}</text></svg>`,
@@ -75,7 +75,8 @@ function captchaHtml(action, buttonType) {
   const inPlace = `document.getElementById('result').textContent = 'WP 123/2026 is listed on 2 January 2027.';
 document.getElementById('captcha_image').src = ${JSON.stringify(img(2))}; document.getElementById('captcha_code').value = '';`;
   return `<!doctype html><html><head><meta charset="utf-8"><title>Case status</title>
-<style>body{font:15px/1.5 Georgia,serif;margin:0;padding:72px 40px;background:#f7f5ef;color:#222}
+<style>body{font:15px/1.5 Georgia,serif;margin:0;padding:${top ? '8px 16px' : '72px 40px'};background:#f7f5ef;color:#222}
+${top ? 'h1{display:none}form{margin:0 auto}' : ''}
 form{background:#fff;border:1px solid #ddd;padding:20px;max-width:420px}label{display:block;margin:10px 0}
 input{font:inherit;padding:4px 6px}button{font:inherit;padding:6px 16px}</style></head>
 <body><h1>Case status</h1>
@@ -106,6 +107,8 @@ const SCC_PAGES = {
   '/captcha': captchaHtml('/captcha-done', 'submit'),
   // The same, but Search loads the result in place and shows a fresh CAPTCHA.
   '/captcha-ajax': captchaHtml(null, 'button'),
+  // The CAPTCHA right at the top of the page, where the waiting card sits.
+  '/captcha-top': captchaHtml('/captcha-done', 'submit', { top: true }),
   '/captcha-done': `<!doctype html><html><head><meta charset="utf-8"><title>Case status: result</title></head>
 <body><h1>Case status</h1><p>WP 123/2026 is listed on 2 January 2027.</p></body></html>`,
   '/thanks': `<!doctype html><html><head><meta charset="utf-8"><title>Thanks</title></head>
@@ -1037,7 +1040,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     const page = await pageForTab(tab);
     const card = page.locator('#lexi-overlay-host .lexi-wait-card');
     await expect(card).toBeVisible();
-    await expect(card).toHaveText(/Lexi is waiting for you\s*Solve the CAPTCHA, then press Search\. Lexi carries on by itself once you are through\./);
+    await expect(card).toHaveText(/Lexi is waiting for you\s*Solve the CAPTCHA, then press Search\.\s*Lexi will continue on its own when you are done\./);
     await expect(page.locator('#lexi-overlay-host .lexi-acting-pill')).toBeHidden(); // not "Lexi is acting" now
 
     // Lexi does nothing on the tab meanwhile.
@@ -1065,6 +1068,102 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     const after = await mock.command('tool', 'w1', { name: 'read_page', input: { mode: 'text' } });
     expect(after.result.text).toContain('listed on 2 January 2027');
     await other.close();
+  });
+
+  // The waiting card keeps out of the user's way (design review, 1.4.1).
+  const LONG_REASON =
+    'Type the characters shown in the picture into the box under it, then press Search to load the case status. ' +
+    'If the picture is hard to read, refresh it first and try the new one.';
+  /** The card, the CAPTCHA image and its input, as viewport rects. */
+  const waitGeometry = (page) =>
+    page.evaluate(() => {
+      const root = document.getElementById('lexi-overlay-host').shadowRoot;
+      const card = root.querySelector('.lexi-wait-card');
+      const text = root.querySelector('.lexi-wait-text');
+      const more = root.querySelector('.lexi-wait-more');
+      const r = (el) => {
+        const b = el.getBoundingClientRect();
+        return { left: b.left, right: b.right, top: b.top, bottom: b.bottom };
+      };
+      return {
+        card: r(card),
+        captcha: [r(document.getElementById('captcha_image')), r(document.getElementById('captcha_code'))],
+        docked: card.classList.contains('lexi-wait-docked'),
+        faded: card.classList.contains('lexi-wait-faded'),
+        opacity: Number(getComputedStyle(card).opacity),
+        bottomGap: window.innerHeight - card.getBoundingClientRect().bottom,
+        textLines: Math.round(text.clientHeight / parseFloat(getComputedStyle(text).lineHeight)),
+        clamped: text.scrollHeight > text.clientHeight + 1,
+        moreShown: getComputedStyle(more).display !== 'none' && more.textContent.length > 0,
+        font: getComputedStyle(card).fontFamily,
+      };
+    });
+  const overlapsAny = (a, list) => list.some((b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top);
+
+  test('the waiting card docks at the bottom when the CAPTCHA is at the top', async () => {
+    await mock.command('tool', 'w1', { name: 'navigate', input: { url: `${SCC}/captcha-top` } });
+    const [tab] = await lexiTabIds();
+    const page = await pageForTab(tab);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const waiting = mock.command('tool', 'w1', { name: 'wait_for_user', input: { timeout_ms: 60000, reason: 'solve the CAPTCHA, then press Search' } });
+    await expect(page.locator('#lexi-overlay-host .lexi-wait-card')).toBeVisible();
+    await expect.poll(async () => (await waitGeometry(page)).docked).toBe(true);
+    const g = await waitGeometry(page);
+    expect(Math.round(g.bottomGap)).toBe(16);
+    expect(overlapsAny(g.card, g.captcha)).toBe(false);
+    expect(g.font).toMatch(/^-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter/);
+    fs.mkdirSync('/tmp/t2210/shots', { recursive: true });
+    await page.screenshot({ path: '/tmp/t2210/shots/v2-wait-docked-1440.png' });
+    await page.locator('#captcha_code').fill('x7Kq1');
+    await page.getByRole('button', { name: 'Search' }).click();
+    expect((await waiting).result).toMatchObject({ done: true, how: 'navigated' });
+    await page.setViewportSize({ width: 1280, height: 800 });
+  });
+
+  test('the waiting card fades under the pointer, clamps a long reason to 2 lines and stays off the CAPTCHA at 390', async () => {
+    await mock.command('tool', 'w1', { name: 'navigate', input: { url: `${SCC}/captcha` } });
+    const [tab] = await lexiTabIds();
+    const page = await pageForTab(tab);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.mouse.move(1300, 800);
+    const waiting = mock.command('tool', 'w1', { name: 'wait_for_user', input: { timeout_ms: 60000, reason: LONG_REASON } });
+    const card = page.locator('#lexi-overlay-host .lexi-wait-card');
+    await expect(card).toBeVisible();
+    let g = await waitGeometry(page);
+    expect(g.docked).toBe(false);
+    expect(Math.round(g.card.top)).toBe(12);
+    expect(g.card.right - g.card.left).toBeLessThanOrEqual(520);
+    expect(g.textLines).toBe(2);
+    expect(g.clamped).toBe(true);
+    expect(g.moreShown).toBe(true);
+    expect(g.opacity).toBe(1);
+    await page.screenshot({ path: '/tmp/t2210/shots/v2-wait-1440.png' });
+
+    // Pointer over the card (or within 8px of it): it fades to .12.
+    await page.mouse.move((g.card.left + g.card.right) / 2, (g.card.top + g.card.bottom) / 2, { steps: 4 });
+    await expect.poll(async () => (await waitGeometry(page)).opacity).toBeCloseTo(0.12, 2);
+    await page.screenshot({ path: '/tmp/t2210/shots/v2-wait-hover-1440.png' });
+    await page.mouse.move(g.card.right + 6, g.card.bottom + 6);
+    await expect.poll(async () => (await waitGeometry(page)).faded).toBe(true);
+    await page.mouse.move(g.card.right + 40, g.card.bottom + 120, { steps: 4 });
+    await expect.poll(async () => (await waitGeometry(page)).opacity).toBe(1);
+
+    // Phone width: smaller type, the fixed sentence left out, reason still 2 lines,
+    // and never on the CAPTCHA.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect.poll(async () => (await waitGeometry(page)).moreShown).toBe(false);
+    g = await waitGeometry(page);
+    expect(g.textLines).toBe(2);
+    expect(g.clamped).toBe(true);
+    expect(g.card.right - g.card.left).toBeLessThanOrEqual(390 - 24);
+    expect(overlapsAny(g.card, g.captcha)).toBe(false);
+    await page.screenshot({ path: '/tmp/t2210/shots/v2-wait-390-3line.png' });
+
+    await page.locator('#captcha_code').fill('x7Kq1');
+    await page.getByRole('button', { name: 'Search' }).click();
+    expect((await waiting).result).toMatchObject({ done: true, how: 'navigated' });
+    await expect(card).toBeHidden();
+    await page.setViewportSize({ width: 1280, height: 800 });
   });
 
   test('wait_for_user also ends when the result loads in place under a fresh CAPTCHA, and times out when nobody comes', async () => {

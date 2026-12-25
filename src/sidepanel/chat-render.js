@@ -1551,6 +1551,56 @@ function linkDestination(dest) {
   return /^https?:\/\/[^\s]+$/i.test(url) ? url : null;
 }
 
+// A page address shown as a link: "host/path", "www." and the scheme left
+// out, cut at a path segment with "…" past LINK_LABEL_MAX characters.
+const LINK_LABEL_MAX = 40;
+
+/** The short text for a link to `url`: "delhihighcourt.nic.in/web/cause-lists/…".
+ *  The query and fragment are left out (the full address is the title). */
+export function shortUrlLabel(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return url;
+  }
+  const host = u.hostname.replace(/^www\./i, '');
+  const segs = u.pathname.split('/').filter(Boolean).map((seg) => {
+    try {
+      return decodeURIComponent(seg);
+    } catch {
+      return seg;
+    }
+  });
+  const full = segs.length ? `${host}/${segs.join('/')}` : host;
+  if (full.length <= LINK_LABEL_MAX) return full;
+  while (segs.length) {
+    segs.pop();
+    const label = `${host}/${segs.length ? `${segs.join('/')}/` : ''}…`;
+    if (label.length <= LINK_LABEL_MAX) return label;
+  }
+  return `${host.slice(0, LINK_LABEL_MAX - 1)}…`;
+}
+
+/** An http(s) address with a dotted host, as a link with its short label;
+ *  null for anything else (javascript:, a bare word, "http://localhost"). */
+function urlLink(url) {
+  if (!/^https?:\/\/[^/?#\s]+\.[^/?#\s]/i.test(url)) return null;
+  const a = document.createElement('a');
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.title = url;
+  a.textContent = shortUrlLabel(url);
+  return a;
+}
+
+/** A code span that is nothing but one http(s) address: the address. */
+function codeSpanUrl(content) {
+  const t = String(content).trim();
+  return /^https?:\/\/[^\s<>"'\x60]+$/i.test(t) ? t : null;
+}
+
 /** A numbered source marker: a link to the source, or a plain marker. */
 function renderCite(entry, pinpoint) {
   const src = entry.src;
@@ -1578,6 +1628,14 @@ function renderCite(entry, pinpoint) {
  */
 function appendInline(el, text) {
   const parts = String(text ?? '').split(INLINE_RE);
+  // "( https://x )": the spaces just inside the brackets around a link go.
+  for (let i = 1; i < parts.length; i += 2) {
+    const tok = parts[i];
+    const isUrl = IS_URL.test(tok) || (IS_CODE.test(tok) && codeSpanUrl(tok.slice(1, -1)));
+    if (!isUrl) continue;
+    if (/[(\[]\s+$/.test(parts[i - 1] || '')) parts[i - 1] = parts[i - 1].replace(/\s+$/, '');
+    if (/^\s+[)\]]/.test(parts[i + 1] || '')) parts[i + 1] = parts[i + 1].replace(/^\s+/, '');
+  }
   parts.forEach((part, index) => {
     if (!part) return;
     // split() puts the matched tokens at odd indexes, plain text between.
@@ -1594,6 +1652,16 @@ function appendInline(el, text) {
     }
 
     if (IS_CODE.test(part)) {
+      // `https://...` on its own: the model wrote a page address as code. It
+      // is a link like any other (link-open.js opens it).
+      const codeUrl = codeSpanUrl(part.slice(1, -1));
+      const [url, rest] = codeUrl ? trimUrl(codeUrl) : [null, ''];
+      const a = url ? urlLink(url) : null;
+      if (a) {
+        el.appendChild(a);
+        if (rest) el.appendChild(document.createTextNode(rest));
+        return;
+      }
       const code = document.createElement('code');
       code.textContent = part.slice(1, -1);
       // Short code (a date, a section number) stays on one line.
@@ -1635,13 +1703,8 @@ function appendInline(el, text) {
 
     if (IS_URL.test(part)) {
       const [url, rest] = trimUrl(part);
-      if (/^https?:\/\/[^/?#\s]+\.[^/?#\s]/i.test(url)) {
-        const a = document.createElement('a');
-        a.href = url;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        a.title = url;
-        a.textContent = url.replace(/^https?:\/\//i, '').replace(/\/$/, '');
+      const a = urlLink(url);
+      if (a) {
         el.appendChild(a);
       } else {
         el.appendChild(document.createTextNode(url));

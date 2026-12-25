@@ -253,7 +253,7 @@
   function handleWaitPoll(message, sendResponse) {
     try {
       if (!waitState) startWaiting();
-      lexi().overlay.setWaiting(String((message && message.text) || 'Lexi carries on by itself.'));
+      lexi().overlay.setWaiting(String((message && message.text) || 'Lexi will continue on its own when you are done.'));
       // Changed since the press, and the same as at the last poll: the
       // result is in (not a "Loading" note on its way to it).
       if (waitState.submitted && waitState.submitSignature !== null && !waitState.changedAfterSubmit) {

@@ -51,6 +51,11 @@ const PLAIN_URL = `${PLAIN}/plain?a=1&b=2`;
 const BARE_URL = `${SITE}/bare?q=1&r=2`;
 const ANGLE_URL = `${SITE}/angle?x=1`;
 const SOURCE_URL = `${SITE}/source/act-2013`;
+// The model wrote the page address as inline code (Delhi HC answer).
+const CODE_URL = `${SITE}/web/cause-lists/cause-list?d=25`;
+const CODE_LABEL = 'links.test/web/cause-lists/cause-list';
+const LONG_URL = `${SITE}/web/cause-lists/daily-supplementary/court-no-12`;
+const LONG_LABEL = 'links.test/web/cause-lists/…';
 const CONNECT_PAGE = 'https://app.getlexi.io/extension/connect?state=test';
 
 const LINK_ANSWER = [
@@ -62,6 +67,9 @@ const LINK_ANSWER = [
   `- Bare: ${BARE_URL}`,
   `- [Angle form](<${ANGLE_URL}>)`,
   `- [x](javascript:alert(1))`,
+  `- Opened the page (\`${CODE_URL}\`) in this tab.`,
+  `- Spaced ( ${LONG_URL} ) here.`,
+  '- Command `npm test` and `javascript:alert(2)` stay code.',
   '',
   'Done.',
 ].join('\n');
@@ -374,7 +382,8 @@ test.describe('side panel answer links (store permissions: host access, no "tabs
     await expect(env.answerLink(BHC_LABEL)).toHaveAttribute('rel', 'noopener noreferrer');
     await expect(env.answerLink(APOS_LABEL)).toHaveAttribute('href', APOS_URL);
     await expect(env.answerLink('Plain http list')).toHaveAttribute('href', PLAIN_URL);
-    await expect(env.answerLink('links.test/bare?q=1&r=2')).toHaveAttribute('href', BARE_URL);
+    await expect(env.answerLink('links.test/bare')).toHaveAttribute('href', BARE_URL);
+    await expect(env.answerLink('links.test/bare')).toHaveAttribute('title', BARE_URL);
     await expect(env.answerLink('Angle form')).toHaveAttribute('href', ANGLE_URL);
     await expect(env.answer().locator('a[href^="javascript"]')).toHaveCount(0);
     const jsItem = env.answer().locator('li', { hasText: /^x\)?$/ });
@@ -422,9 +431,41 @@ test.describe('side panel answer links (store permissions: host access, no "tabs
 
   test('a bare URL and an <url> link open', async () => {
     await env.resetTabs(`${SITE}/current`);
-    await expectOpensNewTab(env, () => env.answerLink('links.test/bare?q=1&r=2').click(), BARE_URL, { active: true });
+    await expectOpensNewTab(env, () => env.answerLink('links.test/bare').click(), BARE_URL, { active: true });
     await env.resetTabs(`${SITE}/current`);
     await expectOpensNewTab(env, () => env.answerLink('Angle form').click(), ANGLE_URL, { active: true });
+  });
+
+  test('a page address written as inline code is a short link; other code stays code', async () => {
+    const item = env.answer().locator('li', { hasText: 'Opened the page' });
+    await expect(item).toHaveText('Opened the page (links.test/web/cause-lists/cause-list) in this tab.');
+    const link = item.getByRole('link', { name: CODE_LABEL, exact: true });
+    await expect(link).toHaveAttribute('href', CODE_URL);
+    await expect(link).toHaveAttribute('title', CODE_URL);
+    await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    await expect(item.locator('code')).toHaveCount(0);
+    // A long bare address: cut at a path segment; spaces inside the brackets go.
+    const spaced = env.answer().locator('li', { hasText: 'Spaced' });
+    await expect(spaced).toHaveText(`Spaced (${LONG_LABEL}) here.`);
+    await expect(spaced.getByRole('link', { name: LONG_LABEL, exact: true })).toHaveAttribute('href', LONG_URL);
+    // Not an address: still code. javascript: in backticks: code, never a link.
+    const codeItem = env.answer().locator('li', { hasText: 'stay code' });
+    await expect(codeItem.locator('code')).toHaveText(['npm test', 'javascript:alert(2)']);
+    await expect(codeItem.locator('a')).toHaveCount(0);
+    // For the design review.
+    fs.mkdirSync('/tmp/t2210/shots', { recursive: true });
+    await env.panel.setViewportSize({ width: 420, height: 760 });
+    await item.scrollIntoViewIfNeeded();
+    await link.hover();
+    await env.panel.screenshot({ path: '/tmp/t2210/shots/v2-panel-links.png' });
+    await env.panel.mouse.move(0, 0);
+  });
+
+  test('the inline-code address opens on click', async () => {
+    await env.resetTabs(`${SITE}/current`);
+    await expectOpensNewTab(env, () => env.answerLink(CODE_LABEL).click(), CODE_URL, { active: true });
+    await env.resetTabs(CONNECT_PAGE);
+    await expectOpensInCurrentTab(env, () => env.answerLink(CODE_LABEL).click(), CODE_URL);
   });
 
   test('a source marker and a Sources list link open', async () => {
