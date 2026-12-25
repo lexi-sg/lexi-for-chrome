@@ -492,7 +492,10 @@ function budgetFor(text) {
  * @returns {Promise<PageCapture>}
  */
 export async function capturePage(tab, { extract, cause = 'probe', query = '' } = {}) {
-  const r = await captureInner(tab, extract, query);
+  let r = await captureInner(tab, extract, query);
+  // "Don't send this page" pressed while this read was running: the hold
+  // wins, so nothing of the page is published or sent.
+  if (!r.excluded && isPageExcluded(tab)) r = { ...baseState(tab), excluded: true };
   return publish(r, cause);
 }
 

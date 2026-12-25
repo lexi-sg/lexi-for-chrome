@@ -94,6 +94,18 @@
 
     <!-- =================== COMPOSER ===================== -->
     <form id="composer" autocomplete="off">
+      <!-- What Lexi will read with the next message (context-line.js). -->
+      <div id="context-chip" class="lexi-ctx" data-state="page" role="group" aria-label="What Lexi will read" hidden>
+        <button type="button" class="lexi-ctx-main" aria-haspopup="dialog" aria-expanded="false" aria-controls="context-pop">
+          <span class="lexi-ctx-icon-slot"></span>
+          <span class="lexi-ctx-lead"></span>
+          <span class="lexi-ctx-title"></span>
+        </button>
+        <button type="button" class="lexi-ctx-action" hidden></button>
+        <button type="button" class="lexi-ctx-toggle" aria-label="Don’t send this page"></button>
+      </div>
+      <span id="context-live" class="lexi-sr-only" aria-live="polite"></span>
+      <div id="context-pop" class="lexi-pop" role="dialog" aria-label="Page context" hidden></div>
       <div id="composer-input-row">
         <textarea
           id="prompt-input"

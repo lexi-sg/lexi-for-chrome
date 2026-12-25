@@ -484,6 +484,21 @@ body {
   padding: 10px 16px;
 }
 
+/* A3: what each sent message carried, right under its bubble. */
+.lexi-msg-meta {
+  align-self: flex-end;
+  margin-top: -11px;
+  padding-right: 6px;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--lexi-muted);
+}
+
+/* A message that never reached Lexi (offline, busy): it is back in the box. */
+.lexi-msg-user.is-unsent {
+  opacity: 0.55;
+}
+
 /* Assistant message: no bubble background at all — flat text, left-aligned,
    small left offset in place of an avatar gutter (app RenderMessage recipe). */
 .lexi-msg-assistant {
@@ -1049,7 +1064,11 @@ span.lexi-cite {
 .lexi-msg-assistant a:focus-visible,
 #browser-enable-btn:focus-visible,
 #secondary-actions-menu button:focus-visible,
-.lexi-note-actions .lexi-ask-btn:focus-visible {
+.lexi-note-actions .lexi-ask-btn:focus-visible,
+.lexi-ctx-main:focus-visible,
+.lexi-ctx-action:focus-visible,
+.lexi-ctx-toggle:focus-visible,
+.lexi-pop-actions .lexi-ask-btn:focus-visible {
   outline: 2px solid var(--lexi-focus);
   outline-offset: 2px;
 }
@@ -1058,7 +1077,8 @@ span.lexi-cite {
   .lexi-msg,
   .lexi-tool-steps-running .lexi-tool-steps-dot,
   .lexi-artifact-dot,
-  .lexi-note-card[data-kind="wait"] .lexi-note-dot {
+  .lexi-note-card[data-kind="wait"] .lexi-note-dot,
+  .lexi-pop {
     animation: none;
   }
   .lexi-msg-actions {
@@ -1375,6 +1395,238 @@ span.lexi-cite {
   background: var(--lexi-bg);
 }
 
+/* While the context line shows, it sits tight above the card. */
+#composer:has(> #context-chip:not([hidden])) {
+  padding-top: 4px;
+  gap: 6px;
+}
+
+/* ---------------- Context line (spec A): what the next message reads ---------------- */
+.lexi-ctx {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 2px 0 6px;
+  font-size: 12px;
+  line-height: 16px;
+  min-width: 0;
+}
+
+.lexi-ctx[hidden] {
+  display: none;
+}
+
+.lexi-ctx.is-checking .lexi-ctx-main {
+  opacity: 0.6;
+}
+
+.lexi-ctx-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 4px;
+  margin-left: -4px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.lexi-ctx-main:hover:not(:disabled) {
+  background: var(--lexi-hover);
+}
+
+.lexi-ctx-main:disabled {
+  cursor: default;
+}
+
+.lexi-ctx-icon-slot {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+}
+
+.lexi-ctx-icon {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  color: var(--lexi-step-icon);
+}
+
+.lexi-ctx[data-state="off"] img.lexi-ctx-icon,
+.lexi-ctx[data-state="off"] .lexi-ctx-globe {
+  opacity: 0.45;
+}
+
+.lexi-ctx-dot {
+  width: 6px;
+  height: 6px;
+  margin: 0 4px;
+  border-radius: 50%;
+  background: var(--lexi-warn);
+}
+
+.lexi-ctx-lead {
+  flex: 0 0 auto;
+  font-weight: 500;
+  color: var(--lexi-chip-text);
+  white-space: nowrap;
+}
+
+.lexi-ctx-title {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lexi-muted);
+}
+
+.lexi-ctx-title[hidden] {
+  display: none;
+}
+
+.lexi-ctx[data-state="unavailable"] .lexi-ctx-lead {
+  color: var(--lexi-muted);
+}
+
+.lexi-ctx-action {
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid var(--lexi-field-border);
+  border-radius: 999px;
+  background: var(--lexi-surface);
+  color: var(--lexi-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.lexi-ctx-action:hover:not(:disabled) {
+  border-color: var(--lexi-field-border-hover);
+  box-shadow: var(--lexi-shadow-sm);
+}
+
+.lexi-ctx-action:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.lexi-ctx-toggle {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--lexi-muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.lexi-ctx-toggle:hover {
+  background: var(--lexi-hover);
+  color: var(--lexi-text);
+}
+
+.lexi-ctx-action[hidden],
+.lexi-ctx-toggle[hidden] {
+  display: none;
+}
+
+/* A4: the detail popover, anchored like the slash menu. */
+.lexi-pop {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: calc(100% + 6px);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  background: var(--lexi-surface);
+  border: 1px solid var(--lexi-border);
+  border-radius: var(--lexi-r);
+  box-shadow: var(--lexi-shadow-lg);
+  font-size: 12.5px;
+  animation: lexi-fade-in 160ms ease;
+}
+
+.lexi-pop[hidden] {
+  display: none;
+}
+
+.lexi-pop:focus {
+  outline: none;
+}
+
+.lexi-pop-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--lexi-text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.lexi-pop-host {
+  font-size: 11.5px;
+  color: var(--lexi-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lexi-pop-body {
+  color: var(--lexi-prose);
+  line-height: 1.45;
+}
+
+.lexi-pop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.lexi-pop-actions .lexi-ask-btn {
+  min-height: 26px;
+}
+
+.lexi-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* The web app's ComposerBox: a white card with a hairline border and a soft
    shadow that deepens on focus — no focus ring. */
 #composer-input-row {
@@ -1411,6 +1663,9 @@ span.lexi-cite {
 
 #prompt-input::placeholder {
   color: var(--lexi-placeholder);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
