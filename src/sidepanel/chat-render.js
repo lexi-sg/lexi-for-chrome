@@ -398,8 +398,39 @@ export function createRenderer(containerEl, options = {}) {
       target.appendChild(caret);
     }
 
+    // While a link in the answer is pressed, the streaming re-render waits:
+    // replacing the node between mousedown and mouseup turns the click into
+    // a click on the answer body, so the link would never open.
+    let linkPressed = false;
+    let flushHeld = false;
+    let pressTimer = null;
+    function releaseLinkPress() {
+      if (!linkPressed) return;
+      linkPressed = false;
+      clearTimeout(pressTimer);
+      document.removeEventListener('pointerup', releaseLinkPress, true);
+      document.removeEventListener('pointercancel', releaseLinkPress, true);
+      if (!flushHeld) return;
+      flushHeld = false;
+      // After the click that follows this pointerup has been dispatched.
+      setTimeout(scheduleFlush, 0);
+    }
+    body.addEventListener('pointerdown', (e) => {
+      if (finalized || linkPressed) return;
+      if (!(e.target instanceof Element) || !e.target.closest('a[href]')) return;
+      linkPressed = true;
+      document.addEventListener('pointerup', releaseLinkPress, true);
+      document.addEventListener('pointercancel', releaseLinkPress, true);
+      // A press that never ends (pointer lost) does not freeze the answer.
+      pressTimer = setTimeout(releaseLinkPress, 2000);
+    });
+
     function flush() {
       rafHandle = null;
+      if (linkPressed && !finalized) {
+        flushHeld = true;
+        return;
+      }
       render(false);
       placeCaret();
       scrollToBottom();
@@ -1510,6 +1541,16 @@ function trimUrl(url) {
   return [url.slice(0, end), url.slice(end)];
 }
 
+/** A markdown link's http(s) destination, or null. Accepts CommonMark's
+ *  `<url>` form and drops a trailing `"title"`. */
+function linkDestination(dest) {
+  let url = String(dest || '').trim();
+  const angled = /^<([^<>]*)>/.exec(url);
+  if (angled) url = angled[1].trim();
+  else url = url.replace(/\s+(["']).*\1$/, '').trim();
+  return /^https?:\/\/[^\s]+$/i.test(url) ? url : null;
+}
+
 /** A numbered source marker: a link to the source, or a plain marker. */
 function renderCite(entry, pinpoint) {
   const src = entry.src;
@@ -1563,15 +1604,20 @@ function appendInline(el, text) {
 
     const linkMatch = LINK_PARTS.exec(part);
     if (linkMatch) {
-      const a = document.createElement('a');
-      a.textContent = linkMatch[1];
+      const href = linkDestination(linkMatch[2]);
       // Only allow http(s) targets; anything else renders as plain text to
       // avoid a javascript: URL sneaking through from injected page content.
-      if (/^https?:\/\//i.test(linkMatch[2])) {
-        a.href = linkMatch[2];
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
+      // (Not an <a> without href: that is styled like a link and clicks on it
+      // do nothing.)
+      if (!href) {
+        el.appendChild(document.createTextNode(linkMatch[1]));
+        return;
       }
+      const a = document.createElement('a');
+      a.textContent = linkMatch[1];
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
       el.appendChild(a);
       return;
     }

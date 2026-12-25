@@ -55,6 +55,7 @@ import {
   updateSelection,
 } from './page-capture.js';
 import { createContextLine, captionFor } from './context-line.js';
+import { installAnswerLinks } from './link-open.js';
 
 // ---------------------------------------------------------------------------
 // DOM handles
@@ -98,6 +99,8 @@ const el = {
 
 // chatLink: the open chat in the Lexi web app ("Open this chat in Lexi").
 const renderer = createRenderer(el.messages, { chatLink: () => chatPageUrl() });
+// Links in answers open in the tab Lexi is attached to, or next to it.
+installAnswerLinks(el.messages, () => currentTab?.id);
 
 // ---------------------------------------------------------------------------
 // Module state
