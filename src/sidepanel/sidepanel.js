@@ -470,6 +470,7 @@ function refreshAuthUI() {
   // nano fallback is available.
   const showSignin = !signedIn && !nanoAvailable && !sessionExpired;
   if (el.signinScreen) el.signinScreen.hidden = !showSignin;
+  setComposerSignedOut(showSignin);
 
   // Chat history and new chat only in account mode.
   el.chatTitle.hidden = !account;
@@ -481,6 +482,24 @@ function refreshAuthUI() {
   if (!sessionExpired && el.keyBanner) el.keyBanner.hidden = true;
 
   refreshComposerUI();
+}
+
+/** Signed out (the sign-in screen shows): no composer, quick actions or
+ * Send to type into; the send-time guard still holds on its own. Signed in
+ * again: they come back as they were (Send stays off while a message runs or
+ * the session expired). */
+function setComposerSignedOut(signedOut) {
+  const wrap = el.quickActions && el.quickActions.parentElement;
+  el.composer.hidden = signedOut;
+  if (wrap) wrap.hidden = signedOut;
+  el.promptInput.disabled = signedOut;
+  if (signedOut) {
+    el.sendBtn.disabled = true;
+    el.secondaryMenu.hidden = true;
+    el.quickActionsMore.setAttribute('aria-expanded', 'false');
+  } else {
+    el.sendBtn.disabled = chatBusy() || sessionExpired;
+  }
 }
 
 /** The composer's hint and the browser-use offer follow who is signed in. */
@@ -969,6 +988,16 @@ el.quickActionsMore.addEventListener('click', () => {
   el.secondaryMenu.hidden = !willShow;
   el.quickActionsMore.setAttribute('aria-expanded', String(willShow));
 });
+
+// Escape closes the +more menu and gives focus back to its button.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || el.secondaryMenu.hidden) return;
+  e.preventDefault();
+  e.stopPropagation();
+  el.secondaryMenu.hidden = true;
+  el.quickActionsMore.setAttribute('aria-expanded', 'false');
+  el.quickActionsMore.focus();
+}, true);
 
 document.addEventListener('click', (e) => {
   if (
@@ -1844,6 +1873,23 @@ function removeUserBubble(bubble) {
   bubble.remove();
 }
 
+/** The user sent a message: the browser bridge hears a new turn starts, so a
+ * tab they closed during an earlier answer may be opened again. */
+function bridgeTurnStarted() {
+  if (!port) return Promise.resolve();
+  port.postMessage({ type: MSG.BRIDGE_TURN_START });
+  return waitForPortMessage(MSG.BRIDGE_TURN_START, { timeoutMs: 2000 }).catch(() => {});
+}
+
+/** Stop: every browser session this answer started or used ends too (scope
+ * off, the "Lexi is acting" border and any waiting card off, the tab kept),
+ * and the server is told, so nothing more runs in Chrome. Best effort. */
+function stopBrowserTurn(since) {
+  if (!port || !since) return;
+  port.postMessage({ type: MSG.BRIDGE_STOP_TURN, since });
+  waitForPortMessage(MSG.BRIDGE_STOP_TURN, { timeoutMs: 5000 }).catch(() => {});
+}
+
 function offerPanelTab(tabId) {
   port?.postMessage({ type: MSG.OFFER_PANEL_TAB, tabId });
   return waitForPortMessage(MSG.OFFER_PANEL_TAB, { timeoutMs: 3000 }).catch(() => {});
@@ -1885,6 +1931,10 @@ async function runProductChat(userMessage, opts = {}) {
   let outcome = 'done';
   let sentCapture = null;
   let permissionSurprise = false;
+  // When the user sent this message: Stop ends the browser sessions the turn
+  // used since then.
+  const turnSince = Date.now();
+  await bridgeTurnStarted();
 
   const onEvent = (evt) => {
     switch (evt.type) {
@@ -2017,6 +2067,7 @@ async function runProductChat(userMessage, opts = {}) {
     } else if (chatAbortController.signal.aborted) {
       outcome = 'stopped';
       cancelProductTurn();
+      stopBrowserTurn(turnSince);
       renderer.appendSystemNote('Stopped.');
     } else if (streamError) {
       outcome = 'failed';
@@ -2031,6 +2082,7 @@ async function runProductChat(userMessage, opts = {}) {
     } else if (err && err.name === 'AbortError') {
       outcome = 'stopped';
       cancelProductTurn();
+      stopBrowserTurn(turnSince);
       renderer.appendSystemNote('Stopped.');
     } else if (err && err.name === 'AuthError') {
       outcome = 'failed';
@@ -2044,6 +2096,7 @@ async function runProductChat(userMessage, opts = {}) {
     }
   } finally {
     if (waitCard) waitCard.remove();
+    port?.postMessage({ type: MSG.BRIDGE_TURN_END });
     chatRunActive = false;
     chatAbortController = null;
     el.sendBtn.disabled = sessionExpired;

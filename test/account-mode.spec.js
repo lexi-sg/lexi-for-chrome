@@ -1922,4 +1922,27 @@ test.describe('page reading on the store permission model (no host access)', () 
     await page.close();
     await panel.close();
   });
+  test('signed out, the sign-in screen stands alone: no composer, quick actions or Send; signed in again they come back', async () => {
+    const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
+    await expect(panel.locator('#composer')).toBeVisible();
+    const saved = await env.sw.evaluate(() =>
+      chrome.storage.local.get(['lexi_auth_mode', 'lexi_extension_token', 'lexi_account_info']),
+    );
+    await panel.evaluate(() => chrome.runtime.sendMessage({ type: 'SIGN_OUT' }));
+    await expect(panel.locator('#signin-screen')).toBeVisible({ timeout: 10_000 });
+    await expect(panel.locator('#composer')).toBeHidden();
+    await expect(panel.locator('#quick-actions-wrap')).toBeHidden();
+    await expect(panel.locator('#prompt-input')).toBeDisabled();
+    await expect(panel.locator('#send-btn')).toBeDisabled();
+
+    await env.sw.evaluate((v) => chrome.storage.local.set(v), saved);
+    await panel.reload({ waitUntil: 'load' });
+    await expect(panel.locator('#signin-screen')).toBeHidden({ timeout: 10_000 });
+    await expect(panel.locator('#composer')).toBeVisible();
+    await expect(panel.locator('#quick-actions-wrap')).toBeVisible();
+    await expect(panel.locator('#prompt-input')).toBeEnabled();
+    await expect(panel.locator('#send-btn')).toBeEnabled();
+    await page.close();
+    await panel.close();
+  });
 });

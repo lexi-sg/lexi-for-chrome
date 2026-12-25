@@ -1532,6 +1532,12 @@ span.lexi-cite {
 
 /* ================================ COMPOSER ================================ */
 
+/* Signed out: the sign-in screen stands alone (refreshAuthUI). */
+#composer[hidden],
+#quick-actions-wrap[hidden] {
+  display: none !important;
+}
+
 #composer {
   flex: 0 0 auto;
   padding: 10px 12px 12px;

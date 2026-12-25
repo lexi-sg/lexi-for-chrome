@@ -100,7 +100,7 @@ JSON text frames. Unknown fields are ignored; unknown `type`s are ignored.
 | `sites` | `sites: string[]`, `any_site: true` | the user's list changed |
 | `ping` | — | every 20 s (also keeps the MV3 service worker alive) |
 | `result` | `id`, `ok: true`, `result` / `ok: false`, `error`, `code` | reply to a `command` |
-| `ended` | `session`, `reason: "tab_closed" \| "user_stopped"` | the user closed a session's tab, or cancelled Chrome's debugging bar on it |
+| `ended` | `session`, `reason: "tab_closed" \| "user_stopped"` | the user closed a session's tab, cancelled Chrome's debugging bar on it, or pressed Stop in the side panel (1.4.2) during an answer that used it. Sent after the next `hello` when the socket was down at the time |
 
 `sites` are the sites the user lets Lexi chat use without asking: bare hosts,
 lower-case, no `www.` (`scconline.com`, `manupatrafast.in`). A host covers
@@ -245,6 +245,29 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
   removes the overlay, detaches the debugger, and closes the tab unless
   `keep_tab` is true (a Lexi tab kept is a spare the next session reuses).
   `result: {closed: true}`, also for a session that is already gone.
+
+### When the user ends a session (1.4.2)
+
+- **Closing the tab.** The session ends (`ended`, `tab_closed`) and Lexi does
+  not open a tab for it again: an `open` or `tool` for that session answers
+  `tab_closed` for 2 minutes (`BRIDGE_USER_ENDED_MS`) or until the user sends
+  the next message from the side panel. While the side panel answer that was
+  running goes on, an `open` of the same site in a new session is
+  `tab_closed` too. A tool that was running when the tab closed is `tab_closed`.
+- **Stop in the side panel.** Every session the answer started or used (a
+  command since the user's send), and any `wait_for_user`, ends at once:
+  scope cleared, acting border and waiting card off, debugger detached, the
+  tab kept. A question on screen for one of them is withdrawn. The server
+  hears `ended` with `user_stopped`; later commands for those sessions answer
+  code `user_stopped` until the next message. (The extension cannot tell two
+  answers running at once apart: a web chat turn that used the browser in the
+  same moment is stopped too.)
+- **Leaving the site by a click.** Before `click` on a link to another host,
+  `type_text` with `submit`, or `press_key` Enter that sends a form to
+  another host, the extension asks about that host (not in Auto); a no is
+  `declined` and the tab stays put. After `click`, `press_key`, `type_text`
+  and `select_option`, if the tab landed on a host the session may not use (a
+  script or redirect), it asks then; a no takes the tab back and is `declined`.
 
 A session nobody uses for 5 minutes is released the same way (tab kept), so a
 turn that dies without `close` doesn't leave the tab scoped and bordered.
