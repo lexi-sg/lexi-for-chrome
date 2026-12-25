@@ -541,7 +541,10 @@ export function createRenderer(containerEl, options = {}) {
       for (const n of clone.querySelectorAll('.lexi-table-bar, .lexi-table-more, .lexi-row-ph')) n.remove();
       for (const n of clone.querySelectorAll('*')) {
         for (const attr of [...n.attributes]) {
-          if (!(n.tagName === 'A' && attr.name === 'href')) n.removeAttribute(attr.name);
+          // Links keep their href, and list items their number (a list that
+          // goes on after a paragraph pastes as 3, 4, not 1, 2).
+          const keep = (n.tagName === 'A' && attr.name === 'href') || (n.tagName === 'LI' && attr.name === 'value');
+          if (!keep) n.removeAttribute(attr.name);
         }
       }
       let html = clone.innerHTML;
@@ -1051,9 +1054,9 @@ function splitBlocks(raw) {
       continue;
     }
 
-    if (/^\s*([-*]|\d+\.)\s+/.test(line)) {
+    if (LIST_ITEM_RE.test(line)) {
       const listLines = [];
-      while (i < lines.length && (/^\s*([-*]|\d+\.)\s+/.test(lines[i]) || (lines[i].trim() !== '' && listLines.length))) {
+      while (i < lines.length && (LIST_ITEM_RE.test(lines[i]) || (lines[i].trim() !== '' && listLines.length))) {
         if (lines[i].trim() === '' || HR_RE.test(lines[i])) break;
         listLines.push(lines[i]);
         i++;
@@ -1089,7 +1092,7 @@ function isBlockStart(line) {
     /^\s*```/.test(line) ||
     /^\s*>/.test(line) ||
     /^\s*#{1,3}\s+/.test(line) ||
-    /^\s*([-*]|\d+\.)\s+/.test(line) ||
+    LIST_ITEM_RE.test(line) ||
     /^\s*\|.*\|\s*$/.test(line) ||
     HR_RE.test(line)
   );
@@ -1184,12 +1187,43 @@ function renderRiskItem(severityRaw, rest) {
   return item;
 }
 
+// A list item: indent, then "-", "*", "+", "1." or "1)".
+const LIST_ITEM_RE = /^(\s*)([-*+]|(\d+)[.)])\s+(.*)$/;
+
+function indentOf(spaces) {
+  return spaces.replace(/\t/g, '    ').length;
+}
+
+/**
+ * A markdown list, nested by indent (two or more spaces deeper than the item
+ * above opens a sub-list inside it). Ordered items keep the number the model
+ * wrote, so a list that goes on after a paragraph reads 3, 4, not 1, 2. A
+ * line that is not an item continues the item above it.
+ */
 function renderList(lines) {
-  const ordered = /^\s*\d+\.\s+/.test(lines[0]);
-  const list = document.createElement(ordered ? 'ol' : 'ul');
+  const first = LIST_ITEM_RE.exec(lines[0]);
+  const rootList = document.createElement(first && first[3] ? 'ol' : 'ul');
+  const stack = [{ indent: first ? indentOf(first[1]) : 0, list: rootList, lastLi: null }];
   for (const line of lines) {
-    const text = line.replace(/^\s*([-*]|\d+\.)\s+/, '');
+    const m = LIST_ITEM_RE.exec(line);
+    if (!m) {
+      const top = stack[stack.length - 1];
+      if (top.lastLi) appendInline(top.lastLi, ` ${line.trim()}`);
+      continue;
+    }
+    const indent = indentOf(m[1]);
+    let top = stack[stack.length - 1];
+    if (indent >= top.indent + 2 && top.lastLi) {
+      const sub = document.createElement(m[3] ? 'ol' : 'ul');
+      top.lastLi.appendChild(sub);
+      stack.push({ indent, list: sub, lastLi: null });
+    } else {
+      while (stack.length > 1 && stack[stack.length - 1].indent > indent) stack.pop();
+    }
+    top = stack[stack.length - 1];
+    const text = m[4];
     const li = document.createElement('li');
+    if (m[3] && top.list.tagName === 'OL') li.value = Number(m[3]);
     // A ranked risk list ("Flag risky terms") usually arrives as a markdown
     // list whose items lead with a severity label — render those with the
     // same severity treatment as standalone paragraphs.
@@ -1199,9 +1233,10 @@ function renderList(lines) {
     } else {
       appendInline(li, text);
     }
-    list.appendChild(li);
+    top.list.appendChild(li);
+    top.lastLi = li;
   }
-  return list;
+  return rootList;
 }
 
 // A table over this many rows opens with only the first few showing. A
@@ -1424,20 +1459,18 @@ function citeRun(el) {
     }
     if (!last.nodeValue) last.remove();
   } else if (last && last.nodeType === Node.ELEMENT_NODE && /^(EM|STRONG|B|I|A|CODE)$/.test(last.tagName)) {
-    // "*Medha Kotwal Lele*[4]": the marker keeps the emphasis' last word.
-    const text = last.textContent || '';
-    if (text.length <= 24) {
-      run.appendChild(last);
-    } else {
-      let tail = last.lastChild;
-      while (tail && tail.nodeType === Node.ELEMENT_NODE) tail = tail.lastChild;
-      const m = tail && tail.nodeType === Node.TEXT_NODE ? /(\S+)\s*$/.exec(tail.nodeValue) : null;
-      if (m) {
-        tail.nodeValue = tail.nodeValue.slice(0, m.index);
-        const piece = last.cloneNode(false);
-        piece.appendChild(document.createTextNode(m[1]));
-        run.appendChild(piece);
-      }
+    // "*Medha Kotwal Lele*[4]": the marker keeps the emphasis' last word
+    // (only that word, so the line before it does not break early).
+    let tail = last.lastChild;
+    while (tail && tail.nodeType === Node.ELEMENT_NODE) tail = tail.lastChild;
+    const m = tail && tail.nodeType === Node.TEXT_NODE ? /(\S+)\s*$/.exec(tail.nodeValue) : null;
+    if (m && m.index === 0 && tail === last.firstChild && last.childNodes.length === 1) {
+      run.appendChild(last); // one word: move the element itself
+    } else if (m) {
+      tail.nodeValue = tail.nodeValue.slice(0, m.index);
+      const piece = last.cloneNode(false);
+      piece.appendChild(document.createTextNode(m[1]));
+      run.appendChild(piece);
     }
   }
   el.appendChild(run);

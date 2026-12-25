@@ -722,7 +722,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
         '<blockquote>',
         '<p>“All employers should take appropriate steps to prevent sexual harassment.”</p>',
         '<blockquote><p>Nested</p></blockquote>',
-        '<ol><li>one</li></ol>',
+        '<ol><li value="1">one</li></ol>',
         '</blockquote>',
         '<p>After the quote.</p>',
       ].join(''),
@@ -1276,12 +1276,20 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await expect(lost.locator('.lexi-note-title')).toHaveText('Lost the connection while answering.', { timeout: 15_000 });
     await expect(lost.locator('.lexi-note-sub')).toHaveText('The answer may have finished in Lexi.');
     await expect(lost.locator('button')).toHaveText(['Retry', 'Open in Lexi']);
-    // The message is back in the box, so its bubble is dimmed and its
-    // caption hidden rather than showing the text twice as if sent.
-    await expect(panel.locator('#prompt-input')).toHaveValue('LOST_EARLY: what is the notice period?');
+    // Lexi accepted the message before the connection went: it stays a sent
+    // turn with its caption, and the box stays empty (Retry resends).
+    await expect(panel.locator('#prompt-input')).toHaveValue('');
     const bubble = panel.locator('.lexi-msg-user').last();
-    await expect(bubble).toHaveClass(/is-unsent/);
-    await expect(panel.locator('.lexi-msg-user.is-unsent + .lexi-msg-meta')).toBeHidden();
+    await expect(bubble).not.toHaveClass(/is-unsent/);
+    await expect(bubble).toHaveText('LOST_EARLY: what is the notice period?');
+    await expect(panel.locator('#messages .lexi-msg-meta').last()).toBeVisible();
+    await expect(panel.locator('#messages .lexi-msg-meta').last()).toHaveText(/^(With|Page not shared)/);
+    // Typing something new keeps the sent turn in the log.
+    const usersBefore = await panel.locator('.lexi-msg-user').count();
+    await panel.locator('#prompt-input').fill('And the rent?');
+    await panel.locator('#send-btn').click();
+    await expect(panel.locator('.lexi-msg-user')).toHaveCount(usersBefore + 1, { timeout: 15_000 });
+    await expect(panel.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
     await panel.locator('#prompt-input').fill('');
   });
 
@@ -1775,13 +1783,15 @@ test.describe('context line: what the next message reads', () => {
       const run = box.querySelector('.lexi-cite-run');
       return {
         runHtml: run ? run.innerHTML : null,
+        emBefore: run && run.previousSibling ? run.previousSibling.textContent : null,
         spacedHtml: spaced ? spaced.innerHTML : null,
         held: m.streamingText('Intro\n\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | half'),
         notTable: m.streamingText('A sentence | with a bar'),
       };
     });
-    expect(out.runHtml).toMatch(/^<em>Medha Kotwal Lele<\/em><span class="lexi-cite"[^>]*>1<\/span>\.$/);
-    expect(out.spacedHtml).toMatch(/^<em>Medha Kotwal Lele<\/em><span class="lexi-cite"[^>]*>1<\/span>\.$/);
+    expect(out.runHtml).toMatch(/^<em>Lele<\/em><span class="lexi-cite"[^>]*>1<\/span>\.$/);
+    expect(out.emBefore).toBe('Medha Kotwal ');
+    expect(out.spacedHtml).toMatch(/^<em>Lele<\/em><span class="lexi-cite"[^>]*>1<\/span>\.$/);
     expect(out.held.endsWith('| 1 | 2 |\n')).toBe(true);
     expect(out.notTable).toBe('A sentence | with a bar');
 
@@ -1795,6 +1805,42 @@ test.describe('context line: what the next message reads', () => {
     await copy.click();
     await expect(copy).toHaveText('Copy failed');
     await expect(copy).toHaveClass(/is-failed/);
+    await page.close();
+    await panel.close();
+  });
+
+  test('numbered lists keep their numbers and nest sub-points, in the panel and in Copy', async () => {
+    const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
+    const out = await panel.evaluate(async () => {
+      const m = await import(chrome.runtime.getURL('src/sidepanel/chat-render.js'));
+      const box = document.createElement('div');
+      document.body.appendChild(box);
+      const r = m.createRenderer(box, {});
+      const h = r.startAssistant();
+      h.pushDelta(
+        '1. Duty of the employer.\n   - Notify the policy\n   - Train staff\n2. Complaints Committee.\n   headed by a woman\n\nThe Act adds:\n\n3. Annual report\n4. Third-party harassment',
+      );
+      h.finalize();
+      const body = box.querySelector('.lexi-msg-body') || box;
+      const ols = [...body.querySelectorAll(':scope > ol')];
+      let copied = null;
+      navigator.clipboard.write = async (items) => {
+        copied = await (await items[0].getType('text/html')).text();
+      };
+      box.querySelector('.lexi-copy-answer').click();
+      await new Promise((res) => setTimeout(res, 200));
+      return {
+        lists: ols.map((ol) => [...ol.children].map((li) => li.value)),
+        nested: ols[0] ? [...ols[0].children[0].querySelectorAll(':scope > ul > li')].map((li) => li.textContent) : null,
+        cont: ols[0] ? ols[0].children[1].firstChild.textContent + ols[0].children[1].textContent.slice(-17) : null,
+        copied,
+      };
+    });
+    expect(out.lists).toEqual([[1, 2], [3, 4]]);
+    expect(out.nested).toEqual(['Notify the policy', 'Train staff']);
+    expect(out.cont).toContain('headed by a woman');
+    expect(out.copied).toContain('<li value="3">');
+    expect(out.copied).toMatch(/<li value="1">Duty of the employer\.<ul><li>Notify the policy<\/li>/);
     await page.close();
     await panel.close();
   });

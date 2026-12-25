@@ -540,6 +540,16 @@ body {
   padding-left: 20px;
 }
 
+/* Sub-points sit inside the item they belong to. */
+.lexi-msg-assistant li > ul,
+.lexi-msg-assistant li > ol {
+  margin: 4px 0 2px;
+}
+
+.lexi-msg-assistant li > ul {
+  list-style-type: circle;
+}
+
 /* A quoted passage, as the web app's prose shows it: a light rule on the left,
    indented, italic. */
 .lexi-msg-assistant blockquote {
@@ -1795,9 +1805,6 @@ span.lexi-cite {
 
 #prompt-input::placeholder {
   color: var(--lexi-placeholder);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

@@ -898,6 +898,7 @@ function renderQuickActions() {
     chip.addEventListener('click', () => runQuickAction(action));
     el.quickActions.appendChild(chip);
   }
+  el.quickActions.scrollLeft = 0;
   updateQuickActionsFade();
 
   el.secondaryMenu.innerHTML = '';
@@ -1005,6 +1006,12 @@ function armScreenshotAction(action) {
   pendingScreenshotAction = action;
   el.promptInput.placeholder = 'Ask about what’s on screen…';
   renderContext();
+  // The armed state is said by the context line; the strip goes back to its
+  // start rather than staying scrolled to the chip.
+  chipScrollBefore = null;
+  requestAnimationFrame(() => {
+    el.quickActions.scrollLeft = 0;
+  });
   el.promptInput.focus();
 }
 
@@ -2008,7 +2015,9 @@ async function runProductChat(userMessage, opts = {}) {
       if (handle.pruneFailed()) handle.element.remove();
       handleRefusedRequest('Lexi’s chat service turned this message down.');
     } else {
-      outcome = 'failed';
+      // A lost connection happens after Lexi accepted the message: it stays
+      // a sent turn, and the box is not refilled (Retry resends it).
+      outcome = err && err.name === 'ConnectionLostError' ? 'lost' : 'failed';
       appendFailureNote(noteFor(err, { draftKept: !!opts.draftKept }), handle, userMessage, opts);
     }
   } finally {
@@ -2083,11 +2092,11 @@ function retireNoteCards() {
 
 /** A failed turn: settle the stub, then its note card with Retry (and Open in
  * Lexi when the connection was lost mid-answer). */
-/** A failed turn whose message is back in the box (offline, busy, or the
- * connection lost before an answer came): its bubble is dimmed, so the text
- * is not shown twice as if sent, and a send from the composer replaces it. */
+/** A failed turn whose message never reached Lexi and is back in the box
+ * (offline, busy): its bubble is dimmed, so the text is not shown twice as
+ * if sent, and a send from the composer replaces it. */
 let unsentTurn = null;
-const UNSENT_KINDS = new Set(['offline', 'server-busy', 'busy', 'lost']);
+const UNSENT_KINDS = new Set(['offline', 'server-busy', 'busy']);
 
 /** A new message from the composer: drop the unsent one it replaces, so the
  * same text is not in the log twice. */
@@ -2210,6 +2219,8 @@ function artifactDeepLink() {
 function showChatStop(running) {
   el.sendBtn.hidden = running;
   el.chatStopBtn.hidden = !running;
+  // Beside Stop the long placeholder is cut mid-word at 360.
+  if (!pendingScreenshotAction) el.promptInput.placeholder = running ? 'Ask a follow-up…' : composerPlaceholder();
 }
 
 el.chatStopBtn.addEventListener('click', () => chatAbortController?.abort());
