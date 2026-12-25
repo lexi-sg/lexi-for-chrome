@@ -1689,7 +1689,14 @@ function updateContextLineVisibility() {
   if (!was && contextLineWanted()) probeContext({ force: true });
 }
 
+/** Test hook only: a drawn state that probes do not overwrite. */
+let lineOverride = null;
+
 function renderContext() {
+  if (lineOverride) {
+    contextLine.render(lineOverride);
+    return;
+  }
   const shot = !!pendingScreenshotAction;
   const c = getLastCapture();
   if (c && currentTab && c.tabId !== currentTab.id) {
@@ -1759,7 +1766,11 @@ function allowSiteFromLine() {
 // permission card without faking Chrome's permission model.
 if (new URLSearchParams(location.search).has('testTabId')) {
   globalThis.lexiPanelTest = {
-    renderLine: (ctx) => contextLine.render(ctx),
+    // Holds until renderLine(null); then the real state is drawn again.
+    renderLine: (ctx) => {
+      lineOverride = ctx || null;
+      renderContext();
+    },
     permissionCard: (capture) => appendPagePermissionNote(capture),
   };
 }

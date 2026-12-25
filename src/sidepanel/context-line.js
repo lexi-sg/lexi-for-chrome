@@ -243,9 +243,9 @@ export function createContextLine({ root, pop, live, actions }) {
     if (!text || !live) return;
     // Re-set so the same sentence twice is still read out.
     live.textContent = '';
-    requestAnimationFrame(() => {
+    setTimeout(() => {
       live.textContent = text;
-    });
+    }, 50);
   }
 
   function drawIcon() {

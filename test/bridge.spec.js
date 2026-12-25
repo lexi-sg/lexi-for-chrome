@@ -792,7 +792,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     const { page, panel } = await openPanel();
     await expect(panel.locator('#mode-toggle')).toHaveCount(0);
     await expect(panel.locator('#browser-enable-row')).toBeHidden();
-    await expect(panel.locator('#prompt-input')).toHaveAttribute('placeholder', /tell Lexi what to do in your browser/);
+    await expect(panel.locator('#prompt-input')).toHaveAttribute('placeholder', /give Lexi a task/);
     const task = 'Find the SCC citation of State of Example v. Rao.';
     await panel.locator('#prompt-input').fill(task);
     await panel.locator('#send-btn').click();
