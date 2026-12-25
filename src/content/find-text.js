@@ -17,6 +17,7 @@
 // test suite runs them under node:vm.
 //
 // window.__lexi.findText.findText(query, maxResults) -> {match, score, total, results}
+// window.__lexi.findText.findInText(text, query, maxResults) -> same, over plain text (a PDF's)
 
 (function () {
   var root = typeof window !== 'undefined' ? window : globalThis;
@@ -805,8 +806,28 @@
     };
   }
 
+  /** find_text over plain text that is not on the page as DOM, e.g. a PDF's
+   * pdf.js text ("[Page n]" lines mark its pages). No refs: there is no
+   * element to scroll to. Pure (no DOM). */
+  function findInText(text, query, maxResults) {
+    var limit = Math.min(Math.max(Number(maxResults) || DEFAULT_RESULTS, 1), MAX_RESULTS);
+    var lines = String(text || '').split(/\n/).map(function (t) { return { text: t }; });
+    var paras = buildParas(lines);
+    var res = matchQuote(paras, query);
+    return {
+      match: res.match,
+      score: res.score,
+      total: res.total,
+      results: res.hits.slice(0, limit).map(function (hit) {
+        var d = describeHit(paras, hit);
+        return { snippet: d.snippet, text: d.text, para: d.para, page: d.page, heading: d.heading, ref: null };
+      }),
+    };
+  }
+
   root.__lexi.findText = {
     findText: findText,
+    findInText: findInText,
     normalizeWithMap: normalizeWithMap,
     queryFragments: queryFragments,
     buildParas: buildParas,

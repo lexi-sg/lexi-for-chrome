@@ -86,6 +86,11 @@
         response.truncated = extracted.truncated;
         response.title = extracted.title;
         response.url = extracted.url;
+        // So the SW can tell a PDF tab (Chrome's viewer has no DOM text) or a
+        // page that only frames one, and read it with pdf.js instead.
+        var et = lexi().extractText;
+        response.contentType = String(document.contentType || '');
+        response.embeddedPdf = !!(extracted.text.length < 2000 && et.embeddedPdfUrl && et.embeddedPdfUrl());
       }
       if (mode === 'interactive' || mode === 'both') {
         var index = lexi().domIndex.buildIndex();
@@ -158,7 +163,7 @@
   }
 
   // ---------------------------------------------------------------------
-  // CS_FIELD_INFO{ref?} -> CS_FIELD{found, isSearch, isLink, nothingFocused, name}
+  // CS_FIELD_INFO{ref?} -> CS_FIELD{found, isSearch, isLink, nothingFocused, name, sensitive}
   // ---------------------------------------------------------------------
   function handleFieldInfo(message, sendResponse) {
     try {
@@ -170,6 +175,7 @@
         isLink: !!info.isLink,
         nothingFocused: !!info.nothingFocused,
         name: info.name || '',
+        sensitive: !!info.sensitive,
       });
     } catch (err) {
       sendResponse({ type: MSG.CS_FIELD, found: false, isSearch: false, isLink: false, error: errMessage(err) });
@@ -402,6 +408,19 @@
     return { key: mainKey, modifiers: modifiers };
   }
 
+  // Keys that only move focus, the caret or the page. Mirrors
+  // NAVIGATION_KEYS in src/background/action-executor.js.
+  var NAVIGATION_KEYS = [
+    'tab', 'escape', 'esc', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright',
+    'up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown',
+  ];
+
+  function isNavigationCombo(combo) {
+    var m = combo.modifiers;
+    if (m.ctrl || m.alt || m.meta) return false;
+    return NAVIGATION_KEYS.indexOf(String(combo.key || '').toLowerCase()) !== -1;
+  }
+
   function nativeValueSetterFor(el) {
     var proto =
       el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
@@ -482,9 +501,21 @@
     if (!combo.key) return { ok: false, error: 'no key specified' };
 
     var target = document.activeElement || document.body;
+    var sensitive = false;
     if (ref) {
       var info = lexi().domIndex.resolveRef(ref);
-      if (info && info.found && info.element) target = info.element;
+      if (info && info.found && info.element) {
+        target = info.element;
+        sensitive = !!info.sensitive;
+      }
+    } else {
+      sensitive = lexi().domIndex.focusedSensitive();
+    }
+    // Same rule as the trusted path (action-executor.js execPressKey): in a
+    // password / OTP / CAPTCHA / payment field only keys that move focus or
+    // the caret are allowed; no characters, Enter, Backspace or shortcuts.
+    if (sensitive && !isNavigationCombo(combo)) {
+      return { ok: false, error: 'refusing to type into a password/payment field; call ask_user instead' };
     }
 
     try {

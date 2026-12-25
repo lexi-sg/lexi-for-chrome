@@ -24,6 +24,7 @@ import {
   pathBaseName,
   urlFileName,
 } from './download-policy.js';
+import { findInPdf, looksLikePdf, readTabPdf } from './pdf-reader.js';
 
 /** Thrown internally when CDP is unavailable for this tab/origin and we must
  * fall back to the content-script synthetic-event path. Never leaks out of
@@ -215,6 +216,63 @@ export async function downscaleDataUrl(dataUrl, maxLongEdgePx = LIMITS.MAX_IMAGE
   };
 }
 
+// read_page's text cap, the same as extract-text.js extractReadable uses for
+// every other page: ~LIMITS.MAX_TEXT_TOKENS at 4 chars a token, keeping the
+// first 70% and the last 20%.
+const MAX_TEXT_CHARS = LIMITS.MAX_TEXT_TOKENS * 4;
+
+export function capReadText(text) {
+  const s = String(text || '');
+  if (s.length <= MAX_TEXT_CHARS) return { text: s, truncated: false };
+  const head = s.slice(0, Math.floor(MAX_TEXT_CHARS * 0.7));
+  const tail = s.slice(s.length - Math.floor(MAX_TEXT_CHARS * 0.2));
+  return { text: `${head}\n\n…[truncated]…\n\n${tail}`, truncated: true };
+}
+
+async function tabUrlOf(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return tab?.url || '';
+  } catch (_e) {
+    return '';
+  }
+}
+
+/** The PDF the tab shows (or the one PDF a near-empty page frames), parsed
+ * with pdf.js; null when the tab is not a PDF. `page` is the content
+ * script's ordinary CS_EXTRACT answer, if there is one. Throws on a PDF that
+ * cannot be read, so the caller fails instead of returning empty text. */
+async function tabPdf(tabId, page) {
+  const url = await tabUrlOf(tabId);
+  const suspect = looksLikePdf(url, page?.contentType) || !!page?.embeddedPdf;
+  if (!suspect) return null;
+  return readTabPdf(tabId, { tabUrl: url });
+}
+
+/** Runs in the page (the content scripts' isolated world): what tabPdf
+ * needs, without extracting the whole text. */
+function pagePdfFacts() {
+  const et = window.__lexi && window.__lexi.extractText;
+  const contentType = String(document.contentType || '');
+  let embeddedPdf = false;
+  try {
+    const short = !document.body || (document.body.innerText || '').length < 2000;
+    embeddedPdf = !!(short && et && et.embeddedPdfUrl && et.embeddedPdfUrl());
+  } catch (_e) {
+    embeddedPdf = false;
+  }
+  return { contentType, embeddedPdf };
+}
+
+async function pdfProbe(tabId) {
+  try {
+    const [res] = await chrome.scripting.executeScript({ target: { tabId }, func: pagePdfFacts });
+    return res?.result || null;
+  } catch (_e) {
+    return null;
+  }
+}
+
 async function execReadPage(input, tabId) {
   const mode = input?.mode || 'both';
   await ensureContentScript(tabId);
@@ -223,6 +281,14 @@ async function execReadPage(input, tabId) {
     const page = await chrome.tabs.sendMessage(tabId, { type: MSG.CS_EXTRACT, mode });
     out.text = page?.text || '';
     out.truncated = !!page?.truncated;
+    const pdf = await tabPdf(tabId, page);
+    if (pdf) {
+      const capped = capReadText(pdf.text);
+      out.text = capped.text;
+      out.truncated = capped.truncated;
+      out.pdf = { pages: pdf.pages, pagesRead: pdf.pagesRead };
+      if (pdf.pagesRead < pdf.pages) out.truncated = true;
+    }
   }
   if (mode === 'interactive' || mode === 'both') {
     const idx = await chrome.tabs.sendMessage(tabId, { type: MSG.CS_INDEX });
@@ -236,6 +302,20 @@ async function execFindText(input, tabId) {
   const query = String(input?.query || '').trim();
   if (!query) return { ok: false, error: 'find_text needs a non-empty query.' };
   await ensureContentScript(tabId);
+  const page = await pdfProbe(tabId);
+  let pdf = null;
+  try {
+    pdf = await tabPdf(tabId, page);
+  } catch (err) {
+    return { ok: false, error: describeError(err) };
+  }
+  if (pdf) {
+    try {
+      return { ok: true, result: await findInPdf(pdf, query, input?.max_results) };
+    } catch (err) {
+      return { ok: false, error: describeError(err) };
+    }
+  }
   const res = await chrome.tabs.sendMessage(tabId, {
     type: MSG.CS_FIND_TEXT,
     query,
@@ -470,7 +550,7 @@ async function execTypeText(input, tabId) {
     return { ok: false, error: `Element ${input.ref} was not found on the page (it may have scrolled away or changed).` };
   }
   if (refInfo.sensitive) {
-    return { ok: false, error: 'Refusing to type into a password or payment field. Call ask_user instead.' };
+    return { ok: false, error: SENSITIVE_TYPE_REFUSAL };
   }
   refInfo = await ensureRefInViewport(tabId, input.ref, refInfo);
   const { x, y, w, h } = refInfo.bbox;
@@ -546,22 +626,76 @@ async function execSelectOption(input, tabId) {
   return { ok: true, result: res.result };
 }
 
+// Keys that only move focus, the caret or the page. press_key may send these
+// while a sensitive field has focus; anything else there (a character, Enter,
+// Backspace, a ctrl/alt/meta shortcut such as paste) is refused. Mirrors
+// NAVIGATION_KEYS in src/content/content-script.js.
+const NAVIGATION_KEYS = new Set([
+  'tab', 'escape', 'esc', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright',
+  'up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown',
+]);
+
+const SENSITIVE_TYPE_REFUSAL = 'Refusing to type into a password or payment field. Call ask_user instead.';
+
+/** Is `keys` (e.g. "Tab", "shift+Tab", "ctrl+v", "a") navigation only? */
+export function isNavigationKeys(keys) {
+  const parts = String(keys || '').split('+').map((p) => p.trim().toLowerCase()).filter(Boolean);
+  if (!parts.length) return false;
+  const main = parts[parts.length - 1];
+  const mods = parts.slice(0, -1);
+  if (mods.some((m) => m !== 'shift')) return false;
+  return NAVIGATION_KEYS.has(main);
+}
+
+/** Does keyboard focus in the tab sit in a password / OTP / CAPTCHA /
+ * payment field? null when the page could not be asked. */
+async function focusIsSensitive(tabId) {
+  try {
+    await ensureContentScript(tabId);
+    const info = await chrome.tabs.sendMessage(tabId, { type: MSG.CS_FIELD_INFO, ref: null });
+    if (!info || info.error) return null;
+    return !!info.sensitive;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/** The sensitive-field rule for a key press, checked against the field that
+ * has focus right now. Returns an error result, or null to go ahead. */
+async function pressKeyRefusal(keys, tabId) {
+  if (isNavigationKeys(keys)) return null;
+  const sensitive = await focusIsSensitive(tabId);
+  if (sensitive === null) {
+    return { ok: false, error: 'Could not check which field has focus, so the key press was not sent. Click the field you mean first.' };
+  }
+  return sensitive ? { ok: false, error: SENSITIVE_TYPE_REFUSAL } : null;
+}
+
 async function execPressKey(input, tabId) {
   const originBefore = input.originAtQueue || (await currentOrigin(tabId));
+  const early = await pressKeyRefusal(input.keys, tabId);
+  if (early) return early;
   try {
     await ensureAttached(tabId, await currentOrigin(tabId));
     const originNow = await currentOrigin(tabId);
     if (originBefore && originNow && originBefore !== originNow) {
       return { ok: false, error: 'tab navigated mid-action, aborted' };
     }
+    // Focus can move while the debugger attaches: look again right before
+    // the trusted key event goes out.
+    const late = await pressKeyRefusal(input.keys, tabId);
+    if (late) return late;
     await cdp.pressKeys(tabId, input.keys);
     return { ok: true, result: { pressed: input.keys } };
   } catch (err) {
     if (isDebuggerUnavailable(err)) {
+      const late = await pressKeyRefusal(input.keys, tabId);
+      if (late) return late;
       const res = await chrome.tabs.sendMessage(tabId, {
         type: MSG.CS_SYNTHETIC_ACTION, action: 'keys', keys: input.keys,
       });
       if (res?.ok) return { ok: true, result: { pressed: input.keys, fallback: true } };
+      if (res && /password\/payment field/.test(res.error || '')) return { ok: false, error: SENSITIVE_TYPE_REFUSAL };
       return { ok: false, error: res?.error || 'Synthetic key-press fallback failed.' };
     }
     return { ok: false, error: describeError(err) };

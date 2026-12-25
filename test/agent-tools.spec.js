@@ -21,6 +21,7 @@ const os = require('node:os');
 const vm = require('node:vm');
 const http = require('node:http');
 const { test, expect, chromium } = require('@playwright/test');
+const { makePdf } = require('./make-pdf.js');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const FIND_TEXT_FILE = path.join(REPO_ROOT, 'src', 'content', 'find-text.js');
@@ -345,8 +346,77 @@ const LINKS_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>Link
 <p><a href="/items/7" data-method="post">Mark item 7</a></p>
 </body></html>`;
 
+
+// Fields the agent must never fill (QA #2223 found the first four marked
+// sensitive:false), next to look-alikes it must still fill: eCourts case and
+// CNR numbers, a search box, an Indian postal "PIN code", a ration card.
+const SENSITIVE_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>Fields</title></head>
+<body>
+<form id="pay" onsubmit="return false">
+<p><label for="cardno">Credit card number</label><input id="cardno" name="field1"></p>
+<p><label>Expiry month <select id="expm" autocomplete="cc-exp-month"><option>01</option><option>02</option></select></label></p>
+<p><label for="expy">Expiry year</label><select id="expy" name="y"><option>2027</option><option>2028</option></select></p>
+<p><label for="paynote">Card number and CVV</label><textarea id="paynote"></textarea></p>
+<p><label for="cvv">CVV</label><input id="cvv" name="c" inputmode="numeric"></p>
+<p><input id="iban" placeholder="IBAN"></p>
+<p><span id="acct-l">Bank account number</span><input id="acct" aria-labelledby="acct-l"></p>
+<p><label for="atmpin">ATM PIN</label><input id="atmpin" name="pin1"></p>
+<div id="cardedit" contenteditable="true" role="textbox" aria-label="Card number" style="min-height:20px;border:1px solid #ccc"></div>
+</form>
+<p><label for="otpbox">Verification code</label><textarea id="otpbox"></textarea></p>
+<p><label for="otpname">Code</label><input id="otpname" name="one_time_code"></p>
+<p><input id="cap" name="txtCaptchaAnswer" aria-label="Characters shown"></p>
+<hr>
+<p><label for="caseno">Case number</label><input id="caseno"></p>
+<p><label for="cnr">CNR number</label><input id="cnr" name="cnr_number"></p>
+<p><input id="find" type="search" aria-label="Search card payments"></p>
+<p><label for="q2">Search</label><input id="q2" name="q"></p>
+<p><label for="pincode">PIN code</label><input id="pincode" name="pin_code"></p>
+<p><label for="ration">Ration card number</label><input id="ration"></p>
+<p><label for="licexp">Licence expiry date</label><input id="licexp"></p>
+<p><label for="remarks2">Remarks</label><textarea id="remarks2">my password is not here</textarea></p>
+<p><label for="court">Court</label><select id="court"><option>Password Court</option><option>High Court</option></select></p>
+</body></html>`;
+
+// A password field with a form that shows SUBMITTED when it is sent, and a
+// password field inside a shadow root.
+const PASSWORD_FORM_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>Portal sign in</title></head>
+<body><h1>Portal</h1>
+<form id="f" onsubmit="event.preventDefault(); document.getElementById('status').textContent = 'SUBMITTED'">
+<label>User <input id="user" name="user"></label>
+<label>Password <input id="pw" type="password" name="pw"></label>
+<label>OTP <input id="otp" name="otp"></label>
+<button type="submit">Sign in</button>
+</form>
+<div id="host"></div>
+<p id="status">idle</p>
+<script>
+  const root = document.getElementById('host').attachShadow({ mode: 'open' });
+  root.innerHTML = '<input id="shadowpw" type="password" aria-label="Shadow password">';
+</script>
+</body></html>`;
+
+// A cause list PDF long enough to be cut like any long page, and one with
+// no text layer (a scan).
+const CAUSE_LIST_PAGES = [];
+for (let p = 1; p <= 40; p += 1) {
+  const lines = [`HIGH COURT OF JUDICATURE AT BOMBAY  CAUSE LIST  PAGE ${p}`];
+  for (let i = 1; i <= 30; i += 1) {
+    const item = (p - 1) * 30 + i;
+    lines.push(`${item}. WP/${1000 + item}/2026 Petitioner ${item} versus State of Maharashtra and others, for admission`);
+  }
+  if (p === 23) lines.push('Before the Hon\'ble Chief Justice: the matter of Sunita Rao v Municipal Corporation is taken up at 2.30 pm');
+  CAUSE_LIST_PAGES.push(lines);
+}
+const CAUSE_LIST_PDF = makePdf(CAUSE_LIST_PAGES);
+const SHORT_PDF = makePdf([['SUPREME COURT OF INDIA', 'Daily cause list for 2 January 2027'], ['Court No. 1', 'Item 4: Civil Appeal 123/2026']]);
+const SCAN_PDF = makePdf([[]]);
+
 function startFixtureServer() {
+  const pdfs = { '/cause-list.pdf': CAUSE_LIST_PDF, '/short.pdf': SHORT_PDF, '/scan.pdf': SCAN_PDF };
   const pages = {
+    '/sensitive': SENSITIVE_HTML,
+    '/password-form': PASSWORD_FORM_HTML,
     '/links': LINKS_HTML,
     '/judgment': judgmentHtml(),
     '/pdf-judgment': PDF_JUDGMENT_HTML,
@@ -356,6 +426,12 @@ function startFixtureServer() {
     '/fixtures': fs.readFileSync(LEGACY_FIXTURES_FILE, 'utf8'),
   };
   return http.createServer((req, res) => {
+    const pdf = pdfs[(req.url || '').split('?')[0]];
+    if (pdf) {
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': Buffer.byteLength(pdf) });
+      res.end(pdf);
+      return;
+    }
     const page = pages[(req.url || '').split('?')[0]];
     if (!page) {
       res.writeHead(404);
@@ -773,6 +849,146 @@ test.describe('agent tools — real extension, loopback fixtures', () => {
     await expect(page.locator('#otp')).toHaveValue('');
   });
 
+  test('sensitive fields: card, expiry, payment and OTP textareas and selects are refused; case numbers, search and PIN codes are not', async () => {
+    await gotoTab(allowedUrl('/sensitive'));
+    const res = await sw$({ type: 'EXTRACT_PAGE', tabId, mode: 'interactive' });
+    const byId = {};
+    for (const el of res.elements || []) {
+      const id = await page.evaluate((r) => document.querySelector(`[data-lexi-ref="${r}"]`)?.id || '', el.ref);
+      if (id) byId[id] = el;
+    }
+    const sensitive = ['cardno', 'expm', 'expy', 'paynote', 'cvv', 'iban', 'acct', 'atmpin', 'otpbox', 'otpname', 'cap'];
+    const plain = ['caseno', 'cnr', 'find', 'q2', 'pincode', 'ration', 'licexp', 'remarks2', 'court'];
+    for (const id of sensitive) {
+      expect(byId[id], `#${id} in the index`).toBeTruthy();
+      expect(byId[id].sensitive, `#${id} sensitive`).toBe(true);
+    }
+    for (const id of plain) {
+      expect(byId[id], `#${id} in the index`).toBeTruthy();
+      expect(byId[id].sensitive, `#${id} not sensitive`).toBe(false);
+    }
+
+    // The tools refuse them: type into the card input / payment textarea /
+    // OTP textarea, pick a payment expiry.
+    for (const id of ['cardno', 'paynote', 'otpbox']) {
+      const typed = await exec('type_text', { ref: byId[id].ref, text: '4111111111111111' });
+      expect(typed.ok, id).toBe(false);
+      expect(typed.error).toBe('Refusing to type into a password or payment field. Call ask_user instead.');
+      await expect(page.locator(`#${id}`)).toHaveValue('');
+    }
+    for (const id of ['expm', 'expy']) {
+      const picked = await exec('select_option', { ref: byId[id].ref, option: id === 'expm' ? '02' : '2028' });
+      expect(picked.ok, id).toBe(false);
+    }
+    await expect(page.locator('#expm')).toHaveValue('01');
+    await expect(page.locator('#expy')).toHaveValue('2027');
+
+    // ...and still fill the plain ones.
+    const caseNo = await exec('type_text', { ref: byId.caseno.ref, text: 'WP 123/2026' });
+    expect(caseNo.ok, JSON.stringify(caseNo)).toBe(true);
+    await expect(page.locator('#caseno')).toHaveValue('WP 123/2026');
+    const pin = await exec('type_text', { ref: byId.pincode.ref, text: '151001' });
+    expect(pin.ok, JSON.stringify(pin)).toBe(true);
+  });
+
+  test('press_key without the debugger: no characters or Enter into a focused password, OTP or card field; Tab and arrows still work', async () => {
+    const refusal = 'Refusing to type into a password or payment field. Call ask_user instead.';
+    // Enter is a SUBMIT: put the user's approval of the call on record (as
+    // in the QA run), so the sensitive-field rule is what stops it.
+    let n = 0;
+    const pressApproved = async (keys) => {
+      const toolUseId = `t_key_${Date.now()}_${(n += 1)}`;
+      await panel.evaluate(
+        async ({ origin, id }) => {
+          const { grantSite } = await import('/src/background/permission-manager.js');
+          await grantSite(origin, { classes: ['SUBMIT', 'KEY', 'SELECT_TEXT'], duration: 'once', toolUseId: id });
+        },
+        { origin: new URL(allowedUrl('/')).origin, id: toolUseId },
+      );
+      return sw$({ type: 'EXEC_TOOL', tabId, toolUseId, name: 'press_key', input: { keys } });
+    };
+    await gotoTab(allowedUrl('/password-form'));
+    for (const sel of ['#pw', '#otp']) {
+      await page.focus(sel);
+      for (const keys of ['a', 'Enter', 'Backspace', 'ctrl+v', 'shift+A', 'Space']) {
+        const r = await pressApproved(keys);
+        expect(r.ok, `${sel} ${keys}`).toBe(false);
+        expect(r.error).toBe(refusal);
+      }
+      await expect(page.locator(sel)).toHaveValue('');
+    }
+    await expect(page.locator('#status')).toHaveText('idle');
+
+    // A password field inside a shadow root counts too.
+    await page.focus('#host >> #shadowpw');
+    expect((await pressApproved('x')).error).toBe(refusal);
+
+    // Navigation keys only move focus or the caret.
+    await page.focus('#pw');
+    for (const keys of ['Tab', 'shift+Tab', 'Escape', 'ArrowLeft', 'End']) {
+      const r = await exec('press_key', { keys });
+      expect(r.ok, `${keys}: ${JSON.stringify(r)}`).toBe(true);
+    }
+    await expect(page.locator('#status')).toHaveText('idle');
+
+    // Not a sensitive field: keys go through as before.
+    await page.focus('#user');
+    const plainKey = await pressApproved('a');
+    expect(plainKey.ok, JSON.stringify(plainKey)).toBe(true);
+
+    // A contenteditable card box (not in the element index) is guarded too.
+    await gotoTab(allowedUrl('/sensitive'));
+    await page.focus('#cardedit');
+    expect((await pressApproved('4')).error).toBe(refusal);
+    await expect(page.locator('#cardedit')).toHaveText('');
+  });
+
+  test('read_page on a PDF tab returns its text with [Page n] markers, cut like a long page; find_text finds the page', async () => {
+    await gotoTab(allowedUrl('/short.pdf'));
+    const short = await exec('read_page', { mode: 'text' });
+    expect(short.ok, JSON.stringify(short)).toBe(true);
+    expect(short.result.truncated).toBe(false);
+    expect(short.result.pdf).toEqual({ pages: 2, pagesRead: 2 });
+    expect(short.result.text).toMatch(/^\[Page 1\]\nSUPREME COURT OF INDIA/);
+    expect(short.result.text).toContain('[Page 2]\nCourt No. 1');
+    expect(short.result.text).toContain('Item 4: Civil Appeal 123/2026');
+
+    await gotoTab(allowedUrl('/cause-list.pdf'));
+    const both = await exec('read_page', { mode: 'both' });
+    expect(both.ok, JSON.stringify(both).slice(0, 300)).toBe(true);
+    const long = both.result;
+    expect(long.pdf).toEqual({ pages: 40, pagesRead: 40 });
+    expect(long.truncated).toBe(true);
+    expect(long.text.length).toBeLessThanOrEqual(48000 + 40);
+    expect(long.text).toContain('…[truncated]…');
+    expect(long.text.startsWith('[Page 1]\nHIGH COURT OF JUDICATURE AT BOMBAY')).toBe(true);
+    expect(long.text).toContain('[Page 40]');
+    expect(long.text).toContain('1200. WP/2200/2026');
+
+    // find_text searches the whole PDF, including the part read_page cut.
+    expect(long.text).not.toContain('Sunita Rao');
+    const found = await exec('find_text', { query: 'the matter of Sunita Rao v Municipal Corporation' });
+    expect(found.ok, JSON.stringify(found)).toBe(true);
+    expect(found.result.match).toBe('exact');
+    expect(found.result.results[0]).toMatchObject({ page: '23', ref: null });
+    expect(found.result.results[0].snippet).toContain('Sunita Rao');
+
+    // A PDF with no text layer fails clearly instead of returning nothing.
+    await gotoTab(allowedUrl('/scan.pdf'));
+    const scan = await exec('read_page', { mode: 'text' });
+    expect(scan.ok).toBe(false);
+    expect(scan.error).toMatch(/no text layer/);
+    const scanFind = await exec('find_text', { query: 'anything' });
+    expect(scanFind.ok).toBe(false);
+
+    // An ordinary page still reads from the DOM.
+    await gotoTab(allowedUrl('/form'));
+    const html = await exec('read_page', { mode: 'text' });
+    expect(html.ok).toBe(true);
+    expect(html.result.pdf).toBeUndefined();
+    expect(html.result.text).toContain('District');
+  });
+
 });
 
 // Trusted input (chrome.debugger granted and Agent Mode enabled on the site):
@@ -862,5 +1078,44 @@ test.describe('agent tools — trusted typing', () => {
     const cleared = await exec('type_text', { ref: search.ref, text: '' });
     expect(cleared.ok, JSON.stringify(cleared)).toBe(true);
     expect(await page.inputValue('#q')).toBe('');
+  });
+
+  test('press_key with the debugger (trusted keys): a focused password field gets no characters and no Enter', async () => {
+    const sw$ = (message) => panel.evaluate((m) => window.__sw(m), message);
+    const exec = (name, input) => sw$({ type: 'EXEC_TOOL', tabId, toolUseId: `t_${Date.now()}`, name, input });
+    let n = 0;
+    const pressApproved = async (keys) => {
+      const toolUseId = `t_tkey_${Date.now()}_${(n += 1)}`;
+      await panel.evaluate(
+        async ({ origin, id }) => {
+          const { grantSite } = await import('/src/background/permission-manager.js');
+          await grantSite(origin, { classes: ['SUBMIT', 'KEY', 'SELECT_TEXT'], duration: 'once', toolUseId: id });
+        },
+        { origin: fixtureOrigin, id: toolUseId },
+      );
+      return sw$({ type: 'EXEC_TOOL', tabId, toolUseId, name: 'press_key', input: { keys } });
+    };
+    await page.goto(`${fixtureOrigin}/password-form`, { waitUntil: 'load' });
+    await page.focus('#pw');
+    for (const keys of ['a', 'Enter', 'ctrl+v']) {
+      const r = await pressApproved(keys);
+      expect(r.ok, `${keys}: ${JSON.stringify(r)}`).toBe(false);
+      expect(r.error).toBe('Refusing to type into a password or payment field. Call ask_user instead.');
+    }
+    expect(await page.inputValue('#pw')).toBe('');
+    await expect(page.locator('#status')).toHaveText('idle');
+
+    const tab = await pressApproved('Tab');
+    expect(tab.ok, JSON.stringify(tab)).toBe(true);
+    expect(tab.result.fallback).toBeUndefined(); // the trusted path ran
+    // Tab moved focus to the OTP box: still sensitive.
+    expect((await pressApproved('1')).ok).toBe(false);
+    expect(await page.inputValue('#otp')).toBe('');
+
+    // In a plain field the trusted key goes in.
+    await page.focus('#user');
+    const typed = await pressApproved('k');
+    expect(typed.ok, JSON.stringify(typed)).toBe(true);
+    expect(await page.inputValue('#user')).toBe('k');
   });
 });
