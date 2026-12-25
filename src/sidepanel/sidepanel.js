@@ -39,7 +39,7 @@ import {
   scrubOutbound,
 } from '../prompts/system-prompts.js';
 import { QUICK_ACTIONS, SECONDARY } from '../prompts/quick-action-templates.js';
-import { createRenderer, collectSources } from './chat-render.js';
+import { createRenderer, collectSources, svgIcon } from './chat-render.js';
 import { streamProductChat, questionCardText, blocksText } from './product-chat-client.js';
 import {
   capturePage,
@@ -723,10 +723,14 @@ async function openChat(id) {
     clearChatSession();
     productConversationId = chat.id;
     productConversationUuid = chat.id;
+    // Whether every answer came back with its documents and sources (the
+    // endpoint sends text only today), for the closing block's wording.
+    let complete = true;
     for (const turn of chat.messages) {
       if (turn.role === 'user') {
         renderer.appendUser(turn.text);
       } else {
+        if (!Array.isArray(turn.artifacts)) complete = false;
         const handle = renderer.startAssistant();
         handle.pushDelta(turn.text);
         // Documents the answer made, when the endpoint lists them.
@@ -737,10 +741,11 @@ async function openChat(id) {
           handle.addSources([...(turn.citations || []), ...(turn.sources || [])]);
         }
         handle.finalize({ reopened: true });
+        if (handle.missingSources) complete = false;
       }
     }
-    // A saved chat comes back as text only: its documents and sources live in Lexi.
-    if (chat.messages.length) renderer.appendOpenInLexi(chatPageUrl());
+    // One closing block for the whole chat: its documents and sources live in Lexi.
+    if (chat.messages.length) renderer.appendOpenInLexi(chatPageUrl(), { complete });
     setChatTitle(chat.name);
     el.messages.scrollTop = el.messages.scrollHeight;
     el.promptInput.focus();
@@ -2020,6 +2025,11 @@ function appendNoteCard({ dot, title, sub, full, actions = [] }) {
       btn.type = 'button';
       btn.className = 'lexi-ask-btn';
       btn.textContent = action.label;
+      // "Open in Lexi" opens a new tab: it carries the out arrow.
+      if (action.out) {
+        btn.classList.add('lexi-ask-out');
+        btn.appendChild(svgIcon('out', 12));
+      }
       btn.addEventListener('click', action.onClick);
       row.appendChild(btn);
     }
@@ -2081,7 +2091,7 @@ function appendFailureNote(note, handle, userMessage, opts) {
   if (note.openInLexi) {
     const link = artifactDeepLink() || channelConfig.connect_origin || '';
     if (/^https?:\/\//i.test(link)) {
-      actions.push({ label: 'Open in Lexi', onClick: () => chrome.tabs.create({ url: link }) });
+      actions.push({ label: 'Open in Lexi', out: true, onClick: () => chrome.tabs.create({ url: link }) });
     }
   }
   card = appendNoteCard({ dot: note.dot, title: note.title, sub: note.sub, full: note.full, actions });

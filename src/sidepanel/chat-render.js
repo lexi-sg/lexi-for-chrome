@@ -115,14 +115,23 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 }
 
+/** A marker as copied text: "[1]", with one space before the first marker of
+ *  a run that follows a word, so "footing[1][2]." pastes as "footing [1][2]." */
+function citeText(cite) {
+  const run = cite.parentNode;
+  const first = run && run.classList && run.classList.contains('lexi-cite-run') && run.querySelector('.lexi-cite') === cite;
+  const lead = first && (cite.previousSibling || run.previousSibling) ? ' ' : '';
+  return `${lead}[${cite.textContent}]`;
+}
+
 /** A node's text as it should be copied: source markers as "[1]", the
  *  "Row 3" stand-in for an empty first cell left out. */
 function plainText(node) {
   let out = '';
   for (const child of node.childNodes) {
-    if (child.nodeType === Node.TEXT_NODE) out += child.nodeValue.replace(/\u2060/g, '').replace(/\u00a0/g, ' ');
+    if (child.nodeType === Node.TEXT_NODE) out += child.nodeValue;
     else if (child.nodeType === Node.ELEMENT_NODE) {
-      if (child.classList.contains('lexi-cite')) out += `[${child.textContent}]`;
+      if (child.classList.contains('lexi-cite')) out += citeText(child);
       else if (child.classList.contains('lexi-row-ph')) continue;
       else out += plainText(child);
     }
@@ -219,13 +228,36 @@ function citeFor(state, tag) {
   return entry;
 }
 
-/** Replaces the source markers in markdown with "[1]" for a plain-text copy. */
+/** Replaces the source markers in markdown with "[1]" for a plain-text copy,
+ *  written as the panel shows a run: "footing [1][2]." (one space before the
+ *  run, none inside it or before the punctuation after it). */
 function numberMarkers(text, state) {
-  return text.replace(CITE_TAG_RE, (m) => {
-    const parts = CITE_PARTS.exec(m);
+  let out = '';
+  let at = 0;
+  let inRun = false;
+  for (const m of text.matchAll(CITE_TAG_RE)) {
+    const parts = CITE_PARTS.exec(m[0]);
     const entry = state && parts && state.byTag.get(parts[1]);
-    return entry ? `[${entry.n}]` : m;
-  });
+    let gap = text.slice(at, m.index);
+    if (!entry) {
+      out += gap + m[0];
+      inRun = false;
+    } else {
+      if (inRun && /^[ \t]*$/.test(gap)) gap = '';
+      else if (inRun) gap = gap.replace(/^\s+(?=[.,;:!?)\]])/, '');
+      if (!inRun || gap) {
+        gap = gap.replace(/[ \t]+$/, '');
+        if (gap && !/[\s([]$/.test(gap)) gap += ' ';
+        else if (!gap && /\S$/.test(out)) gap = ' ';
+      }
+      out += gap + `[${entry.n}]`;
+      inRun = true;
+    }
+    at = m.index + m[0].length;
+  }
+  let rest = text.slice(at);
+  if (inRun) rest = rest.replace(/^\s+(?=[.,;:!?)\]])/, '');
+  return out + rest;
 }
 
 /**
@@ -237,7 +269,7 @@ function numberMarkers(text, state) {
  *   appendUser: (text: string) => HTMLElement,
  *   startAssistant: () => AssistantHandle,
  *   appendSystemNote: (text: string) => HTMLElement,
- *   appendOpenInLexi: (url: string) => HTMLElement|null,
+ *   appendOpenInLexi: (url: string, opts?: { complete?: boolean }) => HTMLElement|null,
  * }}
  */
 export function createRenderer(containerEl, options = {}) {
@@ -276,13 +308,28 @@ export function createRenderer(containerEl, options = {}) {
     return el;
   }
 
-  /** "Open this chat in Lexi", once at the end of a reopened chat. */
-  function appendOpenInLexi(url) {
+  /**
+   * The one closing block of a reopened chat: "Open this chat in Lexi", with a
+   * line saying documents and sources are there unless the chat came back
+   * with all of them (`complete`).
+   * @param {string} url
+   * @param {{ complete?: boolean }} [opts]
+   */
+  function appendOpenInLexi(url, opts = {}) {
     const link = openInLexiLink(url);
     if (!link) return null;
-    containerEl.appendChild(link);
+    const end = document.createElement('div');
+    end.className = 'lexi-reopen-end';
+    if (!opts.complete) {
+      const text = document.createElement('span');
+      text.className = 'lexi-reopen-text';
+      text.textContent = 'Documents and sources for this chat are in Lexi.';
+      end.appendChild(text);
+    }
+    end.appendChild(link);
+    containerEl.appendChild(end);
     scrollToBottom();
-    return link;
+    return end;
   }
 
   /**
@@ -304,7 +351,7 @@ export function createRenderer(containerEl, options = {}) {
 
     const caret = document.createElement('span');
     caret.className = 'lexi-caret';
-    root.appendChild(caret);
+    body.appendChild(caret);
 
     let raw = '';
     let rafHandle = null;
@@ -324,15 +371,35 @@ export function createRenderer(containerEl, options = {}) {
     const sourceMap = new Map();
     let sourcesSupplied = false;
     let cites = createCiteState(sourceMap);
+    // Set at finalize: the answer has markers but no source data to list.
+    let missingSources = false;
 
     function render(final) {
       cites = createCiteState(sourceMap);
-      renderMarkdown(body, raw, { cites, final });
+      renderMarkdown(body, raw, { cites, final, width: body.clientWidth });
+    }
+
+    /** The caret sits at the end of the text (inside its last block), so a
+     *  card or status line under the body never leaves it on a line of its
+     *  own. After a table or code block it is left out for that frame. */
+    function placeCaret() {
+      let target = body;
+      while (target.lastElementChild && /^(UL|OL|BLOCKQUOTE|LI)$/.test(target.lastElementChild.tagName)) {
+        target = target.lastElementChild;
+      }
+      const last = target.lastElementChild;
+      if (last && (last.matches('.lexi-table, pre, hr') || last.tagName === 'DIV')) {
+        caret.remove();
+        return;
+      }
+      if (last && /^(P|H[1-6])$/.test(last.tagName)) target = last;
+      target.appendChild(caret);
     }
 
     function flush() {
       rafHandle = null;
       render(false);
+      placeCaret();
       scrollToBottom();
     }
 
@@ -405,7 +472,7 @@ export function createRenderer(containerEl, options = {}) {
     }
 
     /** The Sources list under the answer (and under its document cards). */
-    function renderSources(inlineLink) {
+    function renderSources(reopened) {
       const cited = cites.order;
       let items;
       if (cited.length) items = cited.map((e) => ({ n: e.n, src: e.src }));
@@ -413,9 +480,11 @@ export function createRenderer(containerEl, options = {}) {
       else return null;
 
       if (!items.some((it) => it.src)) {
+        missingSources = true;
+        // A reopened chat says it once, in the block at its end.
+        if (reopened) return null;
         // Markers but no source data: point to the chat in Lexi instead.
-        // (A reopened chat has one "Open this chat in Lexi" at its end instead.)
-        const link = inlineLink ? chatLink() : null;
+        const link = chatLink();
         const line = document.createElement('div');
         line.className = 'lexi-sources lexi-sources-fallback';
         line.append(document.createTextNode('Sources for this answer are in Lexi.'));
@@ -464,16 +533,16 @@ export function createRenderer(containerEl, options = {}) {
      *  markdown, markers as [1], with the sources listed at the end. */
     function buildAnswerCopy() {
       const clone = body.cloneNode(true);
-      for (const n of clone.querySelectorAll('.lexi-cite')) n.replaceWith(`[${n.textContent}]`);
+      const marks = [...clone.querySelectorAll('.lexi-cite')].map((n) => [n, citeText(n)]);
+      for (const [n, label] of marks) n.replaceWith(label);
+      for (const run of clone.querySelectorAll('.lexi-cite-run')) run.replaceWith(...run.childNodes);
       for (const n of clone.querySelectorAll('.lexi-table-bar, .lexi-table-more, .lexi-row-ph')) n.remove();
       for (const n of clone.querySelectorAll('*')) {
         for (const attr of [...n.attributes]) {
           if (!(n.tagName === 'A' && attr.name === 'href')) n.removeAttribute(attr.name);
         }
       }
-      // The no-break space / word joiner that keep markers on their line are
-      // layout only.
-      let html = clone.innerHTML.replace(/\u2060/g, '').replace(/&nbsp;(?=\[\d+\])/g, ' ');
+      let html = clone.innerHTML;
       let text = numberMarkers(raw.trim(), cites);
       const listed = cites.order.filter((e) => e.src);
       if (listed.length) {
@@ -651,9 +720,12 @@ export function createRenderer(containerEl, options = {}) {
         if (!statusLine) {
           statusLine = document.createElement('div');
           statusLine.className = 'lexi-status-line';
-          root.insertBefore(statusLine, caret);
+          root.appendChild(statusLine);
         }
         statusLine.textContent = message;
+        // "Connection dropped. Reconnecting…" reads as status, with a pulse dot.
+        if (/Reconnecting…$/.test(message)) statusLine.dataset.kind = 'reconnect';
+        else delete statusLine.dataset.kind;
         scrollToBottom();
       },
 
@@ -687,8 +759,12 @@ export function createRenderer(containerEl, options = {}) {
 
         if (opts.injectionFlagged) {
           const flag = document.createElement('div');
-          flag.className = 'lexi-injection-flag';
-          flag.textContent = 'This page contains a hidden instruction. Lexi ignored it.';
+          flag.className = 'lexi-note lexi-injection-flag';
+          flag.dataset.kind = 'warn';
+          const dot = document.createElement('span');
+          dot.className = 'lexi-note-dot';
+          dot.setAttribute('aria-hidden', 'true');
+          flag.append(dot, document.createTextNode('This page contains a hidden instruction. Lexi ignored it.'));
           root.insertBefore(flag, body);
         }
 
@@ -715,7 +791,7 @@ export function createRenderer(containerEl, options = {}) {
 
         caret.remove();
 
-        const sources = renderSources(!opts.reopened);
+        const sources = renderSources(!!opts.reopened);
         if (sources) root.appendChild(sources);
 
         if (raw.trim()) {
@@ -741,6 +817,11 @@ export function createRenderer(containerEl, options = {}) {
           thinkingLine = null;
         }
         return !raw.trim() && !toolSteps && !artifactsWrap && !root.querySelector('.lexi-msg-image');
+      },
+
+      /** True once finalized with markers but no source data to list. */
+      get missingSources() {
+        return missingSources;
       },
 
       /** The message's root element. */
@@ -897,7 +978,9 @@ let renderCtx = null;
  */
 export function renderMarkdown(container, raw, opts) {
   const outer = renderCtx;
-  if (opts || !renderCtx) renderCtx = { cites: (opts && opts.cites) || null, final: !!(opts && opts.final) };
+  if (opts || !renderCtx) {
+    renderCtx = { cites: (opts && opts.cites) || null, final: !!(opts && opts.final), width: (opts && opts.width) || 0 };
+  }
   try {
     container.textContent = '';
     const blocks = splitBlocks(raw);
@@ -1119,9 +1202,14 @@ function renderList(lines) {
   return list;
 }
 
-// A table over this many rows opens with only the first few showing.
+// A table over this many rows opens with only the first few showing. A
+// record is five times taller than a grid row, so records collapse sooner.
 const TABLE_COLLAPSE_OVER = 12;
 const TABLE_COLLAPSED_ROWS = 8;
+const RECORD_COLLAPSE_OVER = 6;
+const RECORD_COLLAPSED_ROWS = 4;
+// Three columns read as records below this message width (see sidepanel.css).
+const RECORD_BELOW_PX = 420;
 const EMPTY_CELL_RE = /^\s*(?:-+|—|–|n\/?a|)\s*$/i;
 
 /**
@@ -1172,9 +1260,20 @@ function renderTable(lines) {
   thead.appendChild(headRow);
   table.appendChild(thead);
 
+  const width = (renderCtx && renderCtx.width) || 0;
+  const records = cols >= 4 || (cols === 3 && width > 0 && width < RECORD_BELOW_PX);
+  const collapseOver = records ? RECORD_COLLAPSE_OVER : TABLE_COLLAPSE_OVER;
+  const collapsedRows = records ? RECORD_COLLAPSED_ROWS : TABLE_COLLAPSED_ROWS;
+  // A first column that repeats (a party, a category) is no heading for its
+  // record: it becomes a small label above the second cell.
+  if (cols >= 3 && bodyRows.length >= 4) {
+    const distinct = new Set(bodyRows.map((r) => stripInline(r[0] || '').toLowerCase())).size;
+    if (distinct < bodyRows.length * 0.6) wrap.dataset.head = 'category';
+  }
+
   const tbody = document.createElement('tbody');
   tbody.setAttribute('role', 'rowgroup');
-  const collapse = final && bodyRows.length > TABLE_COLLAPSE_OVER;
+  const collapse = final && bodyRows.length > collapseOver;
   bodyRows.forEach((row, r) => {
     const tr = document.createElement('tr');
     tr.setAttribute('role', 'row');
@@ -1203,7 +1302,7 @@ function renderTable(lines) {
       td.appendChild(value);
       tr.appendChild(td);
     }
-    if (collapse && r >= TABLE_COLLAPSED_ROWS) tr.hidden = true;
+    if (collapse && r >= collapsedRows) tr.hidden = true;
     tbody.appendChild(tr);
   });
   table.appendChild(tbody);
@@ -1284,8 +1383,51 @@ const IS_CITE = whole(CITE_TAG);
 const IS_URL = whole(URL_TOKEN);
 const LINK_PARTS = /^\[([^\]]+)\]\(([^)]+)\)$/;
 
-const NBSP = '\u00a0';
-const WORD_JOINER = '\u2060';
+// Punctuation that belongs after a run of source markers ("footing[1][2].").
+const CITE_TRAIL_RE = /^[.,;:!?)\]]+/;
+
+/**
+ * The run a source marker joins: the open one at the end of `el`, or a new
+ * `.lexi-cite-run` that takes the word before the marker with it, so a word,
+ * its markers and the punctuation after them never break across lines.
+ */
+function citeRun(el) {
+  const last = el.lastChild;
+  if (last && last.nodeType === Node.ELEMENT_NODE && last.classList.contains('lexi-cite-run')) return last;
+  const run = document.createElement('span');
+  run.className = 'lexi-cite-run';
+  if (last && last.nodeType === Node.TEXT_NODE) {
+    const m = /(\S+)\s*$/.exec(last.nodeValue);
+    if (m) {
+      last.nodeValue = last.nodeValue.slice(0, m.index);
+      run.appendChild(document.createTextNode(m[1]));
+    } else {
+      last.nodeValue = last.nodeValue.replace(/\s+$/, '');
+    }
+    if (!last.nodeValue) last.remove();
+  }
+  el.appendChild(run);
+  return run;
+}
+
+/** Plain text between inline tokens. After a marker run, leading punctuation
+ *  joins the run, and the space between two markers ("[WS1] [WS2]") goes. */
+function appendPlain(el, text, nextToken) {
+  const last = el.lastChild;
+  if (last && last.nodeType === Node.ELEMENT_NODE && last.classList.contains('lexi-cite-run')) {
+    if (/^\s+$/.test(text) && nextToken && IS_CITE.test(nextToken)) {
+      const m = CITE_PARTS.exec(nextToken);
+      if (m && citeFor(renderCtx && renderCtx.cites, m[1])) return;
+    }
+    const trail = CITE_TRAIL_RE.exec(text.replace(/^\s+(?=[.,;:!?)\]])/, ''));
+    if (trail) {
+      last.appendChild(document.createTextNode(trail[0]));
+      text = text.replace(/^\s*/, '').slice(trail[0].length);
+      if (!text) return;
+    }
+  }
+  el.appendChild(document.createTextNode(text));
+}
 
 /** Splits a bare URL from the punctuation that ends the sentence around it:
  *  ". , ; : ! ?" and a closing ")" or "]" with no opening one in the URL. */
@@ -1332,7 +1474,7 @@ function appendInline(el, text) {
     if (!part) return;
     // split() puts the matched tokens at odd indexes, plain text between.
     if (index % 2 === 0) {
-      el.appendChild(document.createTextNode(part));
+      appendPlain(el, part, parts[index + 1]);
       return;
     }
 
@@ -1346,6 +1488,8 @@ function appendInline(el, text) {
     if (IS_CODE.test(part)) {
       const code = document.createElement('code');
       code.textContent = part.slice(1, -1);
+      // Short code (a date, a section number) stays on one line.
+      if (code.textContent.length <= 24) code.className = 'lexi-code-short';
       el.appendChild(code);
       return;
     }
@@ -1372,15 +1516,7 @@ function appendInline(el, text) {
         el.appendChild(document.createTextNode(part));
         return;
       }
-      // Keep a marker on the line of the word it cites: the space before it
-      // becomes a no-break space, and markers in a run are joined.
-      const prev = el.lastChild;
-      if (prev && prev.nodeType === Node.TEXT_NODE && / $/.test(prev.nodeValue)) {
-        prev.nodeValue = `${prev.nodeValue.slice(0, -1)}${NBSP}`;
-      } else if (prev) {
-        el.appendChild(document.createTextNode(WORD_JOINER));
-      }
-      el.appendChild(renderCite(entry, parts[2]));
+      citeRun(el).appendChild(renderCite(entry, parts[2]));
       return;
     }
 
