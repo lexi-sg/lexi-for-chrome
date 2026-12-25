@@ -1402,7 +1402,15 @@ const CITE_TRAIL_RE = /^[.,;:!?)\]]+/;
  * its markers and the punctuation after them never break across lines.
  */
 function citeRun(el) {
-  const last = el.lastChild;
+  let last = el.lastChild;
+  // "*Lele* [WS4]": the space before the marker goes, and the emphasis is
+  // what the marker sits against.
+  if (last && last.nodeType === Node.TEXT_NODE && !last.nodeValue.trim() && last.previousSibling
+    && last.previousSibling.nodeType === Node.ELEMENT_NODE && !last.previousSibling.classList.contains('lexi-cite-run')) {
+    const prev = last.previousSibling;
+    last.remove();
+    last = prev;
+  }
   if (last && last.nodeType === Node.ELEMENT_NODE && last.classList.contains('lexi-cite-run')) return last;
   const run = document.createElement('span');
   run.className = 'lexi-cite-run';

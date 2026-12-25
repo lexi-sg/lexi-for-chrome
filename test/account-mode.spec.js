@@ -1768,14 +1768,20 @@ test.describe('context line: what the next message reads', () => {
       const h = r.startAssistant();
       h.pushDelta('Later enforced in *Medha Kotwal Lele*[WS4]. Done.');
       h.finalize();
+      const h2 = r.startAssistant();
+      h2.pushDelta('Enforced in *Medha Kotwal Lele* [WS4].');
+      h2.finalize();
+      const spaced = box.querySelectorAll('.lexi-cite-run')[1];
       const run = box.querySelector('.lexi-cite-run');
       return {
         runHtml: run ? run.innerHTML : null,
+        spacedHtml: spaced ? spaced.innerHTML : null,
         held: m.streamingText('Intro\n\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | half'),
         notTable: m.streamingText('A sentence | with a bar'),
       };
     });
     expect(out.runHtml).toMatch(/^<em>Medha Kotwal Lele<\/em><span class="lexi-cite"[^>]*>1<\/span>\.$/);
+    expect(out.spacedHtml).toMatch(/^<em>Medha Kotwal Lele<\/em><span class="lexi-cite"[^>]*>1<\/span>\.$/);
     expect(out.held.endsWith('| 1 | 2 |\n')).toBe(true);
     expect(out.notTable).toBe('A sentence | with a bar');
 
