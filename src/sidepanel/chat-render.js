@@ -751,6 +751,7 @@ export function createRenderer(containerEl, options = {}) {
             statusLine.remove();
             statusLine = null;
           }
+          root.classList.remove('lexi-is-waiting');
           return;
         }
         if (!statusLine) {
@@ -758,10 +759,31 @@ export function createRenderer(containerEl, options = {}) {
           statusLine.className = 'lexi-status-line';
           root.appendChild(statusLine);
         }
-        statusLine.textContent = message;
-        // "Connection dropped. Reconnecting…" reads as status, with a pulse dot.
-        if (/Reconnecting…$/.test(message)) statusLine.dataset.kind = 'reconnect';
-        else delete statusLine.dataset.kind;
+        // "Waiting for you in Chrome: <what to do>" (the bridge's wait for the
+        // user, a CAPTCHA or a sign-in): a row of its own with the reason, so
+        // the panel reads as waiting on them, not stalled.
+        const waitingFor = /^Waiting for you in Chrome:\s*(.*)$/s.exec(message);
+        if (waitingFor) {
+          statusLine.textContent = '';
+          const dot = document.createElement('span');
+          dot.className = 'lexi-wait-row-dot';
+          const words = document.createElement('span');
+          const title = document.createElement('strong');
+          title.textContent = 'Waiting for you in Chrome';
+          const reason = document.createElement('span');
+          reason.className = 'lexi-wait-row-reason';
+          reason.textContent = waitingFor[1];
+          words.append(title, reason);
+          statusLine.append(dot, words);
+          statusLine.dataset.kind = 'waiting';
+          root.classList.add('lexi-is-waiting');
+        } else {
+          statusLine.textContent = message;
+          root.classList.remove('lexi-is-waiting');
+          // "Connection dropped. Reconnecting…" reads as status, with a pulse dot.
+          if (/Reconnecting…$/.test(message)) statusLine.dataset.kind = 'reconnect';
+          else delete statusLine.dataset.kind;
+        }
         scrollToBottom();
       },
 

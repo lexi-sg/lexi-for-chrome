@@ -2256,6 +2256,45 @@ a.lexi-artifact-card:focus-visible {
   animation: lexi-note-pulse 1.2s ease-in-out infinite;
 }
 
+/* Waiting on the user in Chrome (a CAPTCHA, a sign-in): a row, not an aside. */
+.lexi-status-line[data-kind="waiting"] {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-style: normal;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--lexi-text);
+  margin-top: 8px;
+}
+.lexi-status-line[data-kind="waiting"] strong {
+  display: block;
+  font-weight: 600;
+}
+.lexi-wait-row-reason {
+  display: block;
+  color: var(--lexi-muted);
+}
+.lexi-wait-row-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  margin-top: 6px;
+  border-radius: 999px;
+  background: var(--lexi-warn);
+  animation: lexi-wait-row-pulse 1.6s ease-in-out infinite;
+}
+@keyframes lexi-wait-row-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lexi-wait-row-dot { animation: none; }
+}
+.lexi-is-waiting .lexi-caret {
+  display: none;
+}
+
 .lexi-context-banner {
   font-size: 11.5px;
   color: var(--lexi-warn-text);
