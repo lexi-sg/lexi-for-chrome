@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- When Chrome has downloaded a new version of Lexi, the toolbar icon shows a dot and the side panel shows "Update ready" with a Restart Lexi button. Lexi does not restart while it is working. Left alone, the update installs once no Lexi page is open and no browser session is held.
+
 ## 1.4.2
 
 - Stop in the side panel now also stops Lexi in the browser: the sessions that answer used end at once (scope cleared, the acting border and any waiting card off, debugger detached, the tab kept), a question on screen for them is withdrawn, and the server is told (`ended`, reason `user_stopped`). Later commands for them answer `user_stopped` until the next message.

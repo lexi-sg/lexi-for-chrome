@@ -29,10 +29,15 @@ const isBridge = !!process.env.LEXI_BRIDGE;
 // Side panel answer links (click opens in the current tab or next to it) -
 // test/panel-links.spec.js, opt-in behind LEXI_PANEL_LINKS.
 const isPanelLinks = !!process.env.LEXI_PANEL_LINKS;
+// A downloaded update: the cue and the restart that installs it -
+// test/update-ready.spec.js, opt-in behind LEXI_UPDATE.
+const isUpdate = !!process.env.LEXI_UPDATE;
 
 module.exports = {
   testDir: './test',
-  testMatch: isPanelLinks
+  testMatch: isUpdate
+    ? /update-ready\.spec\.js$/
+    : isPanelLinks
     ? /panel-links\.spec\.js$/
     : isBridge
     ? /bridge\.spec\.js$/

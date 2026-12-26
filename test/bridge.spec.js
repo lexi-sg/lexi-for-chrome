@@ -1154,6 +1154,24 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await user.close();
   });
 
+  test('a downloaded update does not restart Lexi while a session holds a tab', async () => {
+    expect((await mock.command('open', 'u1', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] })).ok).toBe(true);
+    await sw.evaluate(() => {
+      globalThis.__lexiSameWorker = true;
+      chrome.runtime.onUpdateAvailable.dispatch({ version: '99.0.0' });
+    });
+    await expect.poll(() => sw.evaluate(() => chrome.action.getBadgeText({}))).toBe('•');
+    await sw.evaluate(() => chrome.alarms.onAlarm.dispatch({ name: 'keepalive' }));
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(await sw.evaluate(() => globalThis.__lexiSameWorker)).toBe(true);
+    // No update waits for the tests after this one.
+    await sw.evaluate(async () => {
+      await chrome.storage.session.remove('lexi_update_ready');
+      await chrome.action.setBadgeText({ text: '' });
+    });
+    expect(await mock.command('close', 'u1', {})).toMatchObject({ ok: true });
+  });
+
   // -- focus_tab, wait_for_user (1.4.1) ------------------------------------
 
   test('focus_tab brings the session\'s background tab to the front', async () => {
