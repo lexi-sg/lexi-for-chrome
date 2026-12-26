@@ -456,8 +456,6 @@ body {
 /* ============================= UPDATE READY ============================= */
 
 #update-bar {
-  position: relative;
-  z-index: 41; /* over the sign-in screen: a signed-out user updates too */
   flex: 0 0 auto;
   display: flex;
   align-items: center;
@@ -468,6 +466,12 @@ body {
   border: 1px solid var(--lexi-field-border);
   border-radius: var(--lexi-r);
   font-size: 12.5px;
+}
+
+/* Over the sign-in screen, for a signed-out user; under chat history. */
+#update-bar:has(~ #signin-screen:not([hidden])) {
+  position: relative;
+  z-index: 41;
 }
 
 #update-bar-text {
