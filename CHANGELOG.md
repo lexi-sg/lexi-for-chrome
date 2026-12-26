@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.4.3
 
-- When Chrome has downloaded a new version of Lexi, the toolbar icon shows a dot and the side panel shows "Update ready" with a Restart Lexi button. Lexi does not restart while it is working. Left alone, the update installs once no Lexi page is open and no browser session is held.
+- When Chrome has downloaded a new version of Lexi, the toolbar icon shows a dot and the side panel shows "Update ready" with a Restart Lexi button. Lexi does not restart while it is working, and the text in your message box is still there when you open the panel again. Left alone, the update installs once no Lexi page is open and no browser session is held.
 
 ## 1.4.2
 
