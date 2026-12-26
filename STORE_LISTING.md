@@ -14,17 +14,16 @@ We ship the same product in two build tracks. Submit them in this order:
    (built by `node scripts/build-lite.mjs`). This is the **chat-only** variant:
    sign in with your Lexi account and get the "see + answer" product (explain
    clauses, flag risky terms, dates, summaries, Screenshot & ask) with **Agent
-   Mode compiled out**. Its manifest declares **no `debugger` permission and no
-   `tabs` or `<all_urls>` optional permissions** at all, so it stays in the Chrome Web
+   Mode compiled out**. Its manifest declares **no `debugger`, `tabs` or
+   `<all_urls>` permission** at all, so it stays in the Chrome Web
    Store's **fast automated-review lane**. Get the core product live and in
    users' hands quickly.
 
 2. **Then submit the FULL build as a version update** —
    `dist/lexi-for-chrome-1.0.0.zip` (built by `scripts/package.sh`). This adds
-   the off-by-default, per-site **Agent Mode** and therefore declares the
-   `debugger` permission at install (Chrome does not allow it as optional)
-   plus the `tabs` / `<all_urls>` **optional** permissions. Expect a
-   **manual review** because of `debugger`; the per-permission justifications
+   browser use by Lexi chat and therefore declares the `debugger`, `tabs` and
+   `<all_urls>` permissions at install. Expect a **manual review** because of
+   `debugger` and `<all_urls>`; the per-permission justifications
    further down this file are written for exactly that review.
 
 Both builds share one codebase and the same signed-in account model. The
@@ -33,10 +32,10 @@ flag (which removes every agent-mode entry point) and the trimmed manifest —
 the store title, description, and all listing copy below apply verbatim to
 both. Which ZIP is which:
 
-| ZIP | Build command | Agent Mode | Optional permissions | Review lane |
+| ZIP | Build command | Browser use | Extra permissions at install | Review lane |
 |---|---|---|---|---|
 | `dist/lexi-for-chrome-lite-1.0.0.zip` | `node scripts/build-lite.mjs` | compiled out | none | fast / automated |
-| `dist/lexi-for-chrome-1.0.0.zip` | `scripts/package.sh` | included (off by default) | `tabs`, `<all_urls>` (+ `debugger` at install) | manual |
+| `dist/lexi-for-chrome-1.0.0.zip` | `scripts/package.sh` | included (on when signed in) | `debugger`, `tabs`, `<all_urls>` | manual |
 
 ---
 
@@ -96,9 +95,8 @@ Productivity
 > text into the Lexi web app. It is never sold and never used to train
 > models on your data.
 >
-> **OPTIONAL AGENT MODE:** for power users, Lexi can also take actions in
-> the browser (click, type, fill forms) to help with tasks like completing
-> a filing. This is OFF by default, must be enabled per-site, shows a clear
+> **BROWSER TASKS:** Lexi can also take actions in the browser (open pages,
+> click, type, fill forms) when you ask it to. While it does, it shows a clear
 > "Lexi is acting" indicator plus Chrome's own debugging banner, and asks
 > once before it uses a site, unless you turn on Auto mode. It will never
 > enter passwords or card details. Model access
@@ -153,7 +151,7 @@ top.
 >   — the same chat history the web app shows — so they carry over between
 >   the two. This is intentional: it's the same Lexi, not a separate,
 >   disposable tool.
-> - If you enable the optional Agent Mode on a specific site, the same kind
+> - When you ask Lexi to do something in your browser, the same kind
 >   of perception data (page text, the interactive-element index, and
 >   occasionally a screenshot) is sent through Lexi's backend to decide what
 >   action to take next; the action itself (a click, a keystroke, a scroll)
@@ -172,13 +170,13 @@ top.
 
 ---
 
-## Agent Mode — off by default, per-site opt-in (data-use relevant excerpt)
+## Browser use — only for a task the user asks for, asked per site (data-use relevant excerpt)
 
-> Agent Mode (the ability for Lexi to click, type, or navigate on your
-> behalf) is **off by default on every site**. To use it, you must
-> explicitly click "Enable agent actions on this site" for that specific
-> site, which asks Chrome for access to that site. Lexi only attaches
-> Chrome's debugger to a tab on a site you enabled, and only for the task. While active, Chrome's own unsuppressable "this extension is
+> Lexi can click, type or navigate on your behalf while you are signed in,
+> and **only for a task you ask for**. Chrome grants Lexi access to your
+> sites when you install it; Lexi still asks you before it first uses a
+> site. It attaches Chrome's debugger only to the tab it is working in, and
+> only for the task. While active, Chrome's own unsuppressable "this extension is
 > debugging this browser" banner stays visible for the entire duration —
 > this is deliberately embraced as the primary transparency signal — and
 > Lexi additionally shows its own red "Lexi is acting — `<intent>`" bar
@@ -188,9 +186,8 @@ top.
 > downloading, making a payment or deleting something. If you turn on Auto
 > mode (off by default), Lexi uses any site and does all of these without
 > asking. Typing into password or payment-card fields is hard-blocked in
-> every mode, Auto included. Revoking a site's grant (from the options page) is
-> immediate and also removes the associated Chrome permission if no other
-> site still needs it.
+> every mode, Auto included. Removing a site
+> from the list in the options page is immediate.
 
 ---
 
@@ -222,8 +219,7 @@ justification fields.
 **`activeTab`**
 > Grants temporary, user-gesture-scoped access to only the tab the user is
 > actively viewing so Lexi can extract that page's text to answer legal
-> questions — no persistent all-sites access. This keeps the base extension
-> in the Chrome Web Store fast-review lane.
+> questions.
 
 **`scripting`**
 > Injects the read-only text/element extraction content scripts into the
@@ -234,7 +230,7 @@ justification fields.
 > Stores the user's signed-in Lexi session token (`chrome.storage.local`
 > with `setAccessLevel TRUSTED_CONTEXTS` so content scripts can never read
 > it), account info, model/approval-mode preferences, and per-site
-> agent-mode grants. Nothing is sent anywhere except to Lexi's own backend
+> site choices. Nothing is sent anywhere except to Lexi's own backend
 > under that account.
 
 **`alarms`**
@@ -243,8 +239,7 @@ justification fields.
 > activity.
 
 **`tabGroups`** (full build only)
-> Puts the tab Lexi works in, when the user has let Lexi chat use their
-> browser (off by default) and chat looks something up for them (e.g. a
+> Puts a tab Lexi opens, when chat looks something up for the user (e.g. a
 > judgment on SCC Online or Manupatra), into a labelled "Lexi" tab group, so
 > the user can always see which tab Lexi is using. Lexi never groups or
 > reads the user's other tabs.
@@ -262,35 +257,24 @@ justification fields.
 > runs the same product pipeline as the Lexi web app to generate the
 > answer and to relay Agent Mode's model calls.
 
-### `debugger` (declared at install; used only on sites the user enables)
+**Host permission `<all_urls>`** (full build only)
+> Lets Lexi read the page the user asks about without a click on each tab,
+> and lets Lexi chat carry out a task the user asks for on any site, such as
+> opening a court's cause list or a judgment through the user's own
+> subscription, in a tab the user did not click on. Before chat uses a site
+> that isn't on the user's list, Lexi asks the user, unless they turned on
+> Auto mode.
 
-**`debugger`**
-> Declared at install because Chrome does not allow `debugger` as an
-> optional permission. Lexi attaches it only to a tab on a site where the
-> user explicitly clicked "Enable agent actions on this site", and only
-> while a task they started is running. Uses the Chrome DevTools Protocol to
-> send trusted click/type/scroll events so Lexi can help complete tasks
-> like filling a court e-filing form. Chrome's visible debugging infobar
-> stays up the entire time as the transparency signal; the session is
-> detached immediately after each task. Off by default, per-site,
-> revocable.
+**`tabs`** (full build only)
+> Lets Lexi see that the tab the user is on is an empty new tab, so a task
+> they ask for runs in that tab instead of opening another one.
 
-### Optional permissions (requested just-in-time, never at install)
-
-**`tabs`**
-> OPTIONAL, requested only for the 'Compare with the other tab' feature so
-> Lexi can read the title/URL of the user's other open tab to compare two
-> contract drafts.
-
-**Optional host permission `<all_urls>`**
-> OPTIONAL, requested for the site only when the user enables
-> agent actions on a site outside `activeTab` scope, so the agent can act
-> across a multi-page legal portal flow the user initiated. Also requested
-> when the user turns on "Let Lexi chat use this browser" (off by default),
-> so Lexi chat can read pages such as judgments through the user's own
-> subscriptions. Even then, Chrome shows the user a Lexi window asking
-> before chat uses any site that isn't on the user's own list, unless the
-> user turned on Auto mode.
+**`debugger`** (full build only)
+> Uses the Chrome DevTools Protocol to send trusted click/type/scroll events
+> while Lexi carries out a task the user asked for, like filling a court
+> e-filing form. Attached only to the tab Lexi is working in and detached
+> when the work ends. Chrome's visible debugging infobar stays up the entire
+> time as the transparency signal.
 
 ### Cross-origin messaging
 
@@ -310,7 +294,7 @@ justification fields.
 | Is data sold to third parties? | No. |
 | Is data used for purposes unrelated to the item's core functionality? | No. Page content/screenshots are used only to answer the user's question or perform the user-requested agent action; account usage is recorded only to enforce the user's existing plan limits. Never sold, never used to train models. |
 | Is data used to determine creditworthiness or for lending purposes? | No. |
-| Certify compliance with the Developer Program Policies | Yes — no remote code execution beyond the declared Lexi/Anthropic API hosts, no obfuscated code, single narrow purpose, minimal permissions requested (optional ones just-in-time), no guardrail-bypass claims. |
+| Certify compliance with the Developer Program Policies | Yes — no remote code execution beyond the declared Lexi/Anthropic API hosts, no obfuscated code, single narrow purpose, only the permissions its features need, no guardrail-bypass claims. |
 
 ---
 

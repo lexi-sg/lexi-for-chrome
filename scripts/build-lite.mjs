@@ -5,8 +5,8 @@
 // The lite variant is the exact same product code as the full build, with two
 // deterministic differences applied to a staged copy:
 //
-//   1. Manifest: the "debugger" permission, the optional_permissions ("tabs")
-//      and optional_host_permissions ("<all_urls>") are removed entirely. The name,
+//   1. Manifest: the "debugger" and "tabs" permissions and the "<all_urls>"
+//      host permission are removed entirely. The name,
 //      description, and everything else are identical. With no debugger
 //      permission ever requestable, the lite build stays in the Chrome Web
 //      Store's fast automated-review lane.
@@ -68,20 +68,19 @@ for (const entry of ['manifest.json', 'icons', 'src']) {
 }
 
 // ---------------------------------------------------------------------------
-// 2a. Manifest: drop the optional permissions entirely. Leave everything else
-//     (name, description, permissions, host_permissions, CSP, …) untouched.
+// 2a. Manifest: drop the permissions only browser use needs. Leave everything
+//     else (name, description, CSP, …) untouched.
 // ---------------------------------------------------------------------------
 const manifestPath = path.join(STAGE, 'manifest.json');
 const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-delete manifest.optional_permissions;
-delete manifest.optional_host_permissions;
 // tabGroups only labels the browser bridge's tabs, and the bridge is part of
 // Agent Mode. debugger (declared at install in the full build, because Chrome
 // will not take it as optional) exists only for Agent Mode's trusted input.
 // offscreen hosts the browser agent's PDF reader (read_page on a PDF tab).
 manifest.permissions = (manifest.permissions || []).filter(
-  (p) => p !== 'tabGroups' && p !== 'debugger' && p !== 'offscreen',
+  (p) => p !== 'tabGroups' && p !== 'debugger' && p !== 'offscreen' && p !== 'tabs',
 );
+manifest.host_permissions = (manifest.host_permissions || []).filter((h) => h !== '<all_urls>');
 // Prod store build declares BOTH Lexi backend hosts: the runtime channel
 // switch means one published ZIP may talk to EITHER api.getlexi.io (prod) or
 // api-staging.getlexi.io (the CWS-review login window), flipped server-side, so
@@ -136,8 +135,8 @@ fs.writeFileSync(configPath, litewritten);
 // ---------------------------------------------------------------------------
 // 3. Sanity checks. Re-run package.sh's manifest-reference check (every
 //    referenced path must exist in the stage) AND assert the lite-specific
-//    invariants: the optional permissions are gone and the staged config flag
-//    is now false.
+//    invariants: the browser-use permissions are gone and the staged config
+//    flag is now false.
 // ---------------------------------------------------------------------------
 const staged = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 
@@ -159,11 +158,13 @@ if (missing.length) {
   throw new Error(`manifest references missing files: ${JSON.stringify(missing)}`);
 }
 
-if ('optional_permissions' in staged || 'optional_host_permissions' in staged) {
-  throw new Error('lite manifest still declares optional permissions — build is not lite.');
+for (const p of ['debugger', 'tabs']) {
+  if ((staged.permissions || []).includes(p)) {
+    throw new Error(`lite manifest still declares ${p} — build is not lite.`);
+  }
 }
-if ((staged.permissions || []).includes('debugger')) {
-  throw new Error('lite manifest still declares debugger — build is not lite.');
+if ((staged.host_permissions || []).includes('<all_urls>')) {
+  throw new Error('lite manifest still declares <all_urls> — build is not lite.');
 }
 if (!fs.readFileSync(configPath, 'utf8').includes(FLAG_FALSE)) {
   throw new Error('lite config.js did not get AGENT_MODE_AVAILABLE = false.');
@@ -171,7 +172,7 @@ if (!fs.readFileSync(configPath, 'utf8').includes(FLAG_FALSE)) {
 
 log(
   `manifest v${staged.manifest_version} '${staged.name}' ${staged.version}: ` +
-    `all ${present.length} referenced paths present; optional permissions removed; ` +
+    `all ${present.length} referenced paths present; browser-use permissions removed; ` +
     'AGENT_MODE_AVAILABLE=false',
 );
 

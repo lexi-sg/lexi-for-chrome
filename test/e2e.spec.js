@@ -211,17 +211,11 @@ test.describe('static checks (no browser, no API key required)', () => {
     // No static content_scripts block — all injection must be programmatic
     // under activeTab (spec.manifest requirement).
     expect(manifest.content_scripts).toBeUndefined();
-    // debugger is declared at INSTALL: Chrome will not take it as an optional
-    // permission (it drops it from optional_permissions at load, and
-    // chrome.permissions.request for it then throws). It must never sit in
-    // optional_permissions again.
-    expect(manifest.permissions).toContain('debugger');
-    expect(manifest.optional_permissions || []).not.toContain('debugger');
-    // tabs stays OPTIONAL (requested just-in-time).
-    expect(manifest.optional_permissions).toEqual(expect.arrayContaining(['tabs']));
-    expect(manifest.permissions).not.toContain('tabs');
-    expect(manifest.optional_host_permissions).toEqual(expect.arrayContaining(['<all_urls>']));
-    expect(manifest.host_permissions).not.toContain('<all_urls>');
+    // Everything browser use needs is granted at install; nothing is optional.
+    expect(manifest.permissions).toEqual(expect.arrayContaining(['debugger', 'tabs']));
+    expect(manifest.host_permissions).toContain('<all_urls>');
+    expect(manifest.optional_permissions).toBeUndefined();
+    expect(manifest.optional_host_permissions).toBeUndefined();
   });
 
   test('every JS file in src/ (and this test suite) parses cleanly', () => {

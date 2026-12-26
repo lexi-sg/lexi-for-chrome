@@ -136,12 +136,14 @@ test.describe('lite build — static checks (no browser, no API key required)', 
     ).toBe(true);
   });
 
-  test('lite manifest declares NO optional permissions', () => {
+  test('lite manifest declares no browser-use permissions', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(LITE_STAGE, 'manifest.json'), 'utf8'));
     // Chat-only surface stays: sidePanel/activeTab/scripting/storage/alarms +
     // BOTH Lexi backend hosts (the runtime channel switch). The
-    // debugger permission and the tabs/<all_urls> optionals are gone.
+    // debugger and tabs permissions and <all_urls> are gone.
     expect(manifest.permissions).not.toContain('debugger');
+    expect(manifest.permissions).not.toContain('tabs');
+    expect(manifest.host_permissions).not.toContain('<all_urls>');
     expect(manifest.optional_permissions).toBeUndefined();
     expect(manifest.optional_host_permissions).toBeUndefined();
     expect(manifest.permissions).toEqual(expect.arrayContaining(['sidePanel', 'activeTab', 'scripting', 'storage']));
@@ -294,7 +296,7 @@ test.describe('lite build — chat-only end-to-end (extension + real Anthropic A
     // Chat composer is present.
     await expect(panel.locator('#prompt-input')).toBeVisible();
     // The lite build cannot act in the browser, so it never offers to.
-    await expect(panel.locator('#browser-enable-row')).toBeHidden();
+    await expect(panel.locator('#browser-mode-row')).toBeHidden();
     // The service worker booted clean.
     expect(swErrors, `service worker logged errors:\n${swErrors.join('\n')}`).toEqual([]);
   });

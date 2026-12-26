@@ -117,7 +117,7 @@ IDs to target.
 | Host allowlist | `src/config.js` → `CHANNEL_ALLOWLIST` (`*.getlexi.io`) |
 | Build channel (dev only) | `src/config.js` → `BUILD_CHANNEL` (`staging` in source for unpacked dev; packagers rewrite → `prod`) |
 | Channel cache/refresh | `src/background/channel-config.js` (`refreshChannelConfig` / `getActiveConfig`), cached in `chrome.storage` key `lexi_channel_config` |
-| Store `host_permissions` | `api.getlexi.io` + `api-staging.getlexi.io` (both, so one ZIP serves both channels) |
+| Store `host_permissions` | `api.getlexi.io` + `api-staging.getlexi.io` (both, so one ZIP serves both channels), plus `<all_urls>` in the full build |
 | Manifest `key` (dev ID) | present in source (→ stable dev ID); **stripped** by the store packagers (CWS assigns the published ID) |
 
 ---
@@ -159,7 +159,8 @@ production.
 ./scripts/package.sh          # → dist/lexi-for-chrome-<ver>.zip   (full, Agent Mode)
 node scripts/build-lite.mjs   # → dist/lexi-for-chrome-lite-<ver>.zip (chat-only, fast review)
 ```
-Both rewrite `BUILD_CHANNEL→prod`, set `host_permissions` to the two Lexi hosts,
+Both rewrite `BUILD_CHANNEL→prod`, set `host_permissions` to the two Lexi hosts
+(plus `<all_urls>` in the full build),
 drop the manifest `key` + the Anthropic host. Upload a ZIP in the CWS developer
 dashboard. A code change to the extension itself **requires a new upload +
 review** — but a *backend/frontend* change (channel flip, connect page, IDs)

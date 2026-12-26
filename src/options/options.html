@@ -462,21 +462,14 @@
 
       <div class="field-group" id="bridge-group">
         <h3>Lexi chat in this browser</h3>
-        <div class="field-row">
-          <div>
-            <label for="bridge-enabled">Let Lexi chat use this browser</label>
-            <p class="muted small">
-              Your Lexi chat can then use websites here with your own
-              sign-ins and subscriptions &mdash; for example, a judgment's
-              SCC citation with its page and paragraph. It works in its own
-              tab in a &ldquo;Lexi&rdquo; tab group; close that tab to stop
-              it. It never signs in for you.
-            </p>
-          </div>
-          <div class="field-row-actions">
-            <input type="checkbox" id="bridge-enabled" />
-          </div>
-        </div>
+        <p class="muted small">
+          While you are signed in, your Lexi chat can use websites here with
+          your own sign-ins and subscriptions, for example to find a
+          judgment's SCC citation with its page and paragraph. It works in the
+          tab you have open when that tab is empty, or in its own tab in a
+          &ldquo;Lexi&rdquo; tab group; close that tab to stop it. It never
+          signs in for you.
+        </p>
         <fieldset class="field-group" id="bridge-mode-group">
           <legend>Approval mode</legend>
           <label class="radio-row">
@@ -502,7 +495,6 @@
         </fieldset>
         <p class="muted small">Sites it can use without asking:</p>
         <ul id="bridge-sites-list" class="site-grants-list"></ul>
-        <p id="bridge-status" class="muted small" role="status"></p>
       </div>
     </section>
 
@@ -513,16 +505,15 @@
     <section id="disclosures" class="card disclosure-card">
       <h2>What data is sent, and to whom</h2>
       <p>
-        When you ask a question, your question and the page content you
-        choose to include &mdash; and, if you use
+        When you ask a question, your question and the text of the page
+        you have open &mdash; and, if you use
         <strong>Screenshot &amp; ask</strong>, an image of the page &mdash;
         are sent to Lexi's backend, applied to your account limits, and
         forwarded to the model provider. Only per-request usage-metering rows
         are logged; your content is never sold or used for training.
       </p>
-      <p>
-        If you switch on <strong>Let Lexi chat use this browser</strong>,
-        this browser keeps a connection open to Lexi while you're signed in.
+      <p id="bridge-disclosure">
+        This browser keeps a connection open to Lexi while you're signed in.
         Your Lexi chat can then open a tab, read and search it, and send what
         it finds back to your chat. It asks you here before it uses a site
         that isn't on your list, unless you turn on Auto. It never types

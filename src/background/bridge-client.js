@@ -17,10 +17,10 @@
 // acting border, or the user's own tab when the side panel offered it with
 // their message (`open` with `tab_id`): then the session works where the user
 // is, with the same asks, and never closes that tab.
-// A new session does not open a tab when one is there to reuse: first a tab
-// Lexi opened earlier that no session holds now (a spare), then the user's
-// active tab when it shows nothing they would miss (a new tab page, the
-// "Connected!" sign-in page: src/agent/tab-reuse.js). Only then a new tab.
+// A new session does not open a tab when one is there to reuse: first the
+// user's active tab when it shows nothing they would miss (a new tab page, the
+// "Connected!" sign-in page: src/agent/tab-reuse.js), then a tab Lexi opened
+// earlier that no session holds now (a spare). Only then a new tab.
 //
 // ES module. createBridge() takes the service-worker helpers it needs, so this
 // file has no import cycle with service-worker.js.
@@ -87,11 +87,8 @@ class BridgeError extends Error {
   }
 }
 
-/** Whether the user lets Lexi chat use this browser: the switch is on and
- * Chrome still grants the host access it asked for. */
+/** Whether Lexi chat can use this browser: Chrome grants the host access. */
 export async function bridgeAllowed() {
-  const data = await chrome.storage.local.get(STORAGE_KEYS.BRIDGE_ENABLED);
-  if (!data[STORAGE_KEYS.BRIDGE_ENABLED]) return false;
   return chrome.permissions.contains(BRIDGE_HOST_ACCESS).catch(() => false);
 }
 
@@ -424,14 +421,18 @@ export function createBridge({
 
   /**
    * A tab a new session can work in instead of opening one, or null:
-   * {tab, reused: 'lexi_tab'} a tab Lexi opened that no session holds (the
-   * most recently used, in the focused window first), else
-   * {tab, reused: 'blank_tab'} the user's active tab when it is not in use.
+   * {tab, reused: 'blank_tab'} the user's active tab when it is not in use,
+   * else {tab, reused: 'lexi_tab'} a tab Lexi opened that no session holds
+   * (the one the user is on, then the focused window's, then the latest).
    * A tab a session holds is never picked.
    */
   async function reusableTab() {
     const held = heldTabIds();
     const active = await userActiveTab();
+    const extensionOrigin = chrome.runtime.getURL('').replace(/\/$/, '');
+    if (active && !held.has(active.id) && !lexiTabs.has(active.id) && isTabNotInUse(active, { extensionOrigin })) {
+      return { tab: active, reused: 'blank_tab' };
+    }
     const focusedWindowId = active ? active.windowId : null;
     const spares = [];
     for (const [tabId, at] of [...lexiTabs]) {
@@ -445,17 +446,13 @@ export function createBridge({
       }
       spares.push({ tab, at });
     }
+    const onActive = (s) => (active && s.tab.id === active.id ? 1 : 0);
     spares.sort((a, b) => {
       const inA = a.tab.windowId === focusedWindowId ? 1 : 0;
       const inB = b.tab.windowId === focusedWindowId ? 1 : 0;
-      return inB - inA || b.at - a.at;
+      return onActive(b) - onActive(a) || inB - inA || b.at - a.at;
     });
-    if (spares.length) return { tab: spares[0].tab, reused: 'lexi_tab' };
-    const extensionOrigin = chrome.runtime.getURL('').replace(/\/$/, '');
-    if (active && !held.has(active.id) && isTabNotInUse(active, { extensionOrigin })) {
-      return { tab: active, reused: 'blank_tab' };
-    }
-    return null;
+    return spares.length ? { tab: spares[0].tab, reused: 'lexi_tab' } : null;
   }
 
   function send(frame) {
