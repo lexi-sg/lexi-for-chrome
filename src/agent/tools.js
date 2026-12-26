@@ -50,7 +50,7 @@ export const TOOLS = [
   {
     name: 'ask_user',
     description:
-      'Pause and hand control back to the human. REQUIRED for logins, credentials, captchas, payment, or anything ambiguous or risky. Never attempt these yourself.',
+      'Pause and hand control back to the human. REQUIRED for logins, credentials, captchas, payment, or anything ambiguous or risky. Never attempt these yourself. A captcha or login box on a page is no reason to stop when a link or button there leads to the page you need: use that instead.',
     input_schema: {
       type: 'object',
       properties: {

@@ -211,6 +211,13 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
   that fails is `tool_failed`; a `url` (or tab page) that isn't http(s) is
   `bad_request`, asked about nowhere. Needs the `downloads` permission; an
   extension from before it answers `bad_request` "Unknown tool: download".
+- **New tabs and dialog boxes.** What a `click`, `press_key` or submitted
+  `type_text` would open in a new tab opens in the session's tab instead
+  (`src/background/same-tab.js`): Chrome's popup blocker drops most tabs opened
+  by a click without a user gesture, and the session has one tab. When the page
+  answers the action with a dialog box (alert / confirm), the tab is brought to
+  the front and the command waits up to 60 s for the user to answer it, else it
+  is `tool_failed` and says so.
 - **`focus_tab`** (a `tool`, 1.4.1) `input: {}`. Makes the session's tab the
   active tab of its window and focuses that window. `result: {page}`.
 - **`wait_for_user`** (a `tool`, 1.4.1) `input: {timeout_ms?, reason?}`.
@@ -221,7 +228,12 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
   empty) and "Lexi carries on by itself once you are through." The banner and
   the acting border never take a click or a key, and Lexi does nothing on the
   tab meanwhile: any other `tool` call on the session is `tool_failed`.
-  The banner comes back on every page the user reaches while it waits.
+  The banner comes back on every page the user reaches while it waits. A tab the
+  user opens from the page (a link or button to another tab) becomes the
+  session's tab, and the wait goes on there; the old one stays open, and the
+  session goes back to it when the new one closes during the wait (a pop-up:
+  also after it). A pop-up of another site (a sign-in there) is left to the
+  user: the session stays on the page that opened it.
   It ends when the user is through, either
   - no blocking signal shows (the `read_page` signals `captcha` / `loginWall`
     with `blocking: true`) AND the page changed since the wait started (it

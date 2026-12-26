@@ -6,6 +6,11 @@
 - A task started on an empty new tab runs in that tab. Lexi uses the tab you are on, when it is empty, before a tab it opened earlier.
 - The side panel shows nothing about the page any more. Gone: the line above the message box ("Reading …", "Little text on this page", "Can't read this page", "Partial: read n%") with its popover and "Don't send this page", the "With this page" / "Page not shared" line under a sent message, the "Lexi couldn't read this tab" card, "This answer can't use your browser", the hint beside the approval mode, and the connection status line in Settings. Lexi mentions a page it can't read only when the question is about that page.
 - Screenshot & ask is cancelled with Escape or by clicking it again. On a tab Chrome won't let Lexi capture, the question goes without the screenshot.
+- Lexi no longer gets stuck on a page whose button opens the next one in a new tab (`target="_blank"`, `window.open`), such as a home page with a CAPTCHA you can go past. Chrome blocked that new tab or Lexi stayed behind on the old one; now the page opens in the tab Lexi is in.
+- Lexi sees buttons that are plain page elements with a click listener, and picture links by the picture's label.
+- When a click brings up a dialog box ("You are leaving this site"), Lexi brings the tab to the front for you to answer it and then goes on, instead of hanging.
+- While Lexi waits for you on a CAPTCHA, a link you open from that page in a new tab is where it goes on. A sign-in pop-up of another site stays yours, and Lexi goes on in the page behind it.
+- In Auto mode, a click's reply names the page it led to, not the one it left.
 
 ## 1.4.3
 
