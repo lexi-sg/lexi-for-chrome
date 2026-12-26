@@ -67,7 +67,8 @@ export const MSG = {
 
   // A new version of Lexi is downloaded (background/update-ready.js)
   UPDATE_READY: 'UPDATE_READY', // SW -> side panel: {version}
-  UPDATE_RESTART: 'UPDATE_RESTART', // side panel -> SW: install it now; reply only on a refusal, {ok: false, reason}
+  UPDATE_RESTART: 'UPDATE_RESTART', // side panel -> SW: {draft} install it now; reply only on a refusal, {ok: false, reason}
+  PANEL_BUSY: 'PANEL_BUSY', // side panel -> SW: {busy} a message is being got ready or answered
 
   // Content-script channel (SW <-> Content script, via tabs.sendMessage)
   CS_EXTRACT: 'CS_EXTRACT',
@@ -251,6 +252,9 @@ export const BRIDGE_LEXI_TABS_KEY = 'lexi_bridge_lexi_tabs';
 // user sends the next message from the side panel, the bridge refuses to
 // open a tab for them again (nor for a closed tab's site in a new session).
 export const BRIDGE_USER_ENDED_KEY = 'lexi_bridge_user_ended';
+// chrome.storage.session key: the `ended` frames not sent yet when the
+// extension restarted for an update.
+export const BRIDGE_UNSENT_ENDED_KEY = 'lexi_bridge_unsent_ended';
 export const BRIDGE_USER_ENDED_MS = 5 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
@@ -326,14 +330,21 @@ export const STORAGE_KEYS = {
 
 // chrome.storage.session key holding the in-flight sign-in nonce (state) minted
 // by SIGN_IN_START and verified by onMessageExternal (replay/CSRF guard). Lives
-// in session storage (TRUSTED_CONTEXTS), never in local, so it clears on browser
-// restart and is unreadable by content scripts.
+// in session storage (TRUSTED_CONTEXTS), so it clears on browser restart and is
+// unreadable by content scripts; only a restart for an update passes it through
+// local storage (RESTART_CARRY_KEY).
 export const CONNECT_NONCE_KEY = 'lexi_connect_nonce';
 
 // chrome.storage.session key holding the version Chrome has downloaded but not
 // installed yet (background/update-ready.js). The reload that installs it
 // clears session storage, and this with it.
 export const UPDATE_READY_KEY = 'lexi_update_ready';
+// chrome.storage.local key: {at, session} the session storage "Restart Lexi"
+// carries across its reload. Written just before, taken out at the next start.
+export const RESTART_CARRY_KEY = 'lexi_restart_carry';
+// chrome.storage.session key: the text that was in the message box at that
+// restart, for the next side panel that opens.
+export const PANEL_DRAFT_KEY = 'lexi_panel_draft';
 
 // chrome.storage.session key holding each tab's run scope ({[tabId]:
 // {allowedHosts}}) for the run on it. Set by the browser bridge (or
