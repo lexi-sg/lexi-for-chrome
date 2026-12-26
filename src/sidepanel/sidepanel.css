@@ -199,9 +199,7 @@ body {
   line-height: 1.5;
   background: var(--lexi-bg);
   color: var(--lexi-text);
-  min-width: 320px;
-  max-width: 480px;
-  margin: 0 auto;
+  min-width: 320px; /* no max-width: the chat fills the panel as it is stretched */
 }
 
 #lexi-app {

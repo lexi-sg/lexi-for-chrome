@@ -954,6 +954,26 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await settings.close();
   });
 
+  test('the chat fills the panel at every width it is stretched to', async () => {
+    const wide = await context.newPage();
+    await wide.goto(panel.url(), { waitUntil: 'load' });
+    await expect(wide.locator('#new-chat-btn')).toBeVisible({ timeout: 10_000 });
+    for (const width of [360, 480, 820, 1200]) {
+      await wide.setViewportSize({ width, height: 800 });
+      for (const sel of ['#lexi-header', '#messages', '#composer']) {
+        const fit = await wide.locator(sel).evaluate((n) => {
+          const r = n.getBoundingClientRect();
+          const s = getComputedStyle(n);
+          return { left: r.left - parseFloat(s.marginLeft), right: r.right + parseFloat(s.marginRight) };
+        });
+        expect(fit, `${sel} at ${width}px`).toEqual({ left: 0, right: width });
+      }
+      const more = await wide.locator('#quick-actions').evaluate((n) => n.scrollLeft + n.clientWidth < n.scrollWidth - 1);
+      await expect(wide.locator('#quick-actions')).toHaveClass(more ? /has-more/ : /^(?!.*has-more)/);
+    }
+    await wide.close();
+  });
+
   test('the panel follows the active tab, holds it during an answer, and a pinned panel stays put', async () => {
     const sw = context.serviceWorkers()[0];
     const tabs = (fn, arg) => sw.evaluate(fn, arg);
