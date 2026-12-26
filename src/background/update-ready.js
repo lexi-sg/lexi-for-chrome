@@ -8,12 +8,33 @@
 // nothing of Lexi open and no work in the browser, it installs by itself.
 //
 // Installing means chrome.runtime.reload(): it closes the side panel and
-// clears chrome.storage.session (bridge sessions, a sign-in in progress).
+// clears chrome.storage.session. What the user would miss (a sign-in in
+// progress, the sessions they ended, their unsent text) is carried across.
 
-import { MSG, UPDATE_READY_KEY, CONNECT_NONCE_KEY } from '../config.js';
+import {
+  MSG,
+  UPDATE_READY_KEY,
+  CONNECT_NONCE_KEY,
+  BRIDGE_USER_ENDED_KEY,
+  BRIDGE_UNSENT_ENDED_KEY,
+  RESTART_CARRY_KEY,
+  PANEL_DRAFT_KEY,
+} from '../config.js';
 
 const BADGE_COLOR = '#045b6c'; // the teal accent mark
 const TITLE_READY = 'Open Lexi (update ready)';
+// A page that does not answer must not hold up the restart.
+const RELEASE_TIMEOUT_MS = 3000;
+// Anything carried longer ago than this is not from the restart just now.
+const CARRY_MAX_MS = 60 * 1000;
+
+/** Resolves once what the last restart carried is back in session storage. */
+export const carriedOver = (async () => {
+  const { [RESTART_CARRY_KEY]: carry } = await chrome.storage.local.get(RESTART_CARRY_KEY);
+  if (!carry) return;
+  await chrome.storage.local.remove(RESTART_CARRY_KEY);
+  if (Date.now() - carry.at < CARRY_MAX_MS) await chrome.storage.session.set(carry.session);
+})().catch(() => {});
 
 /**
  * createUpdateReady(deps) -> {show, restart, installIfIdle}
@@ -25,8 +46,9 @@ const TITLE_READY = 'Open Lexi (update ready)';
  *   broadcast(message) - to every open side panel
  *   working()          - an answer or a browser command is running now
  *   settled()          - async; no browser session is held either
+ *   release()          - async; gives every tab Lexi holds back to the user
  */
-export function createUpdateReady({ broadcast, working, settled }) {
+export function createUpdateReady({ broadcast, working, settled, release }) {
   chrome.runtime.onUpdateAvailable.addListener(({ version }) => {
     markReady(version).catch(() => {});
   });
@@ -54,10 +76,17 @@ export function createUpdateReady({ broadcast, working, settled }) {
     if (version) port.postMessage({ type: MSG.UPDATE_READY, version });
   }
 
-  /** The user pressed "Restart Lexi". Replies only when it did not restart. */
-  async function restart() {
-    if (!(await readyVersion())) return { type: MSG.UPDATE_RESTART, ok: false, reason: 'none' };
-    if (working()) return { type: MSG.UPDATE_RESTART, ok: false, reason: 'working' };
+  /** The user pressed "Restart Lexi"; `draft` is the text in the message box.
+   * Replies only when it did not restart. */
+  async function restart(draft) {
+    const refused = { type: MSG.UPDATE_RESTART, ok: false, reason: 'working' };
+    if (!(await readyVersion())) return { ...refused, reason: 'none' };
+    if (working()) return refused;
+    await Promise.race([release(), new Promise((resolve) => setTimeout(resolve, RELEASE_TIMEOUT_MS))]);
+    if (working()) return refused; // a command came in meanwhile
+    const session = await chrome.storage.session.get([CONNECT_NONCE_KEY, BRIDGE_USER_ENDED_KEY, BRIDGE_UNSENT_ENDED_KEY]);
+    if (draft) session[PANEL_DRAFT_KEY] = draft;
+    await chrome.storage.local.set({ [RESTART_CARRY_KEY]: { at: Date.now(), session } });
     chrome.runtime.reload();
     return null;
   }

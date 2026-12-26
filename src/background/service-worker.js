@@ -40,7 +40,7 @@ import {
 } from './cdp-driver.js';
 import { execute as executeTool } from './action-executor.js';
 import { createBridge, offerTab } from './bridge-client.js';
-import { createUpdateReady } from './update-ready.js';
+import { createUpdateReady, carriedOver } from './update-ready.js';
 import { answerAsk, setPanelSurface, panelsGone, panelQuestions } from './bridge-ask.js';
 
 // Read-only observability of the CDP attach state, for the test harness
@@ -108,7 +108,7 @@ async function sendToContentScript(tabId, message) {
 // ---------------------------------------------------------------------------
 // Port registry — one entry per connected side panel.
 // ---------------------------------------------------------------------------
-// portId -> {port, tabId, inTurn}; inTurn: Lexi is answering in that panel.
+// portId -> {port, tabId, busy}; busy: that panel is working on a message.
 const ports = new Map();
 
 function originOf(url) {
@@ -444,6 +444,7 @@ function isValidConnectMessage(message, senderOrigin, storedNonce) {
 /** onMessageExternal handler for the connect-page token handoff. */
 async function handleExternalConnect(message, sender) {
   const senderOrigin = sender && sender.origin;
+  await carriedOver;
   const sessionData = chrome.storage.session
     ? await chrome.storage.session.get(CONNECT_NONCE_KEY)
     : {};
@@ -598,8 +599,9 @@ const bridge = createBridge({
 // A downloaded update: the cue, and installing it when nothing is running.
 const updates = createUpdateReady({
   broadcast,
-  working: () => bridge.working() || [...ports.values()].some((entry) => entry.inTurn),
+  working: () => bridge.working() || [...ports.values()].some((entry) => entry.busy),
   settled: () => bridge.settled(),
+  release: () => bridge.prepareRestart(),
 });
 
 // ---------------------------------------------------------------------------
@@ -725,7 +727,7 @@ async function handleMessage(message, senderTabIdHint, { fromPort = false } = {}
 
     case MSG.UPDATE_RESTART:
       // "Restart Lexi" in the side panel's update bar (only its own port).
-      return fromPort ? updates.restart() : null;
+      return fromPort ? updates.restart(message.draft) : null;
 
     case MSG.OFFER_PANEL_TAB:
       // Only the side panel's own port can offer a tab of the user's: a
@@ -778,7 +780,7 @@ chrome.runtime.onConnect.addListener((port) => {
   }
 
   const portId = (crypto.randomUUID && crypto.randomUUID()) || `${Date.now()}-${Math.random()}`;
-  const entry = { port, tabId: null, inTurn: false };
+  const entry = { port, tabId: null, busy: false };
   ports.set(portId, entry);
   updates.show(port).catch(() => {});
   // A panel opened while Lexi is asking shows the question too.
@@ -795,8 +797,10 @@ chrome.runtime.onConnect.addListener((port) => {
       entry.tabId = message.tabId;
       return;
     }
-    if (message && message.type === MSG.BRIDGE_TURN_START) entry.inTurn = true;
-    if (message && message.type === MSG.BRIDGE_TURN_END) entry.inTurn = false;
+    if (message && message.type === MSG.PANEL_BUSY) {
+      entry.busy = !!message.busy;
+      return;
+    }
 
     const tabId = message && message.tabId !== undefined ? message.tabId : entry.tabId;
     handleMessage(message, tabId, { fromPort: true })

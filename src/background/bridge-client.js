@@ -42,6 +42,7 @@ import {
   BRIDGE_LEXI_TABS_KEY,
   BRIDGE_USER_ENDED_KEY,
   BRIDGE_USER_ENDED_MS,
+  BRIDGE_UNSENT_ENDED_KEY,
   BRIDGE_WAIT_USER_DEFAULT_MS,
   BRIDGE_WAIT_USER_MAX_MS,
   PANEL_TAB_OFFER_MS,
@@ -51,6 +52,7 @@ import { normalizeAllowedHosts, httpHostOf, isAllowedHost } from '../agent/host-
 import { getActiveConfig } from './channel-config.js';
 import { isDenylisted } from './permission-manager.js';
 import { ask, settleAsks, dropAsks } from './bridge-ask.js';
+import { carriedOver } from './update-ready.js';
 import { executableRefusal, isExecutableName, urlFileName } from './download-policy.js';
 
 const TAB_GROUP_TITLE = 'Lexi';
@@ -230,7 +232,8 @@ function cleanInput(input) {
 
 /**
  * createBridge(deps) -> {sync, status, onModeChanged, onTabRemoved, onTabStopped,
- *                        turnStarted, turnEnded, stopTurn, working, settled}
+ *                        turnStarted, turnEnded, stopTurn, working, settled,
+ *                        prepareRestart}
  *
  * deps (service-worker helpers):
  *   execTool(message, tabId, {remote, approved, anySite})  -> {ok, result, error, code}
@@ -303,8 +306,9 @@ export function createBridge({
 
   async function loadSessions() {
     if (sessionsLoaded) return;
+    await carriedOver;
     const data = await chrome.storage.session
-      .get([BRIDGE_SESSIONS_KEY, BRIDGE_LEXI_TABS_KEY, BRIDGE_USER_ENDED_KEY])
+      .get([BRIDGE_SESSIONS_KEY, BRIDGE_LEXI_TABS_KEY, BRIDGE_USER_ENDED_KEY, BRIDGE_UNSENT_ENDED_KEY])
       .catch(() => ({}));
     for (const [id, s] of Object.entries((data && data[BRIDGE_SESSIONS_KEY]) || {})) {
       if (!sessions.has(id)) sessions.set(id, s);
@@ -315,6 +319,10 @@ export function createBridge({
     for (const [id, e] of Object.entries((data && data[BRIDGE_USER_ENDED_KEY]) || {})) {
       if (!userEnded.has(id) && e && typeof e === 'object') userEnded.set(id, e);
     }
+    for (const frame of (data && data[BRIDGE_UNSENT_ENDED_KEY]) || []) {
+      if (!unsentEnded.some((f) => f.session === frame.session)) unsentEnded.push(frame);
+    }
+    await chrome.storage.session.remove(BRIDGE_UNSENT_ENDED_KEY).catch(() => {});
     sessionsLoaded = true;
   }
 
@@ -1189,10 +1197,21 @@ export function createBridge({
   }
 
   /** Whether a restart of the extension would lose nothing: no command runs,
-   * no session holds a tab, and none the user ended is still refused. */
+   * no session holds a tab, none the user ended is still refused, and no side
+   * panel message is waiting for its first command (a panel closed during its
+   * answer never says the turn ended, so that counts for SESSION_IDLE_MS). */
   async function settled() {
     await loadSessions();
+    if (panelTurn && Date.now() - panelTurn.since < SESSION_IDLE_MS) return false;
     return !working() && !sessions.size && ![...userEnded.keys()].some((id) => endedEntry(id));
+  }
+
+  /** Before the extension restarts for an update: the `ended` frames not sent
+   * yet are stored, and every tab a session holds is the user's again. */
+  async function prepareRestart() {
+    await loadSessions();
+    await chrome.storage.session.set({ [BRIDGE_UNSENT_ENDED_KEY]: unsentEnded });
+    await Promise.all([...sessions.keys()].map(releaseSession));
   }
 
   function status() {
@@ -1204,5 +1223,17 @@ export function createBridge({
     };
   }
 
-  return { sync, status, onModeChanged, onTabRemoved, onTabStopped, turnStarted, turnEnded, stopTurn, working, settled };
+  return {
+    sync,
+    status,
+    onModeChanged,
+    onTabRemoved,
+    onTabStopped,
+    turnStarted,
+    turnEnded,
+    stopTurn,
+    working,
+    settled,
+    prepareRestart,
+  };
 }

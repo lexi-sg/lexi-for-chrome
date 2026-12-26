@@ -134,10 +134,10 @@ test('no restart while Lexi answers in another panel', async () => {
   });
   const panel = await openPanel();
   await updateDownloaded();
-  await other.evaluate(() => window.turnPort.postMessage({ type: 'BRIDGE_TURN_START' }));
+  await other.evaluate(() => window.turnPort.postMessage({ type: 'PANEL_BUSY', busy: true }));
   await expectNoRestart(() => panel.locator('#update-restart-btn').click());
   await expect(panel.locator('#update-bar-sub')).toContainText('still working');
-  await other.evaluate(() => window.turnPort.postMessage({ type: 'BRIDGE_TURN_END' }));
+  await other.evaluate(() => window.turnPort.postMessage({ type: 'PANEL_BUSY', busy: false }));
   const after = await versionAfterRestart(() => panel.locator('#update-restart-btn').click().catch(() => {}));
   expect(after.version).toBe(NEXT);
 });
@@ -152,6 +152,39 @@ test('it installs by itself only with no Lexi page open and no sign-in under way
   await sw.evaluate(() => chrome.storage.session.remove('lexi_connect_nonce'));
   const after = await versionAfterRestart(tick);
   expect(after.version).toBe(NEXT);
+});
+
+test('it does not install by itself right after a message was sent from a panel that then closed', async () => {
+  const panel = await openPanel();
+  await updateDownloaded();
+  await panel.evaluate(() => {
+    window.turnPort = chrome.runtime.connect({ name: 'lexi-sidepanel' });
+    window.turnPort.postMessage({ type: 'BRIDGE_TURN_START' });
+  });
+  await panel.waitForTimeout(300);
+  await panel.close();
+  await expectNoRestart(tick);
+});
+
+test('a sign-in under way survives Restart Lexi', async () => {
+  const panel = await openPanel();
+  await updateDownloaded();
+  await sw.evaluate(() => chrome.storage.session.set({ lexi_connect_nonce: 'n' }));
+  const restarted = context.waitForEvent('serviceworker', { timeout: 15000 });
+  await panel.locator('#update-restart-btn').click().catch(() => {});
+  const next = await restarted;
+  await expect.poll(() => next.evaluate(async () => (await chrome.storage.session.get('lexi_connect_nonce')).lexi_connect_nonce)).toBe('n');
+  expect(await next.evaluate(async () => (await chrome.storage.local.get('lexi_restart_carry')).lexi_restart_carry)).toBeUndefined();
+});
+
+test('chat history opens over the bar', async () => {
+  await sw.evaluate(() => chrome.storage.local.set({ lexi_auth_mode: 'account', lexi_extension_token: 'lexiext_test_0' }));
+  const panel = await openPanel();
+  await updateDownloaded();
+  await expect(panel.locator('#update-bar')).toBeVisible();
+  await panel.locator('#history-btn').click();
+  await panel.locator('#history-close').click(); // refused by Playwright when covered
+  await expect(panel.locator('#history-panel')).toBeHidden();
 });
 
 test('nothing restarts when no update is waiting', async () => {

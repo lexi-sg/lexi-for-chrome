@@ -23,6 +23,7 @@ import {
   CHAT_PATH,
   CHATS_PATH,
   LEXI_CHANNEL_CONFIG,
+  PANEL_DRAFT_KEY,
 } from '../config.js';
 import {
   getActiveConfig,
@@ -167,15 +168,23 @@ function chatBusy() {
   return turnPending || chatRunActive;
 }
 
+/** Tells the service worker, which restarts Lexi for an update only when no
+ * panel is busy. */
+function tellBusy() {
+  port?.postMessage({ type: MSG.PANEL_BUSY, busy: chatBusy() });
+}
+
 /** Runs one message, start to finish, unless Lexi is busy with another. */
 async function oneTurn(work) {
   if (chatBusy()) return;
   turnPending = true;
+  tellBusy();
   el.sendBtn.disabled = true;
   try {
     await work();
   } finally {
     turnPending = false;
+    tellBusy();
     el.sendBtn.disabled = sessionExpired;
   }
 }
@@ -229,6 +238,7 @@ function connectPort() {
   heartbeatTimer = setInterval(() => {
     port?.postMessage({ type: MSG.HEARTBEAT });
   }, LIMITS.HEARTBEAT_MS);
+  if (chatBusy()) tellBusy(); // a reconnect during an answer
   // On a reconnect (currentTab already resolved), re-register the tab so the
   // SW can route tab-scoped broadcasts back to this panel. At first boot
   // currentTab is still null; boot() sends the initial PORT_HELLO instead.
@@ -366,7 +376,7 @@ function refuseUpdateRestart() {
 el.updateRestartBtn.addEventListener('click', () => {
   // An answer being written would be cut off.
   if (chatBusy()) refuseUpdateRestart();
-  else port?.postMessage({ type: MSG.UPDATE_RESTART });
+  else port?.postMessage({ type: MSG.UPDATE_RESTART, draft: el.promptInput.value });
 });
 
 el.updateLaterBtn.addEventListener('click', () => {
@@ -1458,6 +1468,14 @@ function restoreDraft(text) {
   autosizePromptInput();
 }
 
+/** Puts back the text that was in the box when "Restart Lexi" was pressed. */
+async function restoreCarriedDraft() {
+  const { [PANEL_DRAFT_KEY]: draft } = await chrome.storage.session.get(PANEL_DRAFT_KEY);
+  if (!draft) return;
+  await chrome.storage.session.remove(PANEL_DRAFT_KEY);
+  restoreDraft(draft);
+}
+
 function ensureReadyToSend() {
   if (sessionExpired) {
     showSessionExpiredBanner();
@@ -2362,6 +2380,7 @@ async function boot() {
   connectPort();
   populateModelPicker();
   renderQuickActions();
+  restoreCarriedDraft().catch(() => {});
 
   // Resolve the active backend channel cache-first (never blocks on the
   // network): use the cached value now, and kick a refresh so a server-side

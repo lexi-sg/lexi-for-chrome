@@ -1779,6 +1779,46 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await page.close();
   });
 
+  // Restarts the extension, so it comes after the tests that share its state.
+  test('Restart Lexi for an update gives the tabs back, and keeps what the user ended and typed', async () => {
+    await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: true });
+    await expect.poll(() => !!mock.state.socket, { timeout: 15000 }).toBe(true);
+    // Chrome disables an unpacked extension that reloads with developer mode off.
+    const settings = await context.newPage();
+    await settings.goto('chrome://extensions');
+    await settings.evaluate(() => chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }));
+    await settings.close();
+
+    const { page, panel } = await openPanel();
+    await panel.locator('#prompt-input').fill('A question not sent yet');
+    const sites = { allowed_hosts: ['scconline.com'] };
+    expect((await mock.command('open', 'rs1', { url: `${SCC}/results`, ...sites })).ok).toBe(true);
+    expect((await mock.command('open', 'rs2', { url: `${SCC}/feedback`, ...sites })).ok).toBe(true);
+    const tabOf = (id) =>
+      sw.evaluate((s) => chrome.storage.session.get('lexi_bridge_sessions').then((d) => d.lexi_bridge_sessions[s].tabId), id);
+    const held = await pageForTab(await tabOf('rs1'));
+    await expect(held.locator('#lexi-overlay-host .lexi-acting-pill')).toBeVisible();
+    await sw.evaluate((id) => chrome.tabs.remove(id), await tabOf('rs2')); // the user closes it
+    await expect.poll(() => mock.state.frames.some((f) => f.type === 'ended' && f.session === 'rs2')).toBe(true);
+
+    await sw.evaluate(() => chrome.runtime.onUpdateAvailable.dispatch({ version: '99.0.0' }));
+    const before = mock.state.connections;
+    const restarted = context.waitForEvent('serviceworker', { timeout: 15000 });
+    await panel.locator('#update-restart-btn').click().catch(() => {});
+    sw = await restarted;
+    await expect.poll(() => mock.state.connections > before && !!mock.state.socket, { timeout: 15000 }).toBe(true);
+
+    await expect(held.locator('#lexi-overlay-host .lexi-acting-pill')).toBeHidden();
+    expect(await mock.command('open', 'rs2', { url: `${SCC}/feedback`, ...sites })).toMatchObject({ ok: false, code: 'tab_closed' });
+    await page.bringToFront();
+    const again = await openPanel();
+    await expect(again.panel.locator('#prompt-input')).toHaveValue('A question not sent yet');
+    for (const p of [again.panel, again.page, page, held]) await p.close();
+    // Off again, as the test before left it.
+    await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
+    await expect.poll(() => mock.state.socket).toBeNull();
+  });
+
   test('a rejected session token signs the extension out instead of retrying', async () => {
     const ticketsBefore = mock.state.ticketCalls.length;
     await setStorage({
