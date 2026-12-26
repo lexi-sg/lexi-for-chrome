@@ -110,6 +110,33 @@ const SCC_PAGES = {
   '/captcha-ajax': captchaHtml(null, 'button'),
   // The CAPTCHA right at the top of the page, where the waiting card sits.
   '/captcha-top': captchaHtml('/captcha-done', 'submit', { top: true }),
+  // A home page with a CAPTCHA on its sign-in box, and every kind of button that
+  // leads past it to the case status page.
+  '/gate': `<!doctype html><html><head><meta charset="utf-8"><title>Court home</title></head>
+<body><h1>Court home</h1>
+<form action="/thanks"><img id="captcha_image" alt="captcha" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="120" height="40">
+<label>Code <input name="captcha_code"></label><button>Sign in</button></form>
+<p><a href="/captcha-done" target="_blank">New tab link</a>
+<a href="/captcha-done"><img alt="Picture link" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="40" height="40"></a></p>
+<form action="/captcha-done" target="_blank"><button>New tab form</button></form>
+<button type="button" onclick="window.open('/captcha-done')">Window open</button>
+<button type="button" onclick="window.open('/captcha-done', 'status', 'width=500,height=400')">Popup window</button>
+<button type="button" onclick="const w = window.open('', '_blank'); w.location.href = '/captcha-done'">Window then address</button>
+<button type="button" onclick="setTimeout(() => window.open('/captcha-done'), 400)">Late window</button>
+<button type="button" onclick="window.open('https://manupatrafast.in/results')">Window elsewhere</button>
+<button type="button" onclick="const w = window.open('', '_blank'); w.document.write('<h1>Print copy</h1>'); w.document.close(); w.focus(); w.print(); w.close(); document.getElementById('printed').textContent = 'Printed: ' + w.closed">Print view</button>
+<p id="printed"></p>
+<button type="button" onclick="window.open('https://manupatrafast.in/results', 'signin', 'width=500,height=400')">Sign in elsewhere</button>
+<button type="button" onclick="window.open('/gate-signin', 'signin', 'width=500,height=400')">Sign in here</button>
+<button type="button" onclick="if (confirm('You are leaving this page.')) location.href = '/captcha-done'">Asks first</button>
+<div id="plain" style="cursor:pointer;width:160px"><span>Case status tile</span></div>
+<script>document.getElementById('plain').addEventListener('click', () => { location.href = '/captcha-done'; });</script>
+</body></html>`,
+  // A sign-in pop-up of the page's own site: it stays blocked, then sends the page that
+  // opened it on and closes itself.
+  '/gate-signin': `<!doctype html><html><head><meta charset="utf-8"><title>Sign in</title></head>
+<body><h1>Sign in</h1><img id="captcha_image" alt="captcha" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="120" height="40">
+<button type="button" onclick="opener.location.href = '/captcha-done'; window.close()">Finish</button></body></html>`,
   '/captcha-done': `<!doctype html><html><head><meta charset="utf-8"><title>Case status: result</title></head>
 <body><h1>Case status</h1><p>WP 123/2026 is listed on 2 January 2027.</p></body></html>`,
   // Ways off the site: a link, a form sent elsewhere, and a script that moves
@@ -403,6 +430,8 @@ async function launchWithExtension(userDataDir, extDir, args) {
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: false,
       channel,
+      // Playwright turns the popup blocker off; the user's Chrome has it on.
+      ignoreDefaultArgs: ['--disable-popup-blocking'],
       args: [`--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, ...args],
     });
     const [sw] = context.serviceWorkers();
@@ -411,7 +440,7 @@ async function launchWithExtension(userDataDir, extDir, args) {
   const context = await chromium.launchPersistentContext(userDataDir, {
     headless: false,
     channel,
-    ignoreDefaultArgs: ['--disable-extensions'],
+    ignoreDefaultArgs: ['--disable-extensions', '--disable-popup-blocking'],
     args: ['--enable-unsafe-extension-debugging', ...args],
   });
   const cdp = await context.browser().newBrowserCDPSession();
@@ -1350,6 +1379,149 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await expect(page.locator('#lexi-overlay-host .lexi-wait-card')).toBeHidden();
     // Lexi has the tab again: the acting border is back.
     await expect(page.locator('#lexi-overlay-host .lexi-acting-pill')).toBeVisible();
+  });
+
+  // -- a page with a CAPTCHA and a button past it ----------------------------
+
+  for (const name of [
+    'New tab link', 'Picture link', 'New tab form', 'Window open', 'Popup window', 'Window then address',
+    'Late window', 'Case status tile',
+  ]) {
+    test(`a CAPTCHA page is left by its own button, in the same tab: ${name}`, async () => {
+      const sid = `gate-${name}`;
+      expect((await mock.command('open', sid, { url: `${SCC}/gate`, allowed_hosts: ['scconline.com'] })).ok).toBe(true);
+      const tabsBefore = (await allTabs()).length;
+      const reply = await mock.command('tool', sid, { name: 'click', input: { ref: await refByName(sid, name) } });
+      expect(reply.ok, JSON.stringify(reply)).toBe(true);
+      // The reply itself names the page reached, but for one opened late.
+      if (name !== 'Late window') expect(reply.result.page.url).toMatch(/\/captcha-done\??$/);
+      const there = await mock.command('tool', sid, { name: 'wait_for', input: { text: 'is listed on', timeout_ms: 5000 } });
+      expect(there.result).toMatchObject({ matched: true });
+      expect((await allTabs()).length).toBe(tabsBefore);
+      await mock.command('close', sid, {});
+    });
+  }
+
+  test('a button that opens another site is asked about, and a no takes the tab back', async () => {
+    await mock.command('open', 'gate-out', { url: `${SCC}/gate`, allowed_hosts: ['scconline.com'] });
+    const ref = await refByName('gate-out', 'Window elsewhere');
+    const { reply, question } = await answering('#deny', () =>
+      mock.command('tool', 'gate-out', { name: 'click', input: { ref } }));
+    expect(question).toContain('manupatrafast.in');
+    expect(reply).toMatchObject({ ok: false, code: 'declined' });
+    const read = await mock.command('tool', 'gate-out', { name: 'read_page', input: { mode: 'text' } });
+    expect(read.result.page.url).toBe(`${SCC}/gate`);
+    await mock.command('close', 'gate-out', {});
+  });
+
+  test('a dialog box that holds the page up brings the tab to the front; the click goes on once it is answered', async () => {
+    await mock.command('open', 'gate-ask', { url: `${SCC}/gate`, allowed_hosts: ['scconline.com'] });
+    const ref = await refByName('gate-ask', 'Asks first');
+    const page = context.pages().find((p) => p.url() === `${SCC}/gate`);
+    const tab = (await allTabs()).find((t) => t.url === `${SCC}/gate`);
+    expect(tab.active).toBe(false);
+    const shown = page.waitForEvent('dialog');
+    const clicking = mock.command('tool', 'gate-ask', { name: 'click', input: { ref } });
+    const dialog = await shown;
+    await expect.poll(async () => (await tabById(tab.id)).active, { timeout: 10000 }).toBe(true);
+    await dialog.accept();
+    const reply = await clicking;
+    expect(reply.ok, JSON.stringify(reply)).toBe(true);
+    expect(reply.result.page.url).toBe(`${SCC}/captcha-done`);
+    await mock.command('close', 'gate-ask', {});
+  });
+
+  test('what a page does to the window it opened does not touch the page Lexi is on', async () => {
+    await mock.command('open', 'gate-print', { url: `${SCC}/gate`, allowed_hosts: ['scconline.com'] });
+    const ref = await refByName('gate-print', 'Print view');
+    const reply = await mock.command('tool', 'gate-print', { name: 'click', input: { ref } });
+    expect(reply.ok, JSON.stringify(reply)).toBe(true);
+    const read = await mock.command('tool', 'gate-print', { name: 'read_page', input: { mode: 'text' } });
+    expect(read.result.page.url).toBe(`${SCC}/gate`);
+    expect(read.result.text).toContain('Court home');
+    expect(read.result.text).toContain('Printed: true');
+    expect(read.result.text).not.toContain('Print copy');
+    await mock.command('close', 'gate-print', {});
+  });
+
+  test('a dialog box that comes up late in an action is noticed too', async () => {
+    await mock.command('open', 'gate-late', { url: `${SCC}/gate`, allowed_hosts: ['scconline.com'] });
+    const ref = await refByName('gate-late', 'Asks first');
+    const page = context.pages().find((p) => p.url() === `${SCC}/gate`);
+    const tab = (await allTabs()).find((t) => t.url === `${SCC}/gate`);
+    // The click itself reaches the page only after the first look for a dialog box.
+    await sw.evaluate(() => {
+      const send = chrome.tabs.sendMessage;
+      chrome.tabs.sendMessage = async (id, msg, ...rest) => {
+        if (msg && msg.action === 'click') {
+          chrome.tabs.sendMessage = send;
+          await new Promise((r) => setTimeout(r, 5000));
+        }
+        return send.call(chrome.tabs, id, msg, ...rest);
+      };
+    });
+    const shown = page.waitForEvent('dialog');
+    const clicking = mock.command('tool', 'gate-late', { name: 'click', input: { ref } });
+    const dialog = await shown;
+    expect((await tabById(tab.id)).active).toBe(false);
+    await expect.poll(async () => (await tabById(tab.id)).active, { timeout: 10000 }).toBe(true);
+    await dialog.accept();
+    const reply = await clicking;
+    expect(reply.ok, JSON.stringify(reply)).toBe(true);
+    expect(reply.result.page.url).toBe(`${SCC}/captcha-done`);
+    await mock.command('close', 'gate-late', {});
+  });
+
+  test('wait_for_user: a sign-in pop-up that closes itself leaves the session on the page that opened it', async () => {
+    await mock.command('open', 'gate-pop', { url: `${SCC}/gate`, allowed_hosts: ['scconline.com'] });
+    const page = context.pages().find((p) => p.url() === `${SCC}/gate`);
+    const tab = (await allTabs()).find((t) => t.url === `${SCC}/gate`);
+    const waiting = mock.command('tool', 'gate-pop', { name: 'wait_for_user', input: { timeout_ms: 25000 } });
+    await expect.poll(async () => (await tabById(tab.id)).active).toBe(true);
+    await page.waitForTimeout(1200); // the waiting card is up
+
+    // Another site's pop-up is the user's; the wait stays where it is.
+    const [elsewhere] = await Promise.all([context.waitForEvent('page'), page.getByText('Sign in elsewhere').click()]);
+    await elsewhere.waitForLoadState();
+    await page.waitForTimeout(1500);
+    await expect(elsewhere.locator('#lexi-overlay-host')).toHaveCount(0);
+    await elsewhere.close();
+
+    // The site's own: the wait goes there, and back when it closes itself.
+    const [signIn] = await Promise.all([context.waitForEvent('page'), page.getByText('Sign in here').click()]);
+    await expect(signIn.locator('#lexi-overlay-host')).toHaveCount(1, { timeout: 10000 });
+    // Still a window of its own, in front of the user.
+    expect(await sw.evaluate(async () => {
+      const [popup] = await chrome.windows.getAll({ populate: true, windowTypes: ['popup'] });
+      return popup && popup.tabs[0].url;
+    })).toBe(`${SCC}/gate-signin`);
+    await signIn.getByText('Finish').click();
+    const reply = await waiting;
+    expect(reply, JSON.stringify(reply)).toMatchObject({
+      ok: true, result: { done: true, how: 'navigated', page: { url: `${SCC}/captcha-done` } },
+    });
+    const read = await mock.command('tool', 'gate-pop', { name: 'read_page', input: { mode: 'text' } });
+    expect(read.result.text).toContain('is listed on');
+    expect((await tabById(tab.id)).url).toBe(`${SCC}/captcha-done`);
+    await mock.command('close', 'gate-pop', {});
+  });
+
+  test('wait_for_user goes on in the tab the user opened from the CAPTCHA page', async () => {
+    await mock.command('open', 'gate-wait', { url: `${SCC}/gate`, allowed_hosts: ['scconline.com'] });
+    const page = context.pages().find((p) => p.url() === `${SCC}/gate`);
+    const old = (await allTabs()).find((t) => t.url === `${SCC}/gate`);
+    const waiting = mock.command('tool', 'gate-wait', { name: 'wait_for_user', input: { timeout_ms: 20000 } });
+    await expect.poll(async () => (await tabById(old.id)).active).toBe(true);
+    await page.waitForTimeout(1200); // the waiting card is up
+    await page.getByText('New tab link').click();
+    const reply = await waiting;
+    expect(reply.result).toMatchObject({ done: true, how: 'navigated', page: { url: `${SCC}/captcha-done` } });
+    const read = await mock.command('tool', 'gate-wait', { name: 'read_page', input: { mode: 'text' } });
+    expect(read.result.text).toContain('is listed on');
+    // The page left behind is the user's again: still open, no waiting card.
+    expect((await tabById(old.id)).url).toBe(`${SCC}/gate`);
+    await mock.command('close', 'gate-wait', {});
+    await sw.evaluate((id) => chrome.tabs.remove(id), old.id);
   });
 
   test('wait_for_user says tab_closed when the user closes the tab', async () => {

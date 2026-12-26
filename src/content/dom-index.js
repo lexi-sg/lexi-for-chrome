@@ -556,6 +556,10 @@
 
     if (el.value) return String(el.value).slice(0, 80);
 
+    // An image button: the picture's own label is all it says.
+    var img = el.querySelector('img[alt]:not([alt=""]), [aria-label]:not([aria-label=""])');
+    if (img) return (img.getAttribute('alt') || img.getAttribute('aria-label')).trim().slice(0, 80);
+
     return '';
   }
 
@@ -574,9 +578,31 @@
     return Math.sqrt((ex - cx) * (ex - cx) + (ey - cy) * (ey - cy));
   }
 
+  // A "button" that is only a <div> or <span> with a click listener has no
+  // tag, role or attribute to find it by; the hand cursor its page gives it is
+  // the sign a user goes by too. Only the outermost element with that cursor
+  // counts, and none that holds, or sits in, a control already listed.
+  var MAX_CURSOR_SCAN = 5000;
+
+  function cursorButtons() {
+    var out = [];
+    if (!document.body) return out;
+    var all = document.body.getElementsByTagName('*');
+    for (var i = 0; i < all.length && i < MAX_CURSOR_SCAN; i++) {
+      var el = all[i];
+      if (window.getComputedStyle(el).cursor !== 'pointer') continue;
+      var parent = el.parentElement;
+      if (parent && window.getComputedStyle(parent).cursor === 'pointer') continue;
+      if (el.closest(INTERACTIVE_SELECTOR + ', label') || el.querySelector(INTERACTIVE_SELECTOR)) continue;
+      if (accessibleName(el)) out.push(el);
+    }
+    return out;
+  }
+
   function buildIndex() {
     var nodeList = document.querySelectorAll(INTERACTIVE_SELECTOR);
-    var candidates = Array.prototype.slice.call(nodeList);
+    var clickables = cursorButtons();
+    var candidates = Array.prototype.slice.call(nodeList).concat(clickables);
 
     var viewportCx = (window.innerWidth || document.documentElement.clientWidth || 0) / 2;
     var viewportCy = (window.innerHeight || document.documentElement.clientHeight || 0) / 2;
@@ -603,7 +629,7 @@
       var ref = getOrAssignRef(el2);
       refMap.set(ref, makeWeakRef(el2));
 
-      var role = roleForElement(el2);
+      var role = clickables.indexOf(el2) !== -1 ? el2.getAttribute('role') || 'button' : roleForElement(el2);
       var name = accessibleName(el2);
       var tag = el2.tagName.toLowerCase();
       var sensitive = isSensitive(el2);

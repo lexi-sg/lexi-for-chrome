@@ -71,6 +71,12 @@ const WAIT_SAVE_MS = 15000;
 // After a click, Enter or a submit, how long the tab gets to start moving to
 // another page before the bridge looks where it went.
 const NAV_COMMIT_MS = 5000;
+// How long after an action a navigation it started may take to show on the tab.
+const NAV_START_MS = 300;
+// How often an unanswered action is checked for a dialog box holding the page up.
+const DIALOG_CHECK_MS = 4000;
+// How long the user gets to answer such a dialog before the action fails.
+const DIALOG_WAIT_MS = 60000;
 // Tools whose action can take the tab to another page (a link, a form sent).
 const NAVIGATING_TOOLS = new Set(['click', 'press_key', 'type_text', 'select_option']);
 
@@ -208,6 +214,14 @@ async function navigateAndWait(tabId, url, timeoutMs) {
   }
 }
 
+/** Does the tab's page still run scripts? Not while a dialog box is up. */
+async function pageResponds(tabId) {
+  const ping = chrome.scripting
+    .executeScript({ target: { tabId }, injectImmediately: true, func: () => true })
+    .then(() => true, () => true);
+  return Promise.race([ping, new Promise((r) => setTimeout(() => r(false), 1500))]);
+}
+
 /** Put the tab in the "Lexi" tab group, reusing the group if it still exists. */
 async function addToLexiGroup(tabId) {
   if (!chrome.tabs.group) return;
@@ -267,8 +281,9 @@ export function createBridge({
   let connectionId = null;
   let syncChain = Promise.resolve();
 
-  // sessionId -> {tabId, allowedHosts, lastUsed, userTab}; mirrored to session
-  // storage. `userTab`: the user's own tab, offered by the side panel.
+  // sessionId -> {tabId, allowedHosts, lastUsed, userTab, cameFrom}; mirrored to
+  // session storage. `userTab`: the user's own tab, offered by the side panel.
+  // `cameFrom`: {tabId, popup}, the tab that opened this one (moveSession).
   const sessions = new Map();
   // tabId -> lastUsedAt for the tabs the bridge opened itself (mirrored to
   // session storage). One no session holds is a spare a new session reuses.
@@ -820,7 +835,7 @@ export function createBridge({
     refuseEnded(sessionId);
     const s = sessions.get(sessionId);
     if (!s) throw new BridgeError('no_session', 'This browsing session has no tab. Open one first.');
-    if (!(await tabExists(s.tabId))) {
+    if (!(await tabExists(s.tabId)) && !(await backToOpener(sessionId, s, s.tabId))) {
       sessions.delete(sessionId);
       markEnded(sessionId, 'tab_closed', s.allowedHosts);
       await saveSessions();
@@ -876,18 +891,53 @@ export function createBridge({
     // whatever scope the tab had.
     await setRunScope(s.tabId, s.allowedHosts);
     const before = NAVIGATING_TOOLS.has(name) ? (await pageOf(s.tabId).catch(() => ({ url: '' }))).url : '';
-    const res = await execTool({ tool: name, input: args, toolUseId: `bridge:${commandId}` }, s.tabId, {
+    const run = execTool({ tool: name, input: args, toolUseId: `bridge:${commandId}` }, s.tabId, {
       remote: true,
       // The user's yes to the site (allowHosts), or Auto, covers the action.
       approved: s.allowedHosts.length > 0,
       anySite: auto,
     });
+    const res = await (NAVIGATING_TOOLS.has(name) ? pastDialog(run, sessionId, s.tabId) : run);
     // Closed or stopped while the tool ran: say that, not the tool's error.
     await stillMine(sessionId, s);
     if (!res.ok) throw new BridgeError(res.code || 'tool_failed', res.error || `${name} failed.`);
-    if (!auto && NAVIGATING_TOOLS.has(name)) await checkLanding(sessionId, s, before, commandId);
+    if (NAVIGATING_TOOLS.has(name)) await checkLanding(sessionId, s, before, commandId, auto);
     const result = res.result && typeof res.result === 'object' && !Array.isArray(res.result) ? res.result : { value: res.result };
     return { ...result, page: await pageOf(s.tabId).catch(() => null) };
+  }
+
+  /**
+   * `run` (an action on the tab), but not held up in silence by a dialog box
+   * the page put up (alert / confirm: "You are leaving this site"). Nothing on
+   * the page runs, the action's answer included, until the user answers it, and
+   * in a background tab they never see it. So the tab is brought to the front;
+   * unanswered, the action fails saying what holds it up.
+   */
+  async function pastDialog(run, sessionId, tabId) {
+    let done = false;
+    const settled = run.then(
+      () => (done = true),
+      () => (done = true),
+    );
+    let deadline = 0; // set while a dialog box is up
+    for (;;) {
+      await Promise.race([settled, new Promise((r) => setTimeout(r, deadline ? 500 : DIALOG_CHECK_MS))]);
+      if (done) return run;
+      refuseEnded(sessionId);
+      const responds = await pageResponds(tabId);
+      if (done) return run;
+      if (responds) {
+        deadline = 0;
+      } else if (!deadline) {
+        deadline = Date.now() + DIALOG_WAIT_MS;
+        await focusTab(tabId).catch(() => {});
+      } else if (Date.now() >= deadline) {
+        throw new BridgeError(
+          'tool_failed',
+          'The page is showing a dialog box (or has stopped responding), and nothing runs there until it is answered. The tab is in front: ask the user to answer it, then read the page.',
+        );
+      }
+    }
   }
 
   /** Where a click / Enter / submit would take the tab, '' when nowhere new:
@@ -909,7 +959,8 @@ export function createBridge({
    * check above could not see): when the tab went to a site the session may
    * not use, ask now; a no takes the tab back and fails `declined`.
    */
-  async function checkLanding(sessionId, s, before, commandId) {
+  async function checkLanding(sessionId, s, before, commandId, auto) {
+    await new Promise((r) => setTimeout(r, NAV_START_MS));
     const deadline = Date.now() + NAV_COMMIT_MS;
     let tab = await chrome.tabs.get(s.tabId).catch(() => null);
     // A navigation the action started shows up as pendingUrl / loading.
@@ -917,7 +968,9 @@ export function createBridge({
       await new Promise((r) => setTimeout(r, 150));
       tab = await chrome.tabs.get(s.tabId).catch(() => null);
     }
-    if (!tab) return;
+    // Auto asks about no site; the wait above is so the reply names the page
+    // the action led to, not the one it left.
+    if (!tab || auto) return;
     const url = tab.pendingUrl || tab.url || '';
     const host = httpHostOf(url);
     if (!host || isAllowedHost(host, s.allowedHosts) || url === before) return;
@@ -975,6 +1028,62 @@ export function createBridge({
     return `${lead} Lexi will continue on its own when you are done.`;
   }
 
+  /** Go on in `tabId`, a tab the session's page opened. It is whose the old
+   * one was: the user's own stays theirs, a Lexi tab makes another Lexi tab
+   * (the old one is then a spare). */
+  async function moveSession(s, tabId) {
+    const from = s.tabId;
+    s.cameFrom = { tabId: from, popup: await inPopup(tabId) };
+    s.tabId = tabId;
+    if (!s.userTab) {
+      lexiTabs.set(tabId, Date.now());
+      // Grouping would pull a pop-up out of its window, into a background tab.
+      if (!s.cameFrom.popup) await addToLexiGroup(tabId);
+    }
+    await saveSessions();
+    await endControl(from).catch(() => {});
+    await setRunScope(tabId, s.allowedHosts);
+  }
+
+  /** Is the tab a pop-up window of its own? */
+  async function inPopup(tabId) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const win = tab && (await chrome.windows.get(tab.windowId).catch(() => null));
+    return !!win && win.type === 'popup';
+  }
+
+  /**
+   * `goneTab`, the session's tab, closed: does the session go on in the tab
+   * that opened it? Yes while Lexi waits for the user, and for a pop-up, which
+   * closes itself when it is done (a sign-in); any other tab was closed by the
+   * user, which ends the session. -> true when it goes on.
+   */
+  async function backToOpener(sessionId, s, goneTab) {
+    const from = s.cameFrom;
+    if (from && (from.popup || waiting.has(sessionId)) && (await tabExists(from.tabId)) && s.tabId === goneTab) {
+      s.cameFrom = null;
+      s.tabId = from.tabId;
+      lexiTabs.delete(goneTab);
+      await saveSessions();
+      await setRunScope(s.tabId, s.allowedHosts);
+      if (!waiting.has(sessionId)) await startControl(s.tabId).catch(() => {});
+    }
+    return s.tabId !== goneTab;
+  }
+
+  /** The first of `tabIds` that shows a web page Lexi may use, or null. A
+   * pop-up of another site is a sign-in there: the page that opened it goes on
+   * by itself afterwards, so the session stays on that page. */
+  async function openedPage(tabIds, openerUrl) {
+    for (const id of tabIds) {
+      const tab = await chrome.tabs.get(id).catch(() => null);
+      if (!tab || tab.status !== 'complete' || !httpHostOf(tab.url || '') || isDenylisted(tab.url)) continue;
+      if (httpHostOf(tab.url) !== httpHostOf(openerUrl) && (await inPopup(id))) continue;
+      return id;
+    }
+    return null;
+  }
+
   const blockingOf = (signals) =>
     !!(signals && ((signals.captcha && signals.captcha.blocking) || (signals.loginWall && signals.loginWall.blocking)));
 
@@ -985,8 +1094,10 @@ export function createBridge({
    * blocking signal AND the page changed since the wait started (it loaded
    * again or moved, or the challenge that was showing went away), or the user
    * pressed a button / sent a form and the page's text changed after it (the
-   * results loaded in place under a fresh CAPTCHA). Keeps the session fresh
-   * so the idle sweep leaves it alone. -> {done, page, signals, how}
+   * results loaded in place under a fresh CAPTCHA). A tab the page opens
+   * meanwhile (a button that leads past the CAPTCHA) is where the session goes
+   * on, and when that one closes, the wait goes on in the page that opened it.
+   * Keeps the session fresh so the idle sweep leaves it alone. -> {done, page, signals, how}
    */
   async function waitForUser(sessionId, s, input) {
     if (waiting.has(sessionId)) throw new BridgeError('tool_failed', 'Lexi is already waiting for the user on this tab.');
@@ -995,16 +1106,27 @@ export function createBridge({
       1000,
       Math.min(BRIDGE_WAIT_USER_MAX_MS, Number.isFinite(asked) && asked > 0 ? asked : BRIDGE_WAIT_USER_DEFAULT_MS),
     );
-    const tabId = s.tabId;
+    let tabId = s.tabId;
+    const opened = [];
     const startUrl = (await pageOf(tabId).catch(() => ({ url: '' }))).url;
     let reloaded = false;
     let closed = false;
+    // The same for the page behind, while the wait is in a tab it opened.
+    let reloadedBehind = false;
     const onUpdated = (id, info) => {
-      if (id === tabId && (info.status === 'loading' || info.url)) reloaded = true;
+      if (info.status !== 'loading' && !info.url) return;
+      if (id === tabId) reloaded = true;
+      else if (s.cameFrom && id === s.cameFrom.tabId) reloadedBehind = true;
     };
     const onRemoved = (id) => {
       if (id === tabId) closed = true;
     };
+    const onCreated = (tab) => {
+      // Not the empty tab of Ctrl+T, which also names this one as its opener.
+      const url = tab.pendingUrl || tab.url || '';
+      if (tab.openerTabId === tabId && (!url || url === 'about:blank' || httpHostOf(url))) opened.push(tab.id);
+    };
+    chrome.tabs.onCreated.addListener(onCreated);
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
     waiting.add(sessionId);
@@ -1016,13 +1138,30 @@ export function createBridge({
     try {
       await focusTab(tabId).catch(() => {});
       for (;;) {
-        if (closed || !(await tabExists(tabId))) throw new BridgeError('tab_closed', 'The user closed this session’s tab.');
+        if (closed || !(await tabExists(tabId))) {
+          if (!(await backToOpener(sessionId, s, tabId))) {
+            throw new BridgeError('tab_closed', 'The user closed this session’s tab.');
+          }
+          tabId = s.tabId;
+          closed = false;
+          reloaded = reloadedBehind;
+          await focusTab(tabId).catch(() => {});
+        }
         if (endedEntry(sessionId)) throw endedError(endedEntry(sessionId));
         if (!sessions.has(sessionId)) throw new BridgeError('no_session', 'The session ended while Lexi was waiting.');
         s.lastUsed = Date.now();
         if (Date.now() - lastSave > WAIT_SAVE_MS) {
           lastSave = Date.now();
           await saveSessions();
+        }
+        const next = opened.length ? await openedPage(opened, (await pageOf(tabId).catch(() => ({ url: '' }))).url) : null;
+        if (next !== null) {
+          await waitEnd(tabId, { overlay: false }).catch(() => {});
+          reloadedBehind = reloaded;
+          await moveSession(s, next);
+          tabId = next;
+          opened.length = 0;
+          reloaded = true;
         }
         let poll = null;
         try {
@@ -1048,6 +1187,7 @@ export function createBridge({
         await new Promise((r) => setTimeout(r, Math.min(WAIT_POLL_MS, Math.max(0, deadline - Date.now()))));
       }
     } finally {
+      chrome.tabs.onCreated.removeListener(onCreated);
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onRemoved.removeListener(onRemoved);
       waiting.delete(sessionId);
@@ -1129,6 +1269,7 @@ export function createBridge({
     const sessionId = await sessionIdForTab(tabId);
     if (!sessionId) return;
     const s = sessions.get(sessionId);
+    if (await backToOpener(sessionId, s, tabId)) return;
     sessions.delete(sessionId);
     // Lexi will not open a tab for this session again for a while (see
     // userEnded), so a retry does not bring back the tab the user closed.
