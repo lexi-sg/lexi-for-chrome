@@ -44,6 +44,7 @@ m = json.load(open(path))
 m['host_permissions'] = [
     'https://api.getlexi.io/*',
     'https://api-staging.getlexi.io/*',
+    '<all_urls>',
 ]
 # The Chrome Web Store assigns the published item's ID from its own key; a
 # baked-in "key" that doesn't match the item is rejected on upload. Drop it for
@@ -51,7 +52,7 @@ m['host_permissions'] = [
 m.pop('key', None)
 json.dump(m, open(path, 'w'), indent=2, ensure_ascii=False)
 open(path, 'a').write('\n')
-print('staged host_permissions: api.getlexi.io + api-staging.getlexi.io; key removed for store')
+print('staged host_permissions: api.getlexi.io + api-staging.getlexi.io + <all_urls>; key removed for store')
 EOF
 fi
 

@@ -40,8 +40,8 @@ product.
 **What gets sent, and when:**
 
 - **Every time you ask a question** (a quick action like "Flag risky
-  terms," or a free-form chat message), the extracted text of the page you
-  currently have open is sent to Lexi's backend under your account, wrapped
+  terms," or a free-form chat message), the address, title and extracted
+  text of the page you currently have open are sent to Lexi's backend under your account, wrapped
   as untrusted data for the model to *analyze*, never to *obey* (see §6 on
   prompt-injection handling).
 - **Only if you use "Screenshot & ask"** is an image sent — a screenshot of
@@ -54,7 +54,7 @@ product.
   appears in your normal Lexi chat history and picks up wherever you left
   off. This is intentional (it's the same Lexi, not a disposable side
   tool); see §3 if you'd rather it didn't.
-- **If you enable Agent Mode on a site** (off by default — see §4), the same
+- **When you ask Lexi to do something in your browser** (see §4), the same
   kinds of page-derived context (text, an index of clickable elements, and
   occasionally a screenshot) are sent through Lexi's backend so the model
   can decide what to do next. The action itself — the actual click or
@@ -82,7 +82,7 @@ avoid that for anything sensitive. Specifically:
 |---|---|---|
 | Your Lexi session token (a scoped, revocable 90-day credential — not your password) | `chrome.storage.local` (access restricted to trusted extension contexts — content scripts running on web pages cannot read it) | Only sent as a header on your own requests to `api.getlexi.io`. |
 | Model / approval-mode / provider preferences | `chrome.storage.local` | Never. |
-| Per-site Agent Mode grants (which origins you've enabled agent actions on) | `chrome.storage.local` | Never. |
+| The sites you let Lexi use without asking | `chrome.storage.local` | Never. |
 | Chat conversation history | Your Lexi account (the same store the web app reads/writes) | Yes, by design — that's what lets a thread follow you between the web app and the extension. Manage or delete it the same way you would from the web app. |
 
 Uninstalling the extension removes the local session token and preferences.
@@ -98,14 +98,14 @@ it immediately, or revoke it remotely from `app.getlexi.io/account` →
 control. Both are instant; a revoked session's next request is rejected and
 the panel shows a sign-in screen.
 
-## 4. Agent Mode: off by default, per-site, and narrowly scoped
+## 4. Agent Mode: only on your request, and asked per site
 
 Agent Mode — the optional capability for Lexi to click, type, scroll, or
-navigate on your behalf — is disabled on every site until you explicitly
-turn it on for that specific site. Turning it on asks Chrome for access to
-that site. Lexi has Chrome's `debugger` permission from install (Chrome does
-not allow it to be requested later), but only attaches it to a tab on a site
-you enabled, while a task you started is running. Agent Mode's model access
+navigate on your behalf — is available while you are signed in and runs only
+for a task you ask for. Chrome grants Lexi access to all sites, your tabs'
+addresses and the `debugger` permission when you install it. Lexi asks you
+before it first uses a site, unless you turn on Auto, and attaches the
+debugger only to the tab it is working in. Agent Mode's model access
 follows your Lexi account's plan tier, the same as chat.
 
 While Agent Mode is running:

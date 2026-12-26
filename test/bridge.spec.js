@@ -34,7 +34,6 @@ const STORAGE_KEYS = {
   AUTH_MODE: 'lexi_auth_mode',
   EXTENSION_TOKEN: 'lexi_extension_token',
   SITE_GRANTS: 'lexi_site_grants',
-  BRIDGE_ENABLED: 'lexi_bridge_enabled',
   BRIDGE_SITES: 'lexi_bridge_sites',
   BRIDGE_MODE: 'lexi_bridge_mode',
 };
@@ -347,9 +346,8 @@ function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
 
-// Test-only extension copy: identical product code; the backend pointed at
-// the mock, and host access to every site granted at install (in the product
-// the settings switch "Let Lexi chat use this browser" requests it).
+// Test-only extension copy: identical product code and permissions; only the
+// backend is pointed at the mock.
 function buildTestExtensionCopy(mockOrigin) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexi-bridge-ext-'));
   for (const entry of ['manifest.json', 'icons', 'src']) {
@@ -357,15 +355,6 @@ function buildTestExtensionCopy(mockOrigin) {
   }
   const manifestPath = path.join(dir, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  manifest.host_permissions = [
-    ...(manifest.host_permissions || []),
-    `${mockOrigin}/*`,
-    '<all_urls>',
-  ];
-  // The optional "tabs" permission granted, as after the user allows it: only
-  // then does Chrome show the extension a new tab's or about:blank's url, so
-  // only then can such a tab be reused (the "Connected!" page needs nothing).
-  manifest.permissions = [...new Set([...(manifest.permissions || []), 'tabs'])];
   const wsOrigin = mockOrigin.replace(/^http/, 'ws');
   manifest.content_security_policy.extension_pages += ` ${mockOrigin} ${wsOrigin}`;
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
@@ -516,16 +505,17 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     return { reply: await reply, question };
   }
 
-  test('stays off until the user switches it on, then connects with a ticket and says hello', async () => {
-    await setStorage({
-      [STORAGE_KEYS.AUTH_MODE]: 'account',
-      [STORAGE_KEYS.EXTENSION_TOKEN]: FAKE_TOKEN,
-      [STORAGE_KEYS.BRIDGE_SITES]: ['scconline.com'],
-    });
+  test('stays off signed out; signed in, it connects by itself with a ticket and says hello', async () => {
+    await setStorage({ [STORAGE_KEYS.BRIDGE_SITES]: ['scconline.com'] });
     await new Promise((r) => setTimeout(r, 1500));
     expect(mock.state.ticketCalls).toHaveLength(0);
 
-    await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: true });
+    // A switch an earlier version stored as off no longer counts.
+    await setStorage({
+      lexi_bridge_enabled: false,
+      [STORAGE_KEYS.AUTH_MODE]: 'account',
+      [STORAGE_KEYS.EXTENSION_TOKEN]: FAKE_TOKEN,
+    });
     await expect.poll(() => mock.state.frames.find((f) => f.type === 'hello'), { timeout: 15000 }).toBeTruthy();
     expect(mock.state.ticketCalls[0].authorization).toBe(`Bearer ${FAKE_TOKEN}`);
     const hello = mock.state.frames.find((f) => f.type === 'hello');
@@ -535,8 +525,8 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     // The settings page shows the bridge on and connected, SCC Online listed.
     const options = await context.newPage();
     await options.goto(`chrome-extension://${extensionId}/src/options/options.html`);
-    await expect(options.locator('#bridge-status')).toHaveText(/^Connected/);
-    await expect(options.locator('#bridge-enabled')).toBeChecked();
+    await expect(options.locator('#bridge-status')).toHaveCount(0);
+    await expect(options.locator('#bridge-enabled')).toHaveCount(0);
     await expect(options.locator('#bridge-site-scc')).toBeChecked();
     await expect(options.locator('#bridge-site-manupatra')).not.toBeChecked();
     await options.close();
@@ -1015,6 +1005,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
       'chrome://newtab/',
       'chrome://new-tab-page/',
       'edge://newtab/',
+      'brave://newtab/',
       '',
       'https://app.getlexi.io/extension/connect?state=x',
       'https://staging.getlexi.io/extension/connect',
@@ -1072,8 +1063,31 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await page.close();
   });
 
-  // Needs the optional "tabs" permission (granted in this test copy): without
-  // it Chrome hides a blank tab's url and the tab counts as in use.
+  test('a new tab page is used in place, even with a spare Lexi tab around', async () => {
+    await dropSpares();
+    const work = await userPage(`${SCC}/feedback`);
+    expect((await mock.command('open', 'n1', { url: `${SCC}/`, allowed_hosts: ['scconline.com'] })).result.reused).toBeNull();
+    expect(await mock.command('close', 'n1', { keep_tab: true })).toMatchObject({ ok: true });
+    const [spare] = await lexiTabIds();
+
+    const page = await userPage('chrome://newtab/');
+    const newTab = (await allTabs()).find((t) => t.active && /^chrome:\/\/new-?tab/.test(t.url));
+    expect(newTab).toBeTruthy();
+    const before = (await allTabs()).length;
+    const reply = await mock.command('open', 'n2', { url: `${SCC}/results`, allowed_hosts: ['scconline.com'] });
+    expect(reply.ok, JSON.stringify(reply)).toBe(true);
+    expect(reply.result).toMatchObject({ url: `${SCC}/results`, reused: 'blank_tab' });
+    expect((await allTabs()).length).toBe(before);
+    expect(await tabById(newTab.id)).toMatchObject({ url: `${SCC}/results`, active: true, group: null });
+    expect((await tabById(spare)).url).toBe(`${SCC}/`);
+    const read = await mock.command('tool', 'n2', { name: 'read_page', input: {} });
+    expect(read.ok, JSON.stringify(read)).toBe(true);
+    expect(await mock.command('close', 'n2', {})).toMatchObject({ ok: true });
+    await dropSpares();
+    await page.close();
+    await work.close();
+  });
+
   test('a blank tab is reused too; a tab showing a real page is not', async () => {
     const blank = await userPage(null);
     expect(blank.url()).toBe('about:blank');
@@ -1378,7 +1392,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
   test('the panel has one mode: a task goes to Lexi chat as typed, with the open page, and the answer streams back', async () => {
     const { page, panel } = await openPanel();
     await expect(panel.locator('#mode-toggle')).toHaveCount(0);
-    await expect(panel.locator('#browser-enable-row')).toBeHidden();
+    await expect(panel.locator('#browser-enable-row')).toHaveCount(0);
     await expect(panel.locator('#prompt-input')).toHaveAttribute('placeholder', /give Lexi a task/);
     const task = 'Find the SCC citation of State of Example v. Rao.';
     await panel.locator('#prompt-input').fill(task);
@@ -1579,7 +1593,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await page.close();
   });
 
-  test('while a message waits for the browser a second one stays in the box, and a lost connection is said', async () => {
+  test('while a message waits for the browser a second one stays in the box; a lost connection is not announced', async () => {
     const { page, panel } = await openPanel();
     const messages = panel.locator('#messages');
     const box = panel.locator('#prompt-input');
@@ -1594,10 +1608,8 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await expect(panel.locator('#send-btn')).toBeDisabled();
     await box.fill('And the next one?');
     await box.press('Enter');
-    await expect(messages).toContainText('This answer can’t use your browser: Lexi refused the connection (HTTP 503).', {
-      timeout: 10000,
-    });
     await expect(messages).toContainText(CHAT_ANSWER, { timeout: 20000 });
+    await expect(messages).not.toContainText(/can’t|connection/);
     expect(mock.state.chats.length).toBe(before + 1);
     await expect(box).toHaveValue('And the next one?');
     await expect(messages).not.toContainText('And the next one?');
@@ -1625,7 +1637,6 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await expect(panel.locator('#messages')).toContainText(CHAT_ANSWER, { timeout: 20000 });
     expect(mock.state.frames.filter((f) => f.type === 'hello').length).toBe(hellos + 1);
     expect(mock.state.chats.length).toBe(before + 1);
-    await expect(panel.locator('#messages')).not.toContainText('can’t use your browser');
     await panel.close();
     await page.close();
   });
@@ -1688,7 +1699,6 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await inPanel.selectOption('auto');
     await expect.poll(stored).toBe('auto');
     await expect(inSettings('auto')).toBeChecked();
-    await expect(panel.locator('#browser-mode-hint')).toHaveText('On any site');
 
     await inSettings('ask').check();
     await expect.poll(stored).toBe('ask');
@@ -1698,63 +1708,7 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await page.close();
   });
 
-  test('switching it off closes the connection', async () => {
-    const closes = mock.state.closes.length;
-    await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
-    await expect.poll(() => mock.state.closes.length, { timeout: 10000 }).toBe(closes + 1);
-    expect(mock.state.closes[closes]).toBe(1000);
-    expect(mock.state.socket).toBeNull();
-  });
-
-  test('with the browser switched off the panel offers it in the empty state and in +more, and still sends', async () => {
-    const { page, panel } = await openPanel();
-    const offer = panel.locator('#browser-enable-row');
-    await expect(offer).toBeVisible();
-    await expect(panel.locator('#browser-mode-row')).toBeHidden();
-    await expect(panel.locator('#browser-enable-btn')).toHaveText('Turn on');
-    await expect(panel.locator('#browser-enable-later')).toHaveCount(0);
-    const before = mock.state.chats.length;
-    await panel.locator('#prompt-input').fill('What does this page say?');
-    await panel.locator('#send-btn').click();
-    await expect(panel.locator('#messages')).toContainText(CHAT_ANSWER, { timeout: 20000 });
-    expect(mock.state.chats.length).toBe(before + 1);
-    // Once the chat has content the line steps aside; +more still offers it.
-    await expect(offer).toBeHidden();
-    const menuOffer = panel.locator('#secondary-actions-menu .lexi-menu-sep button');
-    await panel.locator('#quick-actions-more').click();
-    await expect(menuOffer).toHaveText('Let Lexi use this browser');
-
-    // The switch: Chrome already grants the host access here, so the click
-    // turns the bridge on and it connects again.
-    await menuOffer.click();
-    await expect.poll(() => !!mock.state.socket, { timeout: 15000 }).toBe(true);
-    await expect(panel.locator('#browser-mode-row')).toBeVisible();
-    await expect(menuOffer).toBeHidden();
-    // Switched off again (as in Lexi's settings), the offer comes back.
-    await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
-    await expect.poll(() => mock.state.socket, { timeout: 10000 }).toBeNull();
-    await panel.locator('#new-chat-btn').click();
-    await expect(offer).toBeVisible();
-
-    // Someone who said "Not now" to the old card keeps the line hidden, and
-    // still finds the offer in +more.
-    await setStorage({ lexi_browser_offer_dismissed: true });
-    await panel.reload({ waitUntil: 'load' });
-    await expect(panel.locator('#new-chat-btn')).toBeVisible({ timeout: 10000 });
-    await expect(offer).toBeHidden();
-    await panel.locator('#quick-actions-more').click();
-    await expect(menuOffer).toBeVisible();
-    await setStorage({ lexi_browser_offer_dismissed: false });
-    await panel.close();
-    await page.close();
-  });
-
-  test('Escape closes +more and gives focus back; an open settings page follows the switch the panel turns on', async () => {
-    await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
-    const options = await context.newPage();
-    await options.goto(`chrome-extension://${extensionId}/src/options/options.html`);
-    const settingsSwitch = options.locator('#bridge-enabled');
-    await expect(settingsSwitch).not.toBeChecked();
+  test('Escape closes +more and gives focus back', async () => {
     const { page, panel } = await openPanel();
 
     const more = panel.locator('#quick-actions-more');
@@ -1766,22 +1720,12 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     await expect(menu).toBeHidden();
     await expect(more).toHaveAttribute('aria-expanded', 'false');
     await expect(more).toBeFocused();
-
-    // Turned on from the panel's +more, the settings page already open shows ON.
-    await more.click();
-    await panel.locator('#secondary-actions-menu .lexi-menu-sep button').click();
-    await expect.poll(() => !!mock.state.socket, { timeout: 15000 }).toBe(true);
-    await expect(settingsSwitch).toBeChecked();
-    await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
-    await expect(settingsSwitch).not.toBeChecked();
-    await options.close();
     await panel.close();
     await page.close();
   });
 
   // Restarts the extension, so it comes after the tests that share its state.
   test('Restart Lexi for an update gives the tabs back, and keeps what the user ended and typed', async () => {
-    await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: true });
     await expect.poll(() => !!mock.state.socket, { timeout: 15000 }).toBe(true);
     // Chrome disables an unpacked extension that reloads with developer mode off.
     const settings = await context.newPage();
@@ -1814,16 +1758,20 @@ test.describe('browser bridge — real extension, mock Lexi backend', () => {
     const again = await openPanel();
     await expect(again.panel.locator('#prompt-input')).toHaveValue('A question not sent yet');
     for (const p of [again.panel, again.page, page, held]) await p.close();
-    // Off again, as the test before left it.
-    await setStorage({ [STORAGE_KEYS.BRIDGE_ENABLED]: false });
-    await expect.poll(() => mock.state.socket).toBeNull();
+  });
+
+  test('signing out closes the connection', async () => {
+    const closes = mock.state.closes.length;
+    await setStorage({ [STORAGE_KEYS.EXTENSION_TOKEN]: '' });
+    await expect.poll(() => mock.state.closes.length, { timeout: 10000 }).toBe(closes + 1);
+    expect(mock.state.closes[closes]).toBe(1000);
+    expect(mock.state.socket).toBeNull();
   });
 
   test('a rejected session token signs the extension out instead of retrying', async () => {
     const ticketsBefore = mock.state.ticketCalls.length;
     await setStorage({
       [STORAGE_KEYS.EXTENSION_TOKEN]: 'lexiext_revoked_000000000000000000000000000',
-      [STORAGE_KEYS.BRIDGE_ENABLED]: true,
     });
     await expect
       .poll(() => sw.evaluate((k) => chrome.storage.local.get(k).then((d) => d[k] || null), STORAGE_KEYS.EXTENSION_TOKEN), {

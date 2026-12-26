@@ -88,13 +88,6 @@
     <!-- ================== MESSAGES LOG ================== -->
     <main id="messages" role="log" aria-live="polite" aria-label="Conversation"></main>
 
-    <!-- ============ OFFER: LET LEXI USE THIS BROWSER ============ -->
-    <div id="browser-enable-row" hidden>
-      <!-- The button wraps with the last words, never alone on a line. -->
-      <span id="browser-enable-text">Lexi can also open tabs, search and click</span>
-      <span class="lexi-nowrap">for you. <button id="browser-enable-btn" type="button" title="Lexi works in a tab of its own and asks once for each site it uses.">Turn on</button></span>
-    </div>
-
     <!-- ================ QUICK ACTIONS ROW ================ -->
     <div id="quick-actions-wrap">
       <div id="quick-actions" role="toolbar" aria-label="Quick actions"></div>
@@ -104,18 +97,6 @@
 
     <!-- =================== COMPOSER ===================== -->
     <form id="composer" autocomplete="off">
-      <!-- What Lexi will read with the next message (context-line.js). -->
-      <div id="context-chip" class="lexi-ctx" role="group" aria-label="What Lexi will read" hidden>
-        <button type="button" class="lexi-ctx-main" aria-haspopup="dialog" aria-expanded="false" aria-controls="context-pop">
-          <span class="lexi-ctx-icon-slot"></span>
-          <span class="lexi-ctx-lead"></span>
-          <span class="lexi-ctx-title"></span>
-        </button>
-        <button type="button" class="lexi-ctx-action" hidden></button>
-        <button type="button" class="lexi-ctx-toggle" aria-label="Don’t send this page"></button>
-      </div>
-      <span id="context-live" class="lexi-sr-only" aria-live="polite"></span>
-      <div id="context-pop" class="lexi-pop" role="dialog" aria-label="Page context" hidden></div>
       <div id="composer-input-row">
         <textarea
           id="prompt-input"
@@ -138,11 +119,10 @@
       <!-- Whether Lexi asks before it acts in this browser (also in Settings).
            Shown once the user lets Lexi use the browser. -->
       <div id="browser-mode-row" hidden>
-        <select id="browser-mode" aria-label="Approval mode" aria-describedby="browser-mode-hint">
+        <select id="browser-mode" aria-label="Approval mode">
           <option value="ask">Ask once per site</option>
           <option value="auto">Auto: never ask</option>
         </select>
-        <span id="browser-mode-hint"></span>
       </div>
 
       <div id="slash-menu" hidden></div>

@@ -98,15 +98,15 @@ export const PORT_NAME = 'lexi-sidepanel';
 // through the browser bridge) in THIS build.
 //
 //   true  → the full extension: chat that can also use the browser, with the
-//           optional tabs/<all_urls> permissions requested just-in-time.
+//           debugger, tabs and <all_urls> permissions granted at install.
 //   false → the chat-only "lite" build produced by scripts/build-lite.mjs,
-//           which also strips the optional_permissions/optional_host_permissions
+//           which also strips those permissions
 //           from the manifest for a fast Chrome Web Store review lane.
 //
 // scripts/build-lite.mjs rewrites the SINGLE line below (`= true;` → `= false;`)
 // in its staged copy — the source here MUST stay `true` so the full build is
 // unchanged. Everything that lets Lexi act in the browser (the browser bridge,
-// the side panel's offer to use this browser, the settings for it) gates on
+// the side panel's approval mode, the settings for it) gates on
 // this constant, so the product behaves correctly with the flag either way.
 // ---------------------------------------------------------------------------
 export const AGENT_MODE_AVAILABLE = true;
@@ -204,7 +204,8 @@ export const BRIDGE_ASK_TIMEOUT_MS = 45000;
 // site; 'auto' never asks.
 export const BRIDGE_MODES = { ASK: 'ask', AUTO: 'auto' };
 // The host access the bridge needs: chat may open any site, and a remote run
-// has no click to grant activeTab. The settings switch asks Chrome for it.
+// has no click to grant activeTab. Granted at install; the user can still
+// withhold it in chrome://extensions, and then the bridge stays off.
 export const BRIDGE_HOST_ACCESS = { origins: ['<all_urls>'] };
 // Sites the settings page offers to allow without asking. `hosts` cover their
 // subdomains.
@@ -322,10 +323,8 @@ export const STORAGE_KEYS = {
   MODEL: 'lexi_model',
   SITE_GRANTS: 'lexi_site_grants',
   PROVIDER: 'lexi_provider',
-  BRIDGE_ENABLED: 'lexi_bridge_enabled', // the user lets Lexi chat use this browser
   BRIDGE_SITES: 'lexi_bridge_sites', // hosts Lexi chat may use without asking
   BRIDGE_MODE: 'lexi_bridge_mode', // one of BRIDGE_MODES
-  BROWSER_OFFER_DISMISSED: 'lexi_browser_offer_dismissed', // "Not now" on the panel's offer
 };
 
 // chrome.storage.session key holding the in-flight sign-in nonce (state) minted

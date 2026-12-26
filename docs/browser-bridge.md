@@ -33,11 +33,10 @@ web chat → POST /api/chat (Deep Agents turn, any worker)
 
 ## What the user controls
 
-- **The switch.** Options → "Lexi chat in this browser" → "Let Lexi chat use
-  this browser". Turning it on asks Chrome for host access to all sites (a
-  remote run has no click to grant `activeTab`). The bridge connects only
-  while the user is signed in, the switch is on and Chrome still grants that
-  access. Turning it off closes the connection.
+- **Site access.** Chrome grants host access to all sites at install (a remote
+  run has no click to grant `activeTab`). The bridge connects while the user
+  is signed in and Chrome still grants that access: signing out, or limiting
+  Lexi's site access in `chrome://extensions`, closes the connection.
 - **The mode.** Under the side panel's message box, and in Options:
   - **Ask once per site** (the default). One yes to a site covers everything
     Lexi does there: submitting, sending, uploading, downloading, paying,
@@ -147,22 +146,19 @@ closes it, the user closes the tab, or it goes unused for 5 minutes (below).
   A new session (no tab yet, or its tab is gone) does not always open a tab.
   After the ask (a no leaves every tab as it was), it takes, in order:
 
-  1. a **spare Lexi tab**: a tab Lexi opened for an earlier session that no
-     live session holds now (that session was closed with `keep_tab`,
-     released after 5 idle minutes, stopped by the user, or ended) and that
-     still exists; the most recently used one, those in the focused window
-     first. It stays in the "Lexi" group. `reused: "lexi_tab"`.
-  2. the **user's active tab** in the last-focused normal window, when it is
+  1. the **user's active tab** in the last-focused normal window, when it is
      not in use: a new tab page, `about:blank`, an empty tab, Lexi's own
      sign-in pages (`/extension/connect` and the rest of `/extension/` on
      app.getlexi.io / staging.getlexi.io), or the extension's settings page.
      The list is in one helper, `src/agent/tab-reuse.js`. The tab is treated
      like an offered tab (`userTab`): not moved into the group, navigated in
      place, shown with the acting border, and never closed by `close` or the
-     idle sweep. `reused: "blank_tab"`. Chrome shows the extension a new
-     tab's or `about:blank`'s address only with the optional `tabs`
-     permission; without it such a tab counts as in use (Lexi's sign-in pages
-     are seen either way).
+     idle sweep. `reused: "blank_tab"`.
+  2. a **spare Lexi tab**: a tab Lexi opened for an earlier session that no
+     live session holds now (that session was closed with `keep_tab`,
+     released after 5 idle minutes, stopped by the user, or ended) and that
+     still exists; the one the user is on, then those in the focused window,
+     then the most recently used. It stays in the "Lexi" group. `reused: "lexi_tab"`.
   3. else a new background tab, as above. `reused: null`.
 
   A tab a live session holds is never taken. `reused` is `null` when the

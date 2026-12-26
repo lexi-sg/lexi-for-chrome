@@ -1,15 +1,14 @@
 // src/sidepanel/page-capture.js
 //
-// What Lexi chat is told about the open tab. One capture per send (and on
-// demand, e.g. for a context chip): reads the tab through the content script
-// (extract-text.js extractFull), reads PDFs with the vendored pdf.js, and
-// returns a structured state instead of null, so the panel can always say why
-// a page was not shared.
+// What Lexi chat is told about the open tab. One capture per send:
+// reads the tab through the content script (extract-text.js extractFull), reads
+// PDFs with the vendored pdf.js, and returns a structured state instead of null, so Lexi is told why a page was
+// not shared. The panel itself shows nothing about it.
 //
 // ES module, side panel context only.
 //
 // ---------------------------------------------------------------------------
-// The capture state (PageCapture), for the panel UI / a context chip:
+// The capture state (PageCapture):
 //
 //   {
 //     ok: boolean,              // page text was read and will be sent
@@ -45,9 +44,6 @@
 //                               // what goes to Lexi (MAX_SELECTION_IN_MESSAGE)
 //     pdf: null | { pages, pagesRead, pagesShared: number[] },
 //     site: null | 'sso' | 'indiacode',  // site adapter that read the page
-//     access: null | { canRequest, scope: 'site' | 'all_sites', origins,
-//                      label },  // what requestSiteAccess() would ask for
-//     excluded: boolean,        // "Don't send this page" is on: nothing read
 //     favIconUrl: string,
 //     error: string | null,
 //     capturedAt: number,
@@ -55,33 +51,13 @@
 //
 // API:
 //   capturePage(tab, { extract })      -> Promise<PageCapture>
-//   getLastCapture()                   -> PageCapture | null
-//   onCaptureChange(fn)                -> unsubscribe()
-//   requestSiteAccess(capture)         -> Promise<boolean>   (call it straight
-//                                         from a click handler: Chrome needs
-//                                         the user gesture; no await before)
 //   pageContextFor(capture)            -> /llm/chat metadata.page_context
+//   withPageNote(context, note)        -> that payload with a note for Lexi
 //   withSelection(message, capture)    -> the user message with the selection
-//   captureNote(capture)               -> { text, kind, canRequestAccess } | null
 //   windowText(text, opts)             -> pure text-window helper (tests)
-//   chipContext(capture, { shot })     -> the design spec's A6 render ctx:
-//                                         { state, title, host, favIconUrl,
-//                                           selectionWords, readPct, pages,
-//                                           canRequestAccess, accessScope,
-//                                           textChars }
-//   setPageExcluded(tab, bool)         -> "Don't send this page": holds for
-//   isPageExcluded(tab)                   this tab + URL (hash ignored) until
-//   clearExclusionOnNavigation(tabId)     it navigates or the panel follows
-//                                         another tab; nothing of it is sent
-//   updateSelection(tabId, text)       -> live selection from the content
-//                                         script (republished, cause
-//                                         'selection')
-//
-// onCaptureChange listeners get (capture, cause), cause one of 'probe' |
-// 'send' | 'selection' | 'exclude'. A capture made for a send is the record
-// of what that message carried (design spec A3).
 // ---------------------------------------------------------------------------
 
+import { isBlankUrl } from '../agent/tab-reuse.js';
 import { sanitize } from '../prompts/system-prompts.js';
 import { extractPdfText } from './pdf-text.js';
 
@@ -97,30 +73,6 @@ export const MAX_SELECTION_IN_MESSAGE = 8000;
 
 const RESTRICTED_SCHEMES = /^(chrome|chrome-extension|chrome-untrusted|devtools|edge|brave|opera|vivaldi|about|view-source|data|blob|javascript|chrome-search):/i;
 const WEB_STORE_RE = /^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)(\/|$)/i;
-
-let lastCapture = null;
-const listeners = new Set();
-
-export function getLastCapture() {
-  return lastCapture;
-}
-
-export function onCaptureChange(fn) {
-  listeners.add(fn);
-  return () => listeners.delete(fn);
-}
-
-function publish(capture, cause = 'probe') {
-  lastCapture = capture;
-  for (const fn of listeners) {
-    try {
-      fn(capture, cause);
-    } catch {
-      /* a broken listener never breaks a send */
-    }
-  }
-  return capture;
-}
 
 /** A selection as the panel reports it: its real word count (the content
  * script counts before capping) and the part that goes into the message. */
@@ -159,28 +111,6 @@ function fmt(n) {
   return Number(n || 0).toLocaleString('en-US');
 }
 
-/** Whether this build may ask Chrome for host access at runtime (the lite
- * build declares no optional host permissions). */
-function optionalHostAccessDeclared() {
-  try {
-    const m = chrome.runtime.getManifest();
-    return (m.optional_host_permissions || []).length > 0;
-  } catch {
-    return false;
-  }
-}
-
-function accessFor(url) {
-  const canRequest = optionalHostAccessDeclared();
-  const origin = originOf(url);
-  if (origin) {
-    return { canRequest, scope: 'site', origins: [`${origin}/*`], label: hostOf(url) };
-  }
-  // Without host access (and without the optional "tabs" permission) Chrome
-  // hides the tab's URL, so only "all sites" can be asked for.
-  return { canRequest, scope: 'all_sites', origins: ['<all_urls>'], label: 'all sites' };
-}
-
 function baseState(tab) {
   const url = (tab && tab.url) || '';
   return {
@@ -202,62 +132,14 @@ function baseState(tab) {
     selection: null,
     pdf: null,
     site: null,
-    access: null,
-    excluded: false,
     favIconUrl: (tab && tab.favIconUrl) || '',
     error: null,
     capturedAt: Date.now(),
   };
 }
 
-// ---------------------------------------------------------------------------
-// "Don't send this page"
-// ---------------------------------------------------------------------------
-
-let exclusion = null; // {tabId, url}
-
 function pageKey(url) {
   return String(url || '').split('#')[0];
-}
-
-/** Turns "Don't send this page" on or off for the tab's current page. */
-export function setPageExcluded(tab, excluded) {
-  if (!tab) return;
-  exclusion = excluded ? { tabId: tab.id, url: pageKey(tab.url) } : null;
-  const c = lastCapture && lastCapture.tabId === tab.id ? { ...lastCapture } : baseState(tab);
-  c.excluded = !!excluded;
-  publish(c, 'exclude');
-}
-
-/** Whether the tab's current page is held back. A different tab or URL ends
- * the hold. */
-export function isPageExcluded(tab) {
-  if (!exclusion || !tab) return false;
-  if (tab.id !== exclusion.tabId) {
-    exclusion = null;
-    return false;
-  }
-  // Without host access Chrome hides the URL; then only a navigation event
-  // (clearExclusionOnNavigation) ends the hold.
-  if (tab.url && exclusion.url && pageKey(tab.url) !== exclusion.url) {
-    exclusion = null;
-    return false;
-  }
-  return true;
-}
-
-/** Call on a navigation of the tab (tabs.onUpdated status 'loading' or a URL
- * change) or when the panel follows another tab. */
-export function clearExclusionOnNavigation(tabId) {
-  if (exclusion && (tabId === undefined || tabId === exclusion.tabId)) exclusion = null;
-}
-
-/** The tab's selection changed (content-script event): update the state the
- * context line reads without a full capture. */
-export function updateSelection(tabId, text, totalWords) {
-  if (!lastCapture || lastCapture.tabId !== tabId || lastCapture.excluded) return;
-  const c = { ...lastCapture, selection: makeSelection(text, totalWords) };
-  publish(c, 'selection');
 }
 
 // A tab that is mid-navigation answers with a torn-down frame or an empty
@@ -503,35 +385,21 @@ function budgetFor(text) {
  *   Chrome's error when the tab can't be scripted.
  * @returns {Promise<PageCapture>}
  */
-export async function capturePage(tab, { extract, cause = 'probe', query = '' } = {}) {
-  let r = await captureInner(tab, extract, query);
-  // "Don't send this page" pressed while this read was running: the hold
-  // wins, so nothing of the page is published or sent.
-  if (!r.excluded && isPageExcluded(tab)) r = { ...baseState(tab), excluded: true };
-  return publish(r, cause);
-}
-
-async function captureInner(tab, extract, query) {
+export async function capturePage(tab, { extract, query = '' } = {}) {
   const state = baseState(tab);
-  const publish = (x) => x; // the outer capturePage publishes once
   if (!tab || tab.id === undefined || tab.id === null) {
     state.reason = 'error';
     state.error = 'No tab';
-    return publish(state);
-  }
-  if (isPageExcluded(tab)) {
-    // Nothing is read: not the text, the selection, or anything else.
-    state.excluded = true;
-    return publish(state);
+    return state;
   }
   if (state.url && (RESTRICTED_SCHEMES.test(state.url) || WEB_STORE_RE.test(state.url))) {
     state.reason = 'restricted';
-    return publish(state);
+    return state;
   }
   if (/^file:/i.test(state.url) && !(await fileAccessAllowed())) {
     state.reason = 'file_access';
     state.kind = /\.pdf(?:[?#]|$)/i.test(state.url) ? 'pdf' : null;
-    return publish(state);
+    return state;
   }
 
   let raw;
@@ -541,8 +409,7 @@ async function captureInner(tab, extract, query) {
   } catch (err) {
     state.error = (err && err.message) || String(err);
     state.reason = classifyError(state.error, state.url);
-    if (state.reason === 'no_access') state.access = accessFor(state.url);
-    return publish(state);
+    return state;
   }
   raw = raw || {};
   state.url = raw.url || state.url;
@@ -553,7 +420,7 @@ async function captureInner(tab, extract, query) {
   if (raw.error && !raw.text && !raw.pdf && !raw.pdfError) {
     state.reason = 'error';
     state.error = raw.error;
-    return publish(state);
+    return state;
   }
 
   if (raw.selection) {
@@ -561,7 +428,7 @@ async function captureInner(tab, extract, query) {
   }
 
   if (String(raw.contentType || '').toLowerCase() === 'application/pdf' || raw.pdf || raw.pdfError) {
-    return publish(await capturePdf(state, raw, cachedPdf));
+    return await capturePdf(state, raw, cachedPdf);
   }
 
   state.kind = 'html';
@@ -591,7 +458,7 @@ async function captureInner(tab, extract, query) {
   state.ok = state.chars > 0;
   if (!state.ok) state.reason = 'little_text';
   else if (state.totalChars < LITTLE_TEXT_CHARS) state.reason = 'little_text';
-  return publish(state);
+  return state;
 }
 
 function applyWindow(state, win, totalChars) {
@@ -648,18 +515,6 @@ async function capturePdf(state, raw, cached) {
   return state;
 }
 
-/**
- * Asks Chrome for read access to the capture's site (or all sites, when the
- * URL is hidden). Must be called synchronously from a user gesture (a click
- * in the panel): no await before it.
- * @returns {Promise<boolean>} granted
- */
-export function requestSiteAccess(capture) {
-  const access = (capture && capture.access) || accessFor(capture && capture.url);
-  if (!access.canRequest) return Promise.resolve(false);
-  return chrome.permissions.request({ origins: access.origins }).catch(() => false);
-}
-
 // ---------------------------------------------------------------------------
 // What is sent
 // ---------------------------------------------------------------------------
@@ -688,15 +543,18 @@ function modelNote(c) {
   const where = c.kind === 'pdf' ? 'this PDF' : 'this page';
   const noUpload = 'The Lexi side panel has no file upload; for a scan or image the user can use the panel’s “Screenshot & ask” action.';
   if (!c.ok) {
+    if (isBlankUrl(c.url)) {
+      return '[Lexi for Chrome: the user’s open tab is an empty new tab. There is no page to read, so do not mention it. A site they ask you to open opens in this tab.]';
+    }
     const why = {
-      no_access: 'the extension does not have access to this site yet (the user can allow it from the panel or click the Lexi toolbar icon on the tab)',
+      no_access: 'the extension does not have access to this site yet (the user can click the Lexi toolbar icon on the tab, or allow it under Site access in Lexi’s details in chrome://extensions)',
       file_access: 'it is a local file and “Allow access to file URLs” is off for Lexi in chrome://extensions',
       restricted: 'Chrome does not let extensions read this kind of page',
       pdf: `the PDF could not be read${c.error ? ` (${c.error})` : ''}`,
       little_text: 'no text could be extracted (it may be a scan or an image)',
       error: `reading it failed${c.error ? ` (${c.error})` : ''}`,
     }[c.reason] || 'it could not be read';
-    return `[Lexi for Chrome: the text of the user’s open tab was NOT shared, because ${why}. Nothing here is page text. Do not guess its contents; tell the user briefly why. ${noUpload}]`;
+    return `[Lexi for Chrome: the text of the user’s open tab was NOT shared, because ${why}. Nothing here is page text. Do not guess its contents. Say briefly why only if their message asks about this page; otherwise do what they asked and do not mention it. ${noUpload}]`;
   }
   const bits = [];
   if (c.kind === 'pdf' && c.pdf) {
@@ -709,7 +567,7 @@ function modelNote(c) {
   if (c.site === 'sso') bits.push('full text of the legislation read from Singapore Statutes Online');
   if (c.site === 'indiacode') bits.push('section text read from India Code');
   if (c.reason === 'little_text') {
-    bits.push(`only ${fmt(c.totalChars)} characters of text could be read from ${where}; it may be mostly a scan, images or content that loads later. ${noUpload}`);
+    bits.push(`only ${fmt(c.totalChars)} characters of text could be read from ${where}; it may be mostly a scan, images or content that loads later. Do not mention this unless it stops you answering. ${noUpload}`);
   }
   return bits.length ? `[Lexi for Chrome: ${bits.join('. ')}.]\n\n` : '';
 }
@@ -720,7 +578,7 @@ function modelNote(c) {
  * them); a tab that was not read still goes, flagged, with a note as its text.
  */
 export function pageContextFor(c) {
-  if (!c || c.tabId === null || c.tabId === undefined || c.excluded) return null;
+  if (!c || c.tabId === null || c.tabId === undefined) return null;
   const ctx = {
     url: c.url || '',
     title: c.title || '',
@@ -740,10 +598,18 @@ export function pageContextFor(c) {
   return ctx;
 }
 
+/** `ctx` (pageContextFor's payload, or null) with a note for Lexi in front of
+ * its text. */
+export function withPageNote(ctx, note) {
+  if (!note) return ctx;
+  if (!ctx) return { url: '', title: '', text: note, readable: false };
+  return { ...ctx, text: ctx.text ? `${note}\n\n${ctx.text}` : note };
+}
+
 /** The user's message with their page selection in front, unless the message
  * already carries it (the selection-aware quick actions quote it). */
 export function withSelection(message, c) {
-  const sel = c && !c.excluded && c.selection && c.selection.text;
+  const sel = c && c.selection && c.selection.text;
   if (!sel) return message;
   const probe = sel.slice(0, 80);
   if (String(message || '').includes(probe)) return message;
@@ -753,94 +619,4 @@ export function withSelection(message, c) {
     ? `${fmt(n)} words; only the first ${fmt(c.selection.sentWords)} are included here`
     : `${n} word${n === 1 ? '' : 's'}`;
   return `The user has selected this text on the page (${count}):\n"""\n${quoted}\n"""\n\n${message}`;
-}
-
-/** A short plain-text note for the panel, or null when there is nothing to
- * say. `kind` is the reason (or 'truncated'); callers may show it once. */
-export function captureNote(c) {
-  if (!c || c.excluded) return null;
-  const host = c.host || 'this site';
-  if (!c.ok) {
-    const canRequestAccess = !!(c.access && c.access.canRequest && c.access.scope === 'site');
-    const text = {
-      no_access: canRequestAccess
-        ? `Lexi can’t read this tab yet, so your question went without the page. Allow Lexi on ${host}, or click the Lexi icon in the toolbar while on the tab.`
-        : 'Lexi can’t read this tab yet, so your question went without the page. Click the Lexi icon in the toolbar while on the tab, then ask again.',
-      file_access: 'Lexi can’t read local files until “Allow access to file URLs” is on for Lexi in chrome://extensions. Your question went without the file.',
-      restricted: 'Chrome doesn’t let extensions read this page, so your question went without it.',
-      pdf: `Lexi couldn’t read this PDF${c.error ? ` (${c.error})` : ''}. Try Screenshot & ask for the page you can see.`,
-      little_text: 'Lexi found no text on this page (it may be a scan or an image). Try Screenshot & ask.',
-      error: `Lexi couldn’t read this page${c.error ? ` (${c.error})` : ''}, so your question went without it.`,
-    }[c.reason];
-    return text ? { text, kind: c.reason, canRequestAccess } : null;
-  }
-  if (c.reason === 'little_text') {
-    return {
-      text: `Lexi could read only ${fmt(c.totalChars)} characters on this ${c.kind === 'pdf' ? 'PDF' : 'page'}. If what you mean is a scan, an image or still loading, try Screenshot & ask.`,
-      kind: 'little_text',
-      canRequestAccess: false,
-    };
-  }
-  if (c.truncated) {
-    const around = { selection: ' around your selection', reference: ' around the part your question names', scroll: ' around where you are scrolled' }[c.focus] || '';
-    const what = c.kind === 'pdf' && c.pdf ? `pages ${pagesLabel(c.pdf.pagesShared)} of ${c.pdf.pages}` : `about ${c.percentRead}%`;
-    return {
-      text: `Long ${c.kind === 'pdf' ? 'PDF' : 'page'}: Lexi read ${what}${around}. Select the part you mean to focus it.`,
-      kind: 'truncated',
-      canRequestAccess: false,
-    };
-  }
-  return null;
-}
-
-// ---------------------------------------------------------------------------
-// Context line render contract (design spec A6)
-// ---------------------------------------------------------------------------
-
-/** Text under which a page shows Screenshot & ask inline (spec A2 `thin`). */
-export const THIN_ACTION_CHARS = 200;
-
-/**
- * Maps a capture to the context line's ctx. Precedence (spec A2): off > shot
- * > unavailable > blocked > selection > pdf / pdf-unreadable > thin >
- * partial > page.
- * @param {PageCapture|null} c
- * @param {{shot?: boolean}} [opts] - Screenshot & ask is armed
- */
-export function chipContext(c, { shot = false } = {}) {
-  const ctx = {
-    state: 'checking',
-    title: (c && c.title) || '',
-    host: (c && c.host) || '',
-    favIconUrl: (c && c.favIconUrl) || '',
-    selectionWords: (c && c.selection && c.selection.words) || 0,
-    selectionSentWords: (c && c.selection && c.selection.sentWords) || 0,
-    selectionTrimmed: !!(c && c.selection && c.selection.trimmed),
-    readPct: c ? (c.truncated ? c.percentRead : 100) : 0,
-    pages: (c && c.pdf && c.pdf.pages) || null,
-    canRequestAccess: false,
-    accessScope: (c && c.access && c.access.scope) || null,
-    textChars: (c && c.totalChars) || 0,
-    reason: (c && c.reason) || null,
-  };
-  if (!c) return ctx;
-  if (c.excluded) return { ...ctx, state: 'off' };
-  if (shot) return { ...ctx, state: 'shot' };
-  if (c.reason === 'restricted' || c.reason === 'file_access' || c.reason === 'error') {
-    return { ...ctx, state: 'unavailable' };
-  }
-  if (c.reason === 'no_access') {
-    // canRequestAccess: Chrome can be asked from a click. With the URL hidden
-    // (no access yet, no "tabs" permission) the only grant possible is
-    // accessScope 'all_sites'; the line may prefer "click the Lexi icon".
-    return { ...ctx, state: 'blocked', canRequestAccess: !!(c.access && c.access.canRequest) };
-  }
-  if (c.kind === 'pdf' && (!c.ok || c.reason === 'pdf' || c.totalChars < THIN_ACTION_CHARS)) {
-    return { ...ctx, state: 'pdf-unreadable' };
-  }
-  if (c.ok && ctx.selectionWords > 0) return { ...ctx, state: 'selection' };
-  if (c.kind === 'pdf') return { ...ctx, state: 'pdf' };
-  if (c.reason === 'little_text' || !c.ok) return { ...ctx, state: 'thin' };
-  if (c.truncated) return { ...ctx, state: 'partial' };
-  return { ...ctx, state: 'page' };
 }

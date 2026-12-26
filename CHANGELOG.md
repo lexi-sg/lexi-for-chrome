@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.0
+
+- Every permission Lexi needs, access to all sites and `tabs` included, is granted at install. The "Turn on" offers in the side panel and the "Let Lexi chat use this browser" switch in Settings are gone: signed in, Lexi chat can always use this browser. It still asks once per site, unless Auto is on.
+- A task started on an empty new tab runs in that tab. Lexi uses the tab you are on, when it is empty, before a tab it opened earlier.
+- The side panel shows nothing about the page any more. Gone: the line above the message box ("Reading …", "Little text on this page", "Can't read this page", "Partial: read n%") with its popover and "Don't send this page", the "With this page" / "Page not shared" line under a sent message, the "Lexi couldn't read this tab" card, "This answer can't use your browser", the hint beside the approval mode, and the connection status line in Settings. Lexi mentions a page it can't read only when the question is about that page.
+- Screenshot & ask is cancelled with Escape or by clicking it again. On a tab Chrome won't let Lexi capture, the question goes without the screenshot.
+
 ## 1.4.3
 
 - When Chrome has downloaded a new version of Lexi, the toolbar icon shows a dot and the side panel shows "Update ready" with a Restart Lexi button. Lexi does not restart while it is working, and the text in your message box is still there when you open the panel again. Left alone, the update installs once no Lexi page is open and no browser session is held.

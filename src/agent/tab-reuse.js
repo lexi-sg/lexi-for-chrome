@@ -19,7 +19,14 @@ const BLANK_URLS = new Set([
   'chrome://new-tab-page/',
   'chrome://new-tab-page-third-party/',
   'edge://newtab/',
+  'brave://newtab/',
 ]);
+
+/** Whether `url` is the browser's own empty page (a new tab, about:blank). */
+export function isBlankUrl(url) {
+  const raw = String(url || '').trim().replace(/[?#].*$/, '');
+  return raw === 'about:blank' || BLANK_URLS.has(raw.replace(/\/?$/, '/'));
+}
 
 // Lexi's own web app pages that only exist for the extension: the sign-in
 // handoff ("Connected! You can close this tab") and its siblings.

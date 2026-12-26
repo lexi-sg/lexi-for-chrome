@@ -206,21 +206,14 @@ async function startSiteServers() {
 
 // Test-only copy: identical product code, the baked api_base and runtime
 // config URL pointed at the mock (as in account-mode.spec.js), host access
-// granted up front. `tabsPermission` also grants the optional "tabs"
-// permission, without which Chrome hides the url of about:blank and new tab
-// pages from the extension.
-function buildExtensionCopy(mockOrigin, { tabsPermission = false } = {}) {
+// as the product declares it.
+function buildExtensionCopy(mockOrigin) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexi-panel-links-ext-'));
   for (const entry of ['manifest.json', 'icons', 'src']) {
     fs.cpSync(path.join(REPO_ROOT, entry), path.join(dir, entry), { recursive: true });
   }
   const manifestPath = path.join(dir, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  manifest.host_permissions = [...(manifest.host_permissions || []), '<all_urls>', `${mockOrigin}/*`];
-  if (tabsPermission) {
-    manifest.permissions = [...(manifest.permissions || []), 'tabs'];
-    manifest.optional_permissions = (manifest.optional_permissions || []).filter((p) => p !== 'tabs');
-  }
   const csp = manifest.content_security_policy || {};
   if (csp.extension_pages && !csp.extension_pages.includes(mockOrigin)) {
     csp.extension_pages = `${csp.extension_pages} ${mockOrigin}`;
@@ -243,7 +236,7 @@ function buildExtensionCopy(mockOrigin, { tabsPermission = false } = {}) {
  * panel opened as a tab pinned to it (?testTabId), then sends one question
  * whose answer is LINK_ANSWER. Returns helpers for the tests.
  */
-async function launchSuite({ tabsPermission = false } = {}) {
+async function launchSuite() {
   const env = {};
   const servers = await startSiteServers();
   env.servers = [servers.tls, servers.plain];
@@ -257,7 +250,7 @@ async function launchSuite({ tabsPermission = false } = {}) {
   await new Promise((r) => mock.server.listen(0, '127.0.0.1', r));
   const mockOrigin = `http://127.0.0.1:${mock.server.address().port}`;
 
-  env.extDir = buildExtensionCopy(mockOrigin, { tabsPermission });
+  env.extDir = buildExtensionCopy(mockOrigin);
   env.userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexi-panel-links-'));
   const rules = [
     ...HTTPS_HOSTS.map((h) => `MAP ${h} 127.0.0.1:${tlsPort}`),
@@ -393,7 +386,7 @@ async function expectOpensNewTab(env, click, url, { active }) {
 
 const MOD = process.platform === 'darwin' ? 'Meta' : 'Control';
 
-test.describe('side panel answer links (store permissions: host access, no "tabs")', () => {
+test.describe('side panel answer links', () => {
   /** @type {Awaited<ReturnType<typeof launchSuite>>} */
   let env;
   test.beforeAll(async () => {
@@ -417,22 +410,9 @@ test.describe('side panel answer links (store permissions: host access, no "tabs
     await expect(jsItem.locator('a')).toHaveCount(0);
   });
 
-  test('current tab on the options page, url hidden (no "tabs" permission): counts as in use, new tab', async () => {
-    await env.resetTabs(`chrome-extension://${env.extensionId}/src/options/options.html`);
-    expect((await env.tabs()).find((t) => t.id === env.currentTabId).url).toBeUndefined();
-    await expectOpensNewTab(env, () => env.answerLink(BHC_LABEL).click(), BHC_URL, { active: true });
-  });
-
   test('current tab on a Lexi connect page: the link opens in it, no new tab', async () => {
     await env.resetTabs(CONNECT_PAGE);
     await expectOpensInCurrentTab(env, () => env.answerLink(APOS_LABEL).click(), APOS_URL);
-  });
-
-  test('current tab on about:blank with its url hidden (no "tabs" permission): counts as in use, new tab', async () => {
-    await env.resetTabs('about:blank');
-    // What the panel sees: no url.
-    expect((await env.tabs()).find((t) => t.id === env.currentTabId).url).toBeUndefined();
-    await expectOpensNewTab(env, () => env.answerLink('Plain http list').click(), PLAIN_URL, { active: true });
   });
 
   test('current tab on a real site: a new active tab right next to it', async () => {
@@ -620,11 +600,11 @@ test.describe('side panel answer links (store permissions: host access, no "tabs
 
 });
 
-test.describe('side panel answer links (with the optional "tabs" permission)', () => {
+test.describe('side panel answer links from a tab that is not in use', () => {
   /** @type {Awaited<ReturnType<typeof launchSuite>>} */
   let env;
   test.beforeAll(async () => {
-    env = await launchSuite({ tabsPermission: true });
+    env = await launchSuite();
   });
   test.afterAll(async () => {
     if (env) await env.close();

@@ -844,8 +844,6 @@ chrome.runtime.onConnect.addListener((port) => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!sender || sender.id !== chrome.runtime.id) return false;
-  // A tab's selection change is for the side panel (page-capture.js), not us.
-  if (message && message.type === 'LEXI_CS_SELECTION') return false;
   if (message && message.type === MSG.BRIDGE_ASK_ANSWER) {
     // Needs the sender (only the ask page in its own window may answer).
     sendResponse({ ok: answerAsk(message.id, message.answer, sender) });
@@ -963,14 +961,13 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   updates.installIfIdle().catch(() => {});
 });
 
-// The bridge follows sign-in, its switch, the user's sites, the host access
+// The bridge follows sign-in, the user's sites, the host access
 // it needs and the backend channel.
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   if (
     changes[STORAGE_KEYS.EXTENSION_TOKEN] ||
     changes[STORAGE_KEYS.AUTH_MODE] ||
-    changes[STORAGE_KEYS.BRIDGE_ENABLED] ||
     changes[STORAGE_KEYS.BRIDGE_SITES] ||
     changes[LEXI_CHANNEL_CONFIG]
   ) {

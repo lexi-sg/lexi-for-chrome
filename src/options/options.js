@@ -16,7 +16,6 @@ import {
   AGENT_MODE_AVAILABLE,
   LEXI_CHANNEL_CONFIG,
   BRIDGE_SITE_PRESETS,
-  BRIDGE_HOST_ACCESS,
   BRIDGE_MODES,
 } from '../config.js';
 import { getActiveConfig } from '../background/channel-config.js';
@@ -44,12 +43,8 @@ const nanoToggle = $('nano-tier-toggle');
 const nanoNote = $('nano-tier-note');
 const nanoDownloadBtn = $('nano-download-btn');
 const siteGrantsList = $('site-grants-list');
-const bridgeEnabledToggle = $('bridge-enabled');
 const bridgeModeRadios = Array.from(document.querySelectorAll('input[name="bridge-mode"]'));
 const bridgeSitesList = $('bridge-sites-list');
-const bridgeStatus = $('bridge-status');
-
-const BRIDGE_STATUS_POLL_MS = 4000;
 
 // ---------------------------------------------------------------------------
 // Boot
@@ -63,27 +58,18 @@ async function init() {
   await refreshAccount();
   await refreshNanoRow();
   if (AGENT_MODE_AVAILABLE) {
-    bridgeEnabledToggle.addEventListener('change', onBridgeEnabledToggle);
     for (const radio of bridgeModeRadios) {
       radio.addEventListener('change', () => chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_MODE]: radio.value }));
     }
     // "Always allow" when Lexi asks adds a site, and the side panel can change
-    // the mode or turn browser use on, while this page is open.
+    // the mode, while this page is open.
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
       if (changes[STORAGE_KEYS.BRIDGE_SITES]) renderBridgeSites();
       if (changes[STORAGE_KEYS.BRIDGE_MODE]) renderBridgeMode();
-      if (changes[STORAGE_KEYS.BRIDGE_ENABLED]) renderBridgeSwitch();
     });
-    // The switch also needs Chrome's host access, which the panel can grant.
-    if (chrome.permissions) {
-      for (const event of [chrome.permissions.onAdded, chrome.permissions.onRemoved]) {
-        if (event) event.addListener(() => renderBridgeSwitch());
-      }
-    }
     await renderBridgeMode();
     await renderBridgeSites();
-    setInterval(refreshBridgeStatus, BRIDGE_STATUS_POLL_MS);
   }
 }
 
@@ -95,6 +81,7 @@ function applyBuildFlags() {
   if (AGENT_MODE_AVAILABLE) return;
   hideSectionWithDivider(document.getElementById('site-grants-group'));
   hideSectionWithDivider(document.getElementById('bridge-group'));
+  document.getElementById('bridge-disclosure').hidden = true;
 }
 
 function hideSectionWithDivider(node, hidden = true) {
@@ -125,7 +112,6 @@ function wireEvents() {
         changes[STORAGE_KEYS.ACCOUNT_INFO]
       ) {
         refreshAccount();
-        if (AGENT_MODE_AVAILABLE) refreshBridgeStatus();
       }
       if (changes[LEXI_CHANNEL_CONFIG]) {
         refreshManageAccountLink();
@@ -358,9 +344,9 @@ function toOriginPattern(origin) {
 }
 
 // ---------------------------------------------------------------------------
-// Lexi chat in this browser (the browser bridge). The switch asks Chrome for
-// host access to every site (BRIDGE_HOST_ACCESS) and sets BRIDGE_ENABLED; the
-// service worker connects to Lexi while the user is signed in and it is on.
+// Lexi chat in this browser (the browser bridge). The service worker
+// connects to Lexi while the user is signed in and Chrome grants host access to
+// every site (given at install).
 // BRIDGE_SITES are the sites chat may use without asking: the presets the
 // user ticks here and the sites they "Always allow" when Lexi asks.
 // BRIDGE_MODE is whether it asks at all.
@@ -372,12 +358,6 @@ async function readBridgeSites() {
 
 async function writeBridgeSites(sites) {
   await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_SITES]: [...new Set(sites)] });
-}
-
-async function isBridgeOn() {
-  const stored = await chrome.storage.local.get(STORAGE_KEYS.BRIDGE_ENABLED);
-  if (!stored[STORAGE_KEYS.BRIDGE_ENABLED]) return false;
-  return chrome.permissions.contains(BRIDGE_HOST_ACCESS).catch(() => false);
 }
 
 async function renderBridgeMode() {
@@ -406,7 +386,6 @@ function siteRow(id, name, detail, control) {
 }
 
 async function renderBridgeSites() {
-  bridgeEnabledToggle.checked = await isBridgeOn();
   const sites = await readBridgeSites();
   bridgeSitesList.innerHTML = '';
   for (const preset of BRIDGE_SITE_PRESETS) {
@@ -431,34 +410,6 @@ async function renderBridgeSites() {
     });
     bridgeSitesList.appendChild(siteRow(null, host, '', remove));
   }
-  await refreshBridgeStatus();
-}
-
-/** The switch shows what is stored now (another page may have changed it),
- * unless the user is in the middle of flipping it here. */
-async function renderBridgeSwitch() {
-  if (!bridgeEnabledToggle.disabled) bridgeEnabledToggle.checked = await isBridgeOn();
-  await refreshBridgeStatus();
-}
-
-async function onBridgeEnabledToggle() {
-  bridgeEnabledToggle.disabled = true;
-  try {
-    if (bridgeEnabledToggle.checked) {
-      // Ask first, while the click's user gesture is still live.
-      const granted = await chrome.permissions.request(BRIDGE_HOST_ACCESS).catch(() => false);
-      if (!granted) {
-        bridgeEnabledToggle.checked = false;
-        return;
-      }
-    }
-    // Switching off keeps the host access: the bridge stays off while the
-    // switch is.
-    await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_ENABLED]: bridgeEnabledToggle.checked });
-  } finally {
-    bridgeEnabledToggle.disabled = false;
-    await refreshBridgeStatus();
-  }
 }
 
 async function onBridgePresetToggle(preset, toggle) {
@@ -473,26 +424,6 @@ async function onBridgePresetToggle(preset, toggle) {
   }
 }
 
-async function refreshBridgeStatus() {
-  if (!bridgeStatus) return;
-  const stored = await chrome.storage.local.get(STORAGE_KEYS.EXTENSION_TOKEN);
-  let status = null;
-  try {
-    status = await chrome.runtime.sendMessage({ type: MSG.GET_BRIDGE_STATUS });
-  } catch {
-    status = null;
-  }
-  if (!stored[STORAGE_KEYS.EXTENSION_TOKEN]) {
-    bridgeStatus.textContent = 'Sign in to let Lexi chat use this browser.';
-  } else if (!(await isBridgeOn())) {
-    bridgeStatus.textContent = 'Off.';
-  } else if (status && status.connected) {
-    bridgeStatus.textContent = 'Connected. Lexi chat can use this browser.';
-  } else {
-    const why = status && status.error ? ` ${status.error}` : '';
-    bridgeStatus.textContent = `Connecting to Lexi…${why}`;
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Broadcast: any open side panel refreshes its settings after a write here.

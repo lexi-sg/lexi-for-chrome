@@ -294,7 +294,7 @@ async function clearMessages(panel) {
 
 // sidepanel.css now carries a blanket `[hidden] { display: none !important; }`
 // guard (see its "[hidden] GUARD" section) so plain `.hidden = true` reliably
-// hides #key-banner/#secondary-actions-menu/#browser-enable-row/#signin-screen
+// hides #key-banner/#secondary-actions-menu/#signin-screen
 // regardless of any other `display` rule on those ids — the older ID-selector
 // bug this function used to work around upstream is fixed. This still forces
 // those chrome-only elements closed so demo screenshots stay clean and deterministic
@@ -309,7 +309,6 @@ async function tidyPanelChrome(panel) {
       };
       forceHide('key-banner');
       forceHide('secondary-actions-menu');
-      forceHide('browser-enable-row');
       forceHide('signin-screen');
 
       const moreBtn = document.getElementById('quick-actions-more');

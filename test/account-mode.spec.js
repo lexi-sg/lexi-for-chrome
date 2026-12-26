@@ -457,9 +457,8 @@ function startMockBackend() {
 // ---------------------------------------------------------------------------
 // Test-only extension copy: identical product code, config.js's staging
 // apiBase rewritten to the mock server's loopback origin (mirrors
-// buildTestExtensionCopy()'s manifest-only patch in e2e.spec.js), plus the
-// same `<all_urls>` host_permissions promotion so content-script injection
-// works against the loopback fixtures page.
+// buildTestExtensionCopy()'s manifest-only patch in e2e.spec.js), with the
+// product's own permissions (`strict` drops site access).
 // ---------------------------------------------------------------------------
 function buildAccountModeExtensionCopy(mockOrigin, { strict = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexi-account-mode-ext-'));
@@ -469,13 +468,12 @@ function buildAccountModeExtensionCopy(mockOrigin, { strict = false } = {}) {
 
   const manifestPath = path.join(dir, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  // strict: the store's permission model (no host access to pages until the
-  // user grants it); only the mock backend is reachable.
-  manifest.host_permissions = [
-    ...(manifest.host_permissions || []),
-    ...(strict ? [] : ['<all_urls>']),
-    `${mockOrigin}/*`,
-  ];
+  // strict: as when the user withholds site access in chrome://extensions;
+  // only the mock backend is reachable.
+  if (strict) {
+    manifest.host_permissions = manifest.host_permissions.filter((h) => h !== '<all_urls>').concat(`${mockOrigin}/*`);
+    manifest.permissions = manifest.permissions.filter((p) => p !== 'tabs');
+  }
   const csp = manifest.content_security_policy || {};
   if (csp.extension_pages && !csp.extension_pages.includes(mockOrigin)) {
     csp.extension_pages = `${csp.extension_pages} ${mockOrigin}`;
@@ -944,10 +942,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     const plan = await box('#account-tier-text');
     const planLabel = await box('#account-signed-in .field-row .muted >> nth=0');
     expect(Math.abs(plan.y - planLabel.y)).toBeLessThan(4);
-    const toggle = await box('#bridge-enabled');
-    const toggleLabel = await box('label[for="bridge-enabled"]');
-    expect(toggle.x).toBeGreaterThan(toggleLabel.x + toggleLabel.width);
-    expect(Math.abs(toggle.y - toggleLabel.y)).toBeLessThan(12);
+    await expect(settings.locator('#bridge-enabled')).toHaveCount(0);
     await settings.setViewportSize({ width: 320, height: 800 });
     await settings.locator('#nano-download-btn').evaluate((n) => { n.hidden = false; });
     const nanoLabel = await box('label[for="nano-tier-toggle"]');
@@ -1108,32 +1103,6 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     expect(looks[0].headers.authorization).toBe(`Bearer ${FAKE_TOKEN}`);
   });
 
-  test('the browser offer is one line in the empty state, and stays in +more and /browser after the first message', async () => {
-    await panel.locator('#new-chat-btn').click();
-    await expect(panel.locator('#messages .lexi-msg')).toHaveCount(0);
-    const row = panel.locator('#browser-enable-row');
-    await expect(row).toBeVisible();
-    await expect(row).toHaveText('Lexi can also open tabs, search and click for you. Turn on');
-    await expect(panel.locator('#browser-enable-later')).toHaveCount(0);
-    await expect(panel.locator('#cost-hint')).toHaveCount(0);
-    const height = await row.evaluate((n) => n.getBoundingClientRect().height);
-    expect(height).toBeLessThan(40);
-
-    await panel.locator('#quick-actions-more').click();
-    const offer = panel.locator('#secondary-actions-menu .lexi-menu-sep button');
-    await expect(offer).toHaveText('Let Lexi use this browser');
-    await panel.locator('#quick-actions-more').click();
-
-    await panel.locator('#prompt-input').fill('/brow');
-    await expect(panel.locator('#slash-menu .lexi-slash-item')).toHaveText(['/browserLet Lexi open tabs and click for you']);
-    await panel.locator('#prompt-input').fill('');
-
-    await panel.locator('#prompt-input').fill('Hello.');
-    await panel.locator('#send-btn').click();
-    await expect(panel.locator('#send-btn')).toBeEnabled({ timeout: 15_000 });
-    await expect(row).toBeHidden();
-  });
-
   test('new chat mid-answer stops the answer first', async () => {
     await panel.locator('#prompt-input').fill('SLOW_REPLY: long one.');
     await panel.locator('#send-btn').click();
@@ -1163,8 +1132,10 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
   });
 
   test('a turn that ended while the connection was down shows the saved answer', async () => {
+    const answers = await panel.locator('.lexi-msg-assistant').count();
     await panel.locator('#prompt-input').fill('DROP_DONE: and the renewal?');
     await panel.locator('#send-btn').click();
+    await expect(panel.locator('.lexi-msg-assistant')).toHaveCount(answers + 1);
     const body = panel.locator('.lexi-msg-assistant .lexi-msg-body').last();
     await expect(body).toHaveText(DROP_HEAD + DROP_TAIL, { timeout: 20_000 });
     await expect(panel.locator('#messages .lexi-note-card')).toHaveCount(0);
@@ -1211,6 +1182,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
 
     mockCalls.length = 0;
     await panel.locator('#messages .lexi-note-card').last().locator('button').click();
+    await expect.poll(() => mockCalls.some((m) => m.url === '/llm/chat'), { timeout: 15_000 }).toBe(true);
     await expect(panel.locator('.lexi-msg-assistant .lexi-msg-body').last()).toHaveText(ANSWER_TEXT, {
       timeout: 15_000,
     });
@@ -1229,8 +1201,7 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await expect(note.locator('.lexi-note-sub')).toHaveText('Try again. (Lexi hit an error while answering)');
     await expect(note.locator('button')).toHaveText('Retry');
     // The failed stub had no answer: its Thinking row is gone, not left spinning.
-    await expect(panel.locator('#messages > :nth-last-child(2)')).toHaveClass(/lexi-msg-meta/);
-    await expect(panel.locator('#messages > :nth-last-child(3)')).toHaveClass(/lexi-msg-user/);
+    await expect(panel.locator('#messages > :nth-last-child(2)')).toHaveClass(/lexi-msg-user/);
     await expect(panel.locator('#prompt-input')).toHaveValue('STREAM_ERROR: summarise the lease.');
     await panel.locator('#prompt-input').fill('');
   });
@@ -1277,13 +1248,11 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
     await expect(lost.locator('.lexi-note-sub')).toHaveText('The answer may have finished in Lexi.');
     await expect(lost.locator('button')).toHaveText(['Retry', 'Open in Lexi']);
     // Lexi accepted the message before the connection went: it stays a sent
-    // turn with its caption, and the box stays empty (Retry resends).
+    // turn, and the box stays empty (Retry resends).
     await expect(panel.locator('#prompt-input')).toHaveValue('');
     const bubble = panel.locator('.lexi-msg-user').last();
     await expect(bubble).not.toHaveClass(/is-unsent/);
     await expect(bubble).toHaveText('LOST_EARLY: what is the notice period?');
-    await expect(panel.locator('#messages .lexi-msg-meta').last()).toBeVisible();
-    await expect(panel.locator('#messages .lexi-msg-meta').last()).toHaveText(/^(With|Page not shared)/);
     // Typing something new keeps the sent turn in the log.
     const usersBefore = await panel.locator('.lexi-msg-user').count();
     await panel.locator('#prompt-input').fill('And the rent?');
@@ -1325,8 +1294,8 @@ test.describe('account mode — hermetic product-chat (mocked backend)', () => {
 // ---------------------------------------------------------------------------
 // Page reading (task 2174): what a message carries about the open tab. PDFs
 // with page markers, the selection on a typed question, long-page windowing
-// metadata, "little text", "don't send this page", and, on the store's
-// permission model, a tab Lexi has no access to (flagged, never silent).
+// metadata, "little text", and a tab Lexi has no access to. Lexi is told; the
+// panel itself shows nothing about the page.
 // ---------------------------------------------------------------------------
 
 const CLAUSE_40A =
@@ -1436,6 +1405,16 @@ async function launchPageReading({ strict = false } = {}) {
   return { context, sw, origin, openWithPanel, send, close };
 }
 
+/** The panel says nothing about what Lexi could or could not read: only the
+ * message, the answer and the composer. */
+async function expectNoPageStatus(panel) {
+  await expect(panel.locator('#context-chip, .lexi-ctx, .lexi-msg-meta, .lexi-note, .lexi-note-card')).toHaveCount(0);
+  expect(await panel.evaluate(() => document.getElementById('composer').firstElementChild.id)).toBe('composer-input-row');
+  expect(await panel.evaluate(() => document.getElementById('lexi-app').innerText)).not.toMatch(
+    /can’t|couldn’t|little text|not shared|reading|with (this|your|part)|partial|permission|allow|turn on/i,
+  );
+}
+
 test.describe('page reading: what a message carries about the tab', () => {
   let env;
   test.beforeAll(async () => {
@@ -1457,9 +1436,6 @@ test.describe('page reading: what a message carries about the tab', () => {
     expect(ctx.text).toContain('[Page 3]');
     expect(ctx.text).toContain('Governing law');
     expect(ctx.text).toMatch(/^\[Lexi for Chrome: PDF, 3 pages/);
-    const chip = await panel.evaluate(() => globalThis.lexiPageCapture.context());
-    expect(chip.state).toBe('pdf');
-    expect(chip.pages).toBe(3);
     // A second message reuses the parsed PDF.
     const again = await env.send(panel, 'And clause 9?');
     expect(again.metadata.page_context.text).toContain('[Page 3]');
@@ -1468,9 +1444,6 @@ test.describe('page reading: what a message carries about the tab', () => {
 
   test('a typed question carries the page selection, and a long page is windowed around it, with metadata', async () => {
     const { page, panel } = await env.openWithPanel(`${env.origin}/msa.html`);
-    // Probe first (as the context line does), then select: the selection
-    // reaches the panel's state before anything is sent.
-    await panel.evaluate(() => globalThis.lexiPageCapture.probe());
     await page.evaluate(() => {
       const el = document.getElementById('c40a');
       el.scrollIntoView();
@@ -1480,9 +1453,6 @@ test.describe('page reading: what a message carries about the tab', () => {
       sel.removeAllRanges();
       sel.addRange(range);
     });
-    await expect
-      .poll(() => panel.evaluate(() => globalThis.lexiPageCapture.context()), { timeout: 10_000 })
-      .toMatchObject({ state: 'selection', selectionWords: CLAUSE_40A.split(/\s+/).length });
 
     const body = await env.send(panel, 'Explain this clause. Is a 15 day notice period normal?');
     expect(body.user_message).toContain('The user has selected this text on the page');
@@ -1500,11 +1470,6 @@ test.describe('page reading: what a message carries about the tab', () => {
     expect(ctx.text).toMatch(/\[… [\d,]+ characters of the page not shared here \(\d+%\) …\]/);
     expect(ctx.text).toContain('Clause 1. The Supplier');
     expect(ctx.text).toMatch(/around the user’s selection/);
-    const state = await panel.evaluate(() => globalThis.lexiPageCapture.last());
-    expect(state).toMatchObject({ ok: true, truncated: true, focus: 'selection' });
-    expect(state.percentRead).toBe(ctx.percent_read);
-    // The caption under the question records what it carried.
-    await expect(panel.locator('.lexi-msg-meta').last()).toHaveText(/^With your selection \(\d+ words\)$/);
 
     // No selection, scrolled to the clause: the window follows the scroll.
     await page.evaluate(() => {
@@ -1519,38 +1484,14 @@ test.describe('page reading: what a message carries about the tab', () => {
     await panel.close();
   });
 
-  test('a page with little text says so and points to Screenshot & ask', async () => {
+  test('a page with little text: Lexi is told, the panel shows nothing', async () => {
     const { page, panel } = await env.openWithPanel(`${env.origin}/short.html`);
     const body = await env.send(panel, 'What does this exhibit say?');
     const ctx = body.metadata.page_context;
     expect(ctx.readable).toBe(true);
     expect(ctx.reason).toBe('little_text');
     expect(ctx.text).toContain('Screenshot & ask');
-    expect((await panel.evaluate(() => globalThis.lexiPageCapture.context())).state).toBe('thin');
-    await expect(panel.locator('#context-chip')).toHaveAttribute('data-state', 'thin');
-    await expect(panel.locator('#context-chip .lexi-ctx-lead')).toHaveText('Little text on this page');
-    await expect(panel.locator('.lexi-msg-meta').last()).toHaveText('With this page');
-    await page.close();
-    await panel.close();
-  });
-
-  test('“Don’t send this page” sends nothing of it until the tab navigates', async () => {
-    const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
-    await panel.evaluate(() => globalThis.lexiPageCapture.exclude(true));
-    expect((await panel.evaluate(() => globalThis.lexiPageCapture.context())).state).toBe('off');
-    await page.evaluate(() => {
-      const range = document.createRange();
-      range.selectNodeContents(document.body);
-      window.getSelection().addRange(range);
-    });
-    const body = await env.send(panel, 'Anything risky?');
-    expect(body.metadata.page_context ?? null).toBeNull();
-    expect(body.user_message).toBe('Anything risky?');
-    // Navigating ends the hold.
-    await page.goto(`${env.origin}/short.html`);
-    await expect.poll(() => panel.evaluate(() => globalThis.lexiPageCapture.isExcluded())).toBe(false);
-    const after = await env.send(panel, 'And now?');
-    expect(after.metadata.page_context.readable).toBe(true);
+    await expectNoPageStatus(panel);
     await page.close();
     await panel.close();
   });
@@ -1562,9 +1503,42 @@ test.describe('page reading: what a message carries about the tab', () => {
     expect(ctx.readable).toBe(false);
     expect(ctx.reason).toBe('restricted');
     expect(ctx.text).toContain('NOT shared');
-    await expect(panel.locator('#context-chip')).toHaveAttribute('data-state', 'unavailable');
-    await expect(panel.locator('#context-chip .lexi-ctx-lead')).toHaveText('Can’t read this page');
-    await expect(panel.locator('.lexi-msg-meta').last()).toHaveText('Page not shared');
+    expect(ctx.text).toContain('only if their message asks about this page');
+    await expectNoPageStatus(panel);
+    await page.close();
+    await panel.close();
+  });
+
+  test('Screenshot & ask on a tab Chrome won’t capture: the question still goes, with no notice; Escape or a second click disarms it', async () => {
+    const { page, panel } = await env.openWithPanel('chrome://version');
+    const box = panel.locator('#prompt-input');
+    const armed = 'Ask about what’s on screen…';
+    const chip = panel.locator('#quick-actions-wrap button', { hasText: 'Screenshot & ask' }).first();
+    const press = () => chip.evaluate((b) => b.click());
+    await press();
+    await expect(box).toHaveAttribute('placeholder', armed);
+    await box.press('Escape');
+    await expect(box).not.toHaveAttribute('placeholder', armed);
+    await press();
+    await press();
+    await expect(box).not.toHaveAttribute('placeholder', armed);
+    await press();
+    const body = await env.send(panel, 'What version is this?');
+    // Lexi is told with the page; the message, kept in the chat history, is as typed.
+    expect(body.user_message).toBe('What version is this?');
+    expect(body.metadata.page_context.text).toContain('none could be taken of this tab');
+    await expectNoPageStatus(panel);
+    await page.close();
+    await panel.close();
+  });
+
+  test('an empty new tab: the panel says nothing about it, and Lexi is told there is no page to mention', async () => {
+    const { page, panel } = await env.openWithPanel('chrome://newtab/');
+    const body = await env.send(panel, 'Navigate to the ecourts');
+    expect(body.metadata.page_context.readable).toBe(false);
+    expect(body.metadata.page_context.text).toContain('an empty new tab');
+    expect(body.metadata.page_context.text).not.toContain('NOT shared');
+    await expectNoPageStatus(panel);
     await page.close();
     await panel.close();
   });
@@ -1579,190 +1553,13 @@ test.describe('page reading: what a message carries about the tab', () => {
   });
 });
 
-test.describe('context line: what the next message reads', () => {
+test.describe('answers and quick actions in the panel', () => {
   let env;
   test.beforeAll(async () => {
     env = await launchPageReading();
   });
   test.afterAll(async () => {
     if (env) await env.close();
-  });
-
-  const line = (panel) => panel.locator('#context-chip');
-  const lead = (panel) => panel.locator('#context-chip .lexi-ctx-lead');
-
-  test('a full page reads "Reading" + title; the popover, Don’t send and Include work; captions record each send', async () => {
-    const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
-    await expect(line(panel)).toHaveAttribute('data-state', 'page', { timeout: 15_000 });
-    await expect(lead(panel)).toHaveText('Reading');
-    const title = await page.title();
-    await expect(panel.locator('#context-chip .lexi-ctx-title')).toHaveText(title);
-    await expect(panel.locator('#context-chip .lexi-ctx-toggle')).toHaveAttribute('aria-label', 'Don’t send this page');
-    // The line sits inside the composer, above the input card.
-    expect(await panel.evaluate(() => document.getElementById('composer').firstElementChild.id)).toBe('context-chip');
-
-    await env.send(panel, 'Who are the parties?');
-    await expect(panel.locator('.lexi-msg-meta').last()).toHaveText('With this page');
-
-    // Popover: title, host, sentence, Don't send this page.
-    await panel.locator('#context-chip .lexi-ctx-main').click();
-    const pop = panel.locator('#context-pop');
-    await expect(pop).toBeVisible();
-    await expect(pop.locator('.lexi-pop-title')).toHaveText(title);
-    await expect(pop.locator('.lexi-pop-host')).toHaveText(/^127\.0\.0\.1:\d+$/);
-    await expect(pop.locator('.lexi-pop-body')).toHaveText('Lexi will read this page with your next message.');
-    await expect(pop.locator('button')).toHaveText(['Don’t send this page']);
-    await expect(pop.locator('button')).toBeFocused();
-    await pop.locator('button').click();
-    await expect(pop).toBeHidden();
-    await expect(line(panel)).toHaveAttribute('data-state', 'off');
-    await expect(lead(panel)).toHaveText('Not sending this page');
-    const include = panel.locator('#context-chip .lexi-ctx-action');
-    await expect(include).toHaveText('Include');
-    await expect(include).toHaveAttribute('aria-label', 'Include this page again');
-    await expect(panel.locator('#context-chip .lexi-ctx-toggle')).toBeHidden();
-    await expect(panel.locator('#context-live')).toHaveText('This page will not be sent.');
-
-    const held = await env.send(panel, 'And the rent?');
-    expect(held.metadata.page_context ?? null).toBeNull();
-    await expect(panel.locator('.lexi-msg-meta').last()).toHaveText('Page not shared');
-
-    await include.click();
-    await expect(line(panel)).toHaveAttribute('data-state', 'page');
-    await expect(panel.locator('#context-live')).toHaveText('This page will be sent again.');
-    // The x toggle also holds the page back.
-    await panel.locator('#context-chip .lexi-ctx-toggle').click();
-    await expect(line(panel)).toHaveAttribute('data-state', 'off');
-    await expect(include).toBeFocused();
-    await include.click();
-    await expect(line(panel)).toHaveAttribute('data-state', 'page');
-    await page.close();
-    await panel.close();
-  });
-
-  test('a long page reads "Partial: read n%", a selection reads "Reading selection (n words)"', async () => {
-    const { page, panel } = await env.openWithPanel(`${env.origin}/msa.html`);
-    await expect(line(panel)).toHaveAttribute('data-state', 'partial', { timeout: 15_000 });
-    await expect(lead(panel)).toHaveText(/^Partial: read \d{1,2}% of a long page$/);
-    await expect(panel.locator('#context-chip .lexi-ctx-dot')).toHaveCount(1);
-    await expect(panel.locator('#context-chip .lexi-ctx-title')).toBeHidden();
-    const sent = await env.send(panel, 'Summarise the payment terms.');
-    await expect(panel.locator('.lexi-msg-meta').last()).toHaveText(`With ${sent.metadata.page_context.percent_read}% of this page`);
-
-    await page.evaluate(() => {
-      const range = document.createRange();
-      range.selectNodeContents(document.getElementById('c40a'));
-      window.getSelection().removeAllRanges();
-      window.getSelection().addRange(range);
-    });
-    await expect(line(panel)).toHaveAttribute('data-state', 'selection', { timeout: 10_000 });
-    const words = await page.evaluate(() => String(window.getSelection()).trim().split(/\s+/).length);
-    await expect(lead(panel)).toHaveText(`Reading selection (${words.toLocaleString('en-US')} words)`);
-    await expect(panel.locator('#context-live')).toHaveText(`Reading your selection, ${words} words.`, { timeout: 5_000 });
-    await env.send(panel, 'Is this clause normal?');
-    await expect(panel.locator('.lexi-msg-meta').last()).toHaveText(`With your selection (${words} words)`);
-    await page.close();
-    await panel.close();
-  });
-
-  test('a PDF reads "Reading PDF" with its pages', async () => {
-    const { page, panel } = await env.openWithPanel(`${env.origin}/nda.pdf`);
-    await expect(line(panel)).toHaveAttribute('data-state', 'pdf', { timeout: 20_000 });
-    await expect(lead(panel)).toHaveText('Reading PDF');
-    await expect(panel.locator('#context-chip .lexi-ctx-title')).toHaveText(/\(3 pages\)$/);
-    await expect(panel.locator('#context-chip svg.lexi-ctx-icon')).toHaveCount(1);
-    await env.send(panel, 'How long does clause 6 last?');
-    await expect(panel.locator('.lexi-msg-meta').last()).toHaveText('With this PDF');
-    await page.close();
-    await panel.close();
-  });
-
-  test('little text offers Screenshot & ask; armed, the line reads the screenshot state and x cancels it', async () => {
-    const { page, panel } = await env.openWithPanel(`${env.origin}/short.html`);
-    await expect(line(panel)).toHaveAttribute('data-state', 'thin', { timeout: 15_000 });
-    await expect(lead(panel)).toHaveText('Little text on this page');
-    const action = panel.locator('#context-chip .lexi-ctx-action');
-    await expect(action).toHaveText('Screenshot & ask');
-    await action.click();
-    await expect(line(panel)).toHaveAttribute('data-state', 'shot');
-    await expect(lead(panel)).toHaveText('Screenshot of what’s on screen');
-    await expect(panel.locator('#prompt-input')).toHaveAttribute('placeholder', 'Ask about what’s on screen…');
-    const cancel = panel.locator('#context-chip .lexi-ctx-toggle');
-    await expect(cancel).toHaveAttribute('aria-label', 'Cancel screenshot');
-    await cancel.click();
-    await expect(line(panel)).toHaveAttribute('data-state', 'thin');
-    await expect(panel.locator('#prompt-input')).not.toHaveAttribute('placeholder', 'Ask about what’s on screen…');
-    await page.close();
-    await panel.close();
-  });
-
-  test('a page Chrome never lets extensions read is "Can’t read this page", with no toggle', async () => {
-    const { page, panel } = await env.openWithPanel('chrome://version');
-    await expect(line(panel)).toHaveAttribute('data-state', 'unavailable', { timeout: 15_000 });
-    await expect(lead(panel)).toHaveText('Can’t read this page');
-    await expect(panel.locator('#context-chip .lexi-ctx-toggle')).toBeHidden();
-    await panel.locator('#context-chip .lexi-ctx-main').click();
-    await expect(panel.locator('#context-pop .lexi-pop-body')).toHaveText('Chrome does not let extensions read this kind of page.');
-    await page.close();
-    await panel.close();
-  });
-
-  test('a blocked site with a known URL offers Allow on this site; access lost mid-turn ends with one card', async () => {
-    const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
-    await expect(line(panel)).toHaveAttribute('data-state', 'page', { timeout: 15_000 });
-    await expect(lead(panel)).toHaveText('Reading');
-    await panel.evaluate(() =>
-      globalThis.lexiPanelTest.renderLine({
-        state: 'blocked', title: 'Lease', host: 'portal.example.com', favIconUrl: '',
-        canRequestAccess: true, accessScope: 'site',
-      }),
-    );
-    await expect(lead(panel)).toHaveText('Can’t read this tab');
-    await expect(panel.locator('#context-chip .lexi-ctx-action')).toHaveText('Allow on this site');
-    await expect(panel.locator('#context-chip .lexi-ctx-title')).toBeHidden();
-    await expect(panel.locator('#context-live')).toHaveText('Lexi can’t read this tab.');
-    await panel.locator('#context-chip .lexi-ctx-main').click();
-    await expect(panel.locator('#context-pop .lexi-pop-body')).toHaveText(
-      'Chrome has not given Lexi access to portal.example.com. Allow it once and Lexi can read pages on this site.',
-    );
-    await panel.keyboard.press('Escape');
-    await panel.evaluate(() =>
-      globalThis.lexiPanelTest.permissionCard({ access: { canRequest: true, scope: 'site' }, tabId: -1 }),
-    );
-    const card = panel.locator('[data-capture-note="no_access"]');
-    await expect(card.locator('.lexi-note-title')).toHaveText('Lexi couldn’t read this tab.');
-    await expect(card.locator('.lexi-note-sub')).toHaveText('Your message was sent without the page.');
-    await expect(card.locator('button')).toHaveText('Allow on this site');
-    await expect(card).toHaveAttribute('data-kind', 'warn');
-    await page.close();
-    await panel.close();
-  });
-
-  test('a selection longer than what is sent says so: line, caption and message', async () => {
-    const { page, panel } = await env.openWithPanel(`${env.origin}/msa.html`);
-    await expect(line(panel)).toHaveAttribute('data-state', 'partial', { timeout: 15_000 });
-    const total = await page.evaluate(() => {
-      const range = document.createRange();
-      range.selectNodeContents(document.querySelector('main'));
-      window.getSelection().removeAllRanges();
-      window.getSelection().addRange(range);
-      return String(window.getSelection()).trim().split(/\s+/).length;
-    });
-    await expect(lead(panel)).toHaveText(/^Reading [\d,]+ of [\d,]+ selected words$/, { timeout: 10_000 });
-    const text = await lead(panel).innerText();
-    const [sent, all] = text.match(/[\d,]+/g).map((n) => Number(n.replace(/,/g, '')));
-    expect(all).toBe(total);
-    expect(sent).toBeLessThan(all);
-    await panel.locator('#context-chip .lexi-ctx-main').click();
-    await expect(panel.locator('#context-pop .lexi-pop-body')).toContainText('Your selection is long.');
-    await panel.keyboard.press('Escape');
-    const body = await env.send(panel, 'Summarise this.');
-    expect(body.user_message).toContain(`only the first ${sent.toLocaleString('en-US')} are included here`);
-    await expect(panel.locator('.lexi-msg-meta').last()).toHaveText(
-      `With part of your selection (${sent.toLocaleString('en-US')} of ${all.toLocaleString('en-US')} words)`,
-    );
-    await page.close();
-    await panel.close();
   });
 
   test('rendering: a marker after emphasis keeps its word; a half-received table row is held back; Copy failed is marked', async () => {
@@ -1848,7 +1645,6 @@ test.describe('context line: what the next message reads', () => {
   test('clicking a half-visible quick action does not slide the chip strip', async () => {
     const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
     await panel.setViewportSize({ width: 360, height: 800 });
-    await expect(line(panel)).toHaveAttribute('data-state', 'page', { timeout: 15_000 });
     const strip = panel.locator('#quick-actions');
     expect(await strip.evaluate((n) => n.scrollLeft)).toBe(0);
     const last = strip.locator('.lexi-chip').last();
@@ -1862,17 +1658,9 @@ test.describe('context line: what the next message reads', () => {
     await panel.close();
   });
 
-  test('the line hides while chat history is open', async () => {
-    const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
-    await expect(line(panel)).toBeVisible({ timeout: 15_000 });
-    await panel.locator('#history-btn').click();
-    await expect(line(panel)).toBeHidden();
-    await page.close();
-    await panel.close();
-  });
 });
 
-test.describe('page reading on the store permission model (no host access)', () => {
+test.describe('page reading with site access withheld in chrome://extensions', () => {
   let env;
   test.beforeAll(async () => {
     env = await launchPageReading({ strict: true });
@@ -1881,47 +1669,19 @@ test.describe('page reading on the store permission model (no host access)', () 
     if (env) await env.close();
   });
 
-  test('a tab without access is flagged no_access, the panel says so with an allow action, and the question still goes', async () => {
+  test('a tab without access: the panel shows no notice or permission card, and the question still goes', async () => {
     const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
-    // The line says so before anything is sent, with the allow action.
-    const line = panel.locator('#context-chip');
-    await expect(line).toHaveAttribute('data-state', 'blocked', { timeout: 15_000 });
-    await expect(line.locator('.lexi-ctx-lead')).toHaveText('Can’t read this tab');
-    await expect(line.locator('.lexi-ctx-dot')).toHaveCount(1);
-    // Store permission model: Chrome hides the tab's URL, so no per-site ask
-    // is possible; the line points to the toolbar icon instead.
-    await expect(line.locator('.lexi-ctx-action')).toBeHidden();
-    await expect(line.locator('.lexi-ctx-title')).toHaveText('Click the Lexi icon on the tab');
-    await expect(line.locator('.lexi-ctx-toggle')).toBeHidden();
-    await line.locator('.lexi-ctx-main').click();
-    await expect(panel.locator('#context-pop .lexi-pop-body').first()).toHaveText(
-      'Chrome has not given Lexi access to this tab. Click the Lexi icon in the toolbar while on the tab, and Lexi can read it.',
-    );
-    await expect(panel.locator('#context-pop button')).toHaveCount(0);
-    await expect(panel.locator('#context-pop')).toBeFocused();
-    await panel.keyboard.press('Escape');
-    await expect(panel.locator('#context-pop')).toBeHidden();
-    await expect(line.locator('.lexi-ctx-main')).toBeFocused();
     const body = await env.send(panel, 'Who are the parties?');
     expect(body.user_message).toBe('Who are the parties?');
     const ctx = body.metadata.page_context;
     expect(ctx.readable).toBe(false);
     expect(ctx.reason).toBe('no_access');
-    expect(ctx.text).toMatch(/NOT shared, because the extension does not have access to this site yet/);
     expect(ctx.tab_id).toBeUndefined();
-    // The line said so before the send, so the turn adds no second card;
-    // the caption records it.
-    await expect(panel.locator('#context-chip')).toHaveAttribute('data-state', 'blocked');
-    await expect(panel.locator('.lexi-msg-meta').last()).toHaveText('Page not shared');
-    await expect(panel.locator('[data-capture-note="no_access"]')).toHaveCount(0);
-    const chip = await panel.evaluate(() => globalThis.lexiPageCapture.context());
-    expect(chip.state).toBe('blocked');
-    expect(chip.canRequestAccess).toBe(true);
-    const state = await panel.evaluate(() => globalThis.lexiPageCapture.last());
-    expect(state.access.origins.length).toBe(1);
+    await expectNoPageStatus(panel);
     await page.close();
     await panel.close();
   });
+
   test('signed out, the sign-in screen stands alone: no composer, quick actions or Send; signed in again they come back', async () => {
     const { page, panel } = await env.openWithPanel(`${env.origin}/lease.html`);
     await expect(panel.locator('#composer')).toBeVisible();

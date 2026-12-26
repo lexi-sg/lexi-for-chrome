@@ -45,17 +45,9 @@ import { streamProductChat, questionCardText, blocksText } from './product-chat-
 import {
   capturePage,
   pageContextFor,
-  requestSiteAccess,
+  withPageNote,
   withSelection,
-  getLastCapture,
-  onCaptureChange,
-  chipContext,
-  setPageExcluded,
-  isPageExcluded,
-  clearExclusionOnNavigation,
-  updateSelection,
 } from './page-capture.js';
-import { createContextLine, captionFor } from './context-line.js';
 import { installAnswerLinks } from './link-open.js';
 
 // ---------------------------------------------------------------------------
@@ -86,11 +78,8 @@ const el = {
   signinWaiting: document.getElementById('signin-waiting'),
   messages: document.getElementById('messages'),
   chatStopBtn: document.getElementById('chat-stop-btn'),
-  browserEnableRow: document.getElementById('browser-enable-row'),
-  browserEnableBtn: document.getElementById('browser-enable-btn'),
   browserModeRow: document.getElementById('browser-mode-row'),
   browserMode: document.getElementById('browser-mode'),
-  browserModeHint: document.getElementById('browser-mode-hint'),
   quickActions: document.getElementById('quick-actions'),
   quickActionsMore: document.getElementById('quick-actions-more'),
   secondaryMenu: document.getElementById('secondary-actions-menu'),
@@ -98,9 +87,6 @@ const el = {
   promptInput: document.getElementById('prompt-input'),
   sendBtn: document.getElementById('send-btn'),
   slashMenu: document.getElementById('slash-menu'),
-  contextChip: document.getElementById('context-chip'),
-  contextPop: document.getElementById('context-pop'),
-  contextLive: document.getElementById('context-live'),
 };
 
 // chatLink: the open chat in the Lexi web app ("Open this chat in Lexi").
@@ -111,17 +97,6 @@ installAnswerLinks(el.messages, () => currentTab?.id);
 // ---------------------------------------------------------------------------
 // Module state
 // ---------------------------------------------------------------------------
-
-/** "Let Lexi use this browser" as a +more item and the /browser command;
- * offered only while browser use is available and not yet on. */
-const BROWSER_ACTION = {
-  id: 'browser',
-  slash: '/browser',
-  label: 'Let Lexi open tabs and click for you',
-  menuLabel: 'Let Lexi use this browser',
-  run: () => requestBrowserUse(null),
-};
-let browserOfferOpen = false;
 
 /** @type {chrome.runtime.Port|null} */
 let port = null;
@@ -566,11 +541,10 @@ function setComposerSignedOut(signedOut) {
   }
 }
 
-/** The composer's hint and the browser-use offer follow who is signed in. */
+/** The composer's hint and the approval mode follow who is signed in. */
 function refreshComposerUI() {
   if (!pendingScreenshotAction) el.promptInput.placeholder = composerPlaceholder();
-  refreshBrowserEnableRow();
-  updateContextLineVisibility();
+  refreshBrowserMode();
 }
 
 function composerPlaceholder() {
@@ -650,7 +624,6 @@ function showSessionExpiredBanner() {
   if (el.keyBanner) el.keyBanner.hidden = false;
   if (el.signinScreen) el.signinScreen.hidden = true;
   el.sendBtn.disabled = true; // disable the composer until re-auth
-  updateContextLineVisibility();
 }
 
 function populateModelPicker() {
@@ -728,7 +701,6 @@ async function refreshChatTitle() {
 function closeHistory() {
   el.historyPanel.hidden = true;
   el.historyBtn.setAttribute('aria-expanded', 'false');
-  updateContextLineVisibility();
 }
 
 async function fetchChats(path) {
@@ -759,7 +731,6 @@ function chatWhen(iso) {
 async function openHistory() {
   el.historyPanel.hidden = false;
   el.historyBtn.setAttribute('aria-expanded', 'true');
-  updateContextLineVisibility();
   el.historyList.textContent = '';
   el.historyStatus.textContent = 'Loading your chats…';
   let chats;
@@ -929,11 +900,7 @@ function adoptTab(tab) {
     return;
   }
   if (switched) tabSwitchPending = false;
-  // "Don't send this page" holds for one page: following another tab ends it.
-  if (switched) clearExclusionOnNavigation();
-  const changed = switched || !currentTab || tab.url !== currentTab.url || tab.title !== currentTab.title;
   currentTab = tab;
-  if (changed) scheduleProbe();
   // Re-register so the SW knows which tab this panel's requests are about.
   if (switched) port?.postMessage({ type: MSG.PORT_HELLO, tabId: tab.id });
 }
@@ -949,24 +916,15 @@ function watchActiveTab() {
   });
   chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
     if (!currentTab || tabId !== currentTab.id) return;
-    // A navigation ends "Don't send this page" (status shows even when Chrome
-    // hides the URL).
-    if (change.url || change.status === 'loading') clearExclusionOnNavigation(tabId);
     if (change.url || change.title || change.favIconUrl) adoptTab(tab);
-    if (change.status === 'complete') scheduleProbe();
   });
-  // A site allowed in Chrome's menu (or the toolbar) changes what Lexi reads.
-  chrome.permissions.onAdded?.addListener(() => scheduleProbe(0));
-  chrome.permissions.onRemoved?.addListener(() => scheduleProbe(0));
-  el.promptInput.addEventListener('focus', () => probeContext());
-  // The tab's selection, live from the content script, for the context line.
-  chrome.runtime.onMessage.addListener((msg, sender) => {
-    if (!msg || msg.type !== 'LEXI_CS_SELECTION' || !sender || sender.id !== chrome.runtime.id) return;
-    if (sender.tab && currentTab && sender.tab.id === currentTab.id) updateSelection(sender.tab.id, msg.selection, msg.words);
-  });
+  // Site access changed in Chrome's menu or chrome://extensions.
+  for (const event of [chrome.permissions.onAdded, chrome.permissions.onRemoved]) {
+    event?.addListener(() => refreshBrowserMode());
+  }
   // A toolbar click grants access to a tab without firing a tab event; coming
   // back to the panel picks up its url and title.
-  window.addEventListener('focus', () => refreshCurrentTab().then(() => probeContext()));
+  window.addEventListener('focus', () => refreshCurrentTab());
 }
 
 // ---------------------------------------------------------------------------
@@ -999,22 +957,6 @@ function renderQuickActions() {
     });
     el.secondaryMenu.appendChild(btn);
   }
-
-  // After a hairline: the browser offer, while it is still open to take.
-  const sep = document.createElement('div');
-  sep.className = 'lexi-menu-sep';
-  sep.hidden = !browserOfferOpen;
-  const offer = document.createElement('button');
-  offer.type = 'button';
-  offer.className = 'lexi-menu-browser';
-  offer.textContent = BROWSER_ACTION.menuLabel;
-  offer.addEventListener('click', () => {
-    el.secondaryMenu.hidden = true;
-    el.quickActionsMore.setAttribute('aria-expanded', 'false');
-    runQuickAction(BROWSER_ACTION);
-  });
-  sep.appendChild(offer);
-  el.secondaryMenu.appendChild(sep);
 }
 
 function updateQuickActionsFade() {
@@ -1076,16 +1018,13 @@ document.addEventListener('click', (e) => {
 
 /** All quick actions (flagship + secondary), used by the slash popover. */
 function allActions() {
-  return [...QUICK_ACTIONS, ...(SECONDARY || []), ...(browserOfferOpen ? [BROWSER_ACTION] : [])];
+  return [...QUICK_ACTIONS, ...(SECONDARY || [])];
 }
 
 function runQuickAction(action) {
-  // Runs straight from the click: Chrome's permission prompt needs the gesture.
-  if (action.run) {
-    action.run();
-    return;
-  }
+  const armed = pendingScreenshotAction === action;
   clearScreenshotArm();
+  if (armed) return;
 
   if (action.needs === 'screenshot') {
     armScreenshotAction(action);
@@ -1096,14 +1035,13 @@ function runQuickAction(action) {
 }
 
 /** Arms "Screenshot & ask": the user types their question in the composer and
- * the next submit captures the screenshot + sends both together. */
+ * the next submit captures the screenshot + sends both together. Escape, or
+ * the same action again, cancels it. */
 function armScreenshotAction(action) {
   if (!ensureReadyToSend()) return;
   pendingScreenshotAction = action;
   el.promptInput.placeholder = 'Ask about what’s on screen…';
-  renderContext();
-  // The armed state is said by the context line; the strip goes back to its
-  // start rather than staying scrolled to the chip.
+  // The strip goes back to its start rather than staying scrolled to the chip.
   chipScrollBefore = null;
   requestAnimationFrame(() => {
     el.quickActions.scrollLeft = 0;
@@ -1115,7 +1053,6 @@ function clearScreenshotArm() {
   if (!pendingScreenshotAction) return;
   pendingScreenshotAction = null;
   el.promptInput.placeholder = composerPlaceholder();
-  renderContext();
 }
 
 /**
@@ -1149,7 +1086,7 @@ async function runTextQuickActionTurn(action) {
     // what they highlighted rather than falling back to "the most relevant
     // clause". `needs` is a '|'-joined capability string (e.g. 'selection|page').
     const wantsSelection = typeof action.needs === 'string' && action.needs.split('|').includes('selection');
-    const selection = wantsSelection ? await getPageSelection(currentTab.id) : '';
+    const selection = wantsSelection && currentTab ? await getPageSelection(currentTab.id) : '';
 
     // Quick-action templates return ONLY the instruction.
     const messageText = action.prompt({
@@ -1184,12 +1121,21 @@ async function runScreenshotAskTurn(action, question) {
 
   const userBubble = renderer.appendUser(`${action.label}: ${question}`);
   try {
-    const shot = await requestScreenshot(currentTab.id, false);
-
     const messageText = action.prompt({ selection: '', pageText: '', userQuestion: question });
 
-    // Account mode -> attach the screenshot as an inline image on a product-chat turn.
+    // Account mode -> attach the screenshot as an inline image on a
+    // product-chat turn. On a tab Chrome won't let Lexi capture, the question
+    // goes without one: Lexi is told with the page, not in the message, which
+    // the user sees again in their chat history.
     if (settings.authMode === 'account') {
+      const shot = currentTab ? await requestScreenshot(currentTab.id, false).catch(() => null) : null;
+      if (!shot || !shot.dataUrl) {
+        await sendToLexiChat(question, {
+          userBubble,
+          pageNote: '[Lexi for Chrome: the user asked with a screenshot, but none could be taken of this tab, so none is attached.]',
+        });
+        return;
+      }
       await sendToLexiChat(messageText, {
         inlineImages: [dataUrlToInlineImage(shot.dataUrl)],
         previewImage: shot.dataUrl,
@@ -1198,6 +1144,7 @@ async function runScreenshotAskTurn(action, question) {
       return;
     }
 
+    const shot = await requestScreenshot(currentTab.id, false);
     const blocks = [imageBlock(shot.dataUrl), { type: 'text', text: messageText }];
     await runChatCompletion(blocks, { previewImage: shot.dataUrl });
   } catch (err) {
@@ -1215,7 +1162,10 @@ el.promptInput.addEventListener('input', () => {
 });
 
 el.promptInput.addEventListener('keydown', (e) => {
-  if (el.slashMenu.hidden) return;
+  if (el.slashMenu.hidden) {
+    if (e.key === 'Escape') clearScreenshotArm();
+    return;
+  }
   const items = [...el.slashMenu.querySelectorAll('.lexi-slash-item')];
   if (e.key === 'ArrowDown') {
     e.preventDefault();
@@ -1303,34 +1253,41 @@ function lexiDrivesBrowser() {
   return AGENT_MODE_AVAILABLE && settings.authMode === 'account' && !!settings.extensionToken;
 }
 
-/** Whether the user lets Lexi chat use this browser: the switch is on and
- * Chrome still grants the host access it asked for. */
-async function browserUseAllowed() {
-  const data = await chrome.storage.local.get(STORAGE_KEYS.BRIDGE_ENABLED);
-  if (!data[STORAGE_KEYS.BRIDGE_ENABLED]) return false;
+/** Whether Lexi chat can use this browser: Chrome grants every site at
+ * install, and the user can still withhold it in chrome://extensions. */
+function browserUseAllowed() {
   return chrome.permissions.contains(BRIDGE_HOST_ACCESS).catch(() => false);
 }
 
 const BROWSER_CONNECT_WAIT_MS = 3000;
+// While Lexi stays unreachable, the next messages wait only this long; after
+// BROWSER_RETRY_FOR_MS the connection gets the full wait again.
+const BROWSER_RETRY_WAIT_MS = 400;
+const BROWSER_RETRY_FOR_MS = 30000;
+let browserFailedAt = 0;
 
 /** Before a send: if the user lets Lexi use this browser, gives the bridge a
  * moment to be connected, so the turn is offered the browser. The first ask
  * wakes the bridge: a stopped worker starts and connects, and one waiting out
  * a reconnect delay tries again at once. Never holds a message back: without
- * the browser Lexi still answers, and the panel says why it can't use it. */
+ * the browser Lexi still answers. */
 async function browserReady() {
   if (!lexiDrivesBrowser() || !(await browserUseAllowed())) return;
-  const deadline = Date.now() + BROWSER_CONNECT_WAIT_MS;
-  let status = null;
+  const justFailed = Date.now() - browserFailedAt < BROWSER_RETRY_FOR_MS;
+  const deadline = Date.now() + (justFailed ? BROWSER_RETRY_WAIT_MS : BROWSER_CONNECT_WAIT_MS);
   let wake = true;
   for (;;) {
-    status = await chrome.runtime.sendMessage({ type: MSG.GET_BRIDGE_STATUS, wake }).catch(() => null);
+    const status = await chrome.runtime.sendMessage({ type: MSG.GET_BRIDGE_STATUS, wake }).catch(() => null);
     wake = false;
-    if (status && status.connected) return;
+    if (status && status.connected) {
+      browserFailedAt = 0;
+      return;
+    }
     if (Date.now() >= deadline) break;
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
-  renderer.appendSystemNote(`This answer can’t use your browser: ${(status && status.error) || 'Could not reach Lexi.'}`);
+  // Not pushed back by the short waits: the full one comes round again.
+  if (!justFailed) browserFailedAt = Date.now();
 }
 
 const BRIDGE_ID_WAIT_MS = 1000;
@@ -1361,73 +1318,27 @@ async function sendToLexiChat(text, opts) {
   return runProductChat(text, opts);
 }
 
-/** Offers browser use until the user turns it on or says not now; once on,
- * shows the mode it works in instead. */
-async function refreshBrowserEnableRow() {
+/** Shows the mode Lexi works in while it can use this browser. */
+async function refreshBrowserMode() {
   if (!lexiDrivesBrowser()) {
-    el.browserEnableRow.hidden = true;
     el.browserModeRow.hidden = true;
-    setBrowserOfferOpen(false);
     return;
   }
-  const data = await chrome.storage.local.get([STORAGE_KEYS.BROWSER_OFFER_DISMISSED, STORAGE_KEYS.BRIDGE_MODE]);
-  const allowed = await browserUseAllowed();
-  // The empty-state line (CSS hides it once the chat has content). A user
-  // who said "Not now" to the old card keeps it hidden; +more still offers it.
-  el.browserEnableRow.hidden = !!data[STORAGE_KEYS.BROWSER_OFFER_DISMISSED] || allowed;
-  el.browserModeRow.hidden = !allowed;
-  setBrowserOfferOpen(!allowed);
+  const data = await chrome.storage.local.get(STORAGE_KEYS.BRIDGE_MODE);
+  el.browserModeRow.hidden = !(await browserUseAllowed());
   showBrowserMode(data[STORAGE_KEYS.BRIDGE_MODE]);
-}
-
-function setBrowserOfferOpen(open) {
-  browserOfferOpen = open;
-  const sep = el.secondaryMenu.querySelector('.lexi-menu-sep');
-  if (sep) sep.hidden = !open;
 }
 
 function showBrowserMode(mode) {
   const auto = mode === BRIDGE_MODES.AUTO;
   el.browserMode.value = auto ? BRIDGE_MODES.AUTO : BRIDGE_MODES.ASK;
   el.browserModeRow.classList.toggle('is-auto', auto);
-  el.browserModeHint.textContent = auto ? 'On any site' : 'Then it doesn’t ask there again';
 }
 
 el.browserMode.addEventListener('change', () => {
   showBrowserMode(el.browserMode.value);
   chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_MODE]: el.browserMode.value });
 });
-
-/**
- * Asks Chrome for the host access browser use needs. Call it straight from a
- * click, with nothing awaited before it: the prompt needs the user gesture.
- * Lexi works in a tab the user did not click on, so it needs host access to
- * all sites; which sites it may actually use is still asked site by site
- * (not in Auto).
- * @param {HTMLButtonElement|null} btn - the button pressed, held as
- *   "Turning on…" while Chrome's dialog is open.
- */
-async function requestBrowserUse(btn) {
-  const pending = chrome.permissions.request(BRIDGE_HOST_ACCESS);
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = 'Turning on…';
-  }
-  const granted = await pending.catch(() => false);
-  if (btn) {
-    btn.disabled = false;
-    btn.textContent = 'Turn on';
-  }
-  if (!granted) {
-    renderer.appendSystemNote('Lexi can’t use this browser yet. Chrome’s permission request was declined.');
-    return;
-  }
-  await chrome.storage.local.set({ [STORAGE_KEYS.BRIDGE_ENABLED]: true });
-  await refreshBrowserEnableRow();
-  el.promptInput.focus();
-}
-
-el.browserEnableBtn.addEventListener('click', () => requestBrowserUse(el.browserEnableBtn));
 
 // ---------------------------------------------------------------------------
 // Composer submit
@@ -1486,7 +1397,8 @@ function ensureReadyToSend() {
     if (el.signinScreen) el.signinScreen.hidden = false;
     return false;
   }
-  if (!currentTab) {
+  // A signed-in chat needs no page: the message goes without one.
+  if (!currentTab && settings.authMode !== 'account') {
     renderer.appendSystemNote('No page detected — open a tab and try again.');
     return false;
   }
@@ -1746,12 +1658,6 @@ function describeError(err, { draftKept = false } = {}) {
   if (name === 'RateLimitError') return 'Rate limited by Anthropic — please wait a moment and try again.';
   if (name === 'OverloadedError') return 'Anthropic is currently overloaded — please try again shortly.';
   if (name === 'AbortError') return 'Stopped.';
-  // chrome.scripting injection denied: Chrome's activeTab grant for this tab
-  // expired (navigation) or was never given (panel opened without a gesture
-  // on that tab). A fresh toolbar click re-grants it.
-  if (/cannot access contents of the page|must request permission/i.test(err?.message || '')) {
-    return 'Lexi can’t read this page yet — click the Lexi toolbar icon on that tab to grant access, then try again.';
-  }
   return `Something went wrong: ${err?.message || err}`;
 }
 
@@ -1761,188 +1667,17 @@ function describeError(err, { draftKept = false } = {}) {
 
 /** Reads the current tab for a chat turn (page-capture.js): the capture and
  * its <page_context> payload. A tab that can't be read is still sent,
- * flagged with the reason; the context line said so before the send and the
- * caption under the bubble records it. A readable page's `tab_id` lets Lexi
+ * flagged with the reason. A readable page's `tab_id` lets Lexi
  * chat work in this tab ("click the next page"); the service worker is told
  * first, since it lets chat take only a tab the panel sent. */
 async function capturePageContext(query = '') {
-  const capture = await captureCurrentTab('send', query);
+  const capture = await capturePage(currentTab, { extract: requestFullPage, query });
   if (capture.ok) await offerPanelTab(capture.tabId);
   return { capture, context: pageContextFor(capture) };
 }
 
-/** Captures the tab the panel reads. Safe to call any time (e.g. on a tab
- * switch, for a context chip); listeners get the state via onCaptureChange. */
-function captureCurrentTab(cause = 'probe', query = '') {
-  return capturePage(currentTab, { extract: requestFullPage, cause, query });
-}
-
-// Read-only hook for the panel UI (a context chip) and tests: the last
-// capture, a way to re-capture, and change events. An extension page global,
-// not reachable from web pages.
-//   probe()            pre-send read of the current tab -> PageCapture
-//   last()             the last capture (probe, send, selection or exclude)
-//   context(opts)      chipContext(last(), opts): the A6 render ctx
-//   onChange(fn)       fn(capture, cause); returns unsubscribe
-//   requestAccess()    asks Chrome for the last capture's site; call it
-//                      straight from a click (user gesture), no await first
-//   exclude(bool)      "Don't send this page" for the current page
-//   isExcluded()
-globalThis.lexiPageCapture = {
-  probe: () => captureCurrentTab('probe'),
-  last: getLastCapture,
-  context: (opts) => chipContext(getLastCapture(), opts),
-  onChange: onCaptureChange,
-  requestAccess: () => requestSiteAccess(getLastCapture()),
-  exclude: (on = true) => setPageExcluded(currentTab, on),
-  isExcluded: () => isPageExcluded(currentTab),
-};
-
-// ---------------------------------------------------------------------------
-// Context line above the composer (design spec A)
-// ---------------------------------------------------------------------------
-
-const contextLine = createContextLine({
-  root: el.contextChip,
-  pop: el.contextPop,
-  live: el.contextLive,
-  actions: {
-    allow: () => allowSiteFromLine(),
-    exclude: () => {
-      if (currentTab) setPageExcluded(currentTab, true);
-    },
-    include: () => {
-      if (!currentTab) return;
-      setPageExcluded(currentTab, false);
-      probeContext({ force: true });
-    },
-    screenshot: () => {
-      const action = allActions().find((a) => a.needs === 'screenshot');
-      if (action) runQuickAction(action);
-    },
-    cancelShot: () => {
-      clearScreenshotArm();
-      el.promptInput.focus();
-    },
-  },
-});
-
-/** The line shows for a signed-in Lexi account (the product chat reads the
- * tab through page-capture.js), never over the session-ended banner or the
- * history list. */
-function contextLineWanted() {
-  return settings.authMode === 'account' && !!settings.extensionToken && !sessionExpired && el.historyPanel.hidden;
-}
-
-function updateContextLineVisibility() {
-  const was = contextLine.state() !== null;
-  contextLine.setVisible(contextLineWanted());
-  if (!was && contextLineWanted()) probeContext({ force: true });
-}
-
-/** Test hook only: a drawn state that probes do not overwrite. */
-let lineOverride = null;
-
-function renderContext() {
-  if (lineOverride) {
-    contextLine.render(lineOverride);
-    return;
-  }
-  const shot = !!pendingScreenshotAction;
-  const c = getLastCapture();
-  if (c && currentTab && c.tabId !== currentTab.id) {
-    // A read of the tab the panel just left: keep the old line, dimmed,
-    // until the new tab's read lands.
-    contextLine.setChecking(true);
-    return;
-  }
-  let ctx = c ? chipContext(c, { shot }) : null;
-  if (!ctx && shot) ctx = { state: 'shot', title: '', host: '', favIconUrl: '' };
-  contextLine.render(ctx);
-}
-
-onCaptureChange((capture, cause) => {
-  // "Include" republishes the held-back state without the hold; the read
-  // that follows says what the page really is.
-  if (cause === 'exclude' && !capture.excluded) return;
-  renderContext();
-});
-
-let probeSeq = 0;
-let lastProbeAt = 0;
-let probeTimer = null;
-
-/** Reads the tab for the line (nothing is sent). Throttled unless forced. A
- * read over 300ms dims the line; it is never blanked. */
-async function probeContext({ force = false } = {}) {
-  if (!contextLineWanted() || !currentTab) return;
-  if (!force && Date.now() - lastProbeAt < 1500) return;
-  lastProbeAt = Date.now();
-  const seq = ++probeSeq;
-  const slow = setTimeout(() => contextLine.setChecking(true), 300);
-  try {
-    await captureCurrentTab('probe');
-  } catch {
-    /* the line keeps its last state */
-  } finally {
-    clearTimeout(slow);
-    if (seq === probeSeq) contextLine.setChecking(false);
-  }
-}
-
-function scheduleProbe(ms = 250) {
-  clearTimeout(probeTimer);
-  probeTimer = setTimeout(() => probeContext({ force: true }), ms);
-}
-
-/** "Allow on this site" from the line or its popover. Chrome's prompt needs
- * the click, so the request goes out before anything is awaited. */
-function allowSiteFromLine() {
-  const pending = requestSiteAccess(getLastCapture());
-  contextLine.setAllowPending(true);
-  pending.then(async (granted) => {
-    contextLine.setAllowPending(false);
-    if (!granted) {
-      contextLine.setAllowDeclined(true);
-      return;
-    }
-    contextLine.setAllowDeclined(false);
-    await refreshCurrentTab();
-    await probeContext({ force: true });
-  });
-}
-
-// Test and screenshot hook, only on a panel opened with ?testTabId (the
-// hermetic suites and the review harness): draws a line state or the
-// permission card without faking Chrome's permission model.
-if (new URLSearchParams(location.search).has('testTabId')) {
-  globalThis.lexiPanelTest = {
-    // Holds until renderLine(null); then the real state is drawn again.
-    renderLine: (ctx) => {
-      lineOverride = ctx || null;
-      renderContext();
-    },
-    permissionCard: (capture) => appendPagePermissionNote(capture),
-  };
-}
-
-/** The caption under a sent user bubble: what that message carried (A3). */
-function setUserCaption(bubble, text) {
-  if (!bubble || !bubble.parentNode) return;
-  let meta = bubble.nextElementSibling;
-  if (!meta || !meta.classList.contains('lexi-msg-meta')) {
-    meta = document.createElement('div');
-    meta.className = 'lexi-msg-meta';
-    bubble.after(meta);
-  }
-  meta.textContent = text;
-}
-
 function removeUserBubble(bubble) {
-  if (!bubble) return;
-  const meta = bubble.nextElementSibling;
-  if (meta && meta.classList.contains('lexi-msg-meta')) meta.remove();
-  bubble.remove();
+  bubble?.remove();
 }
 
 /** The user sent a message: the browser bridge hears a new turn starts, so a
@@ -1979,7 +1714,8 @@ function dataUrlToInlineImage(dataUrl) {
 /**
  * Runs one product-chat turn against /llm/chat and drives chat-render from the
  * normalized SSE events. `opts.inlineImages` attaches transient screenshots;
- * `opts.previewImage` renders a preview bubble.
+ * `opts.previewImage` renders a preview bubble; `opts.pageNote` tells Lexi
+ * something about the open tab, with the page.
  */
 async function runProductChat(userMessage, opts = {}) {
   if (chatRunActive) return;
@@ -2002,7 +1738,6 @@ async function runProductChat(userMessage, opts = {}) {
   let streamError = null;
   let outcome = 'done';
   let sentCapture = null;
-  let permissionSurprise = false;
   // When the user sent this message: Stop ends the browser sessions the turn
   // used since then.
   const turnSince = Date.now();
@@ -2110,20 +1845,14 @@ async function runProductChat(userMessage, opts = {}) {
   chatAbortController.signal.addEventListener('abort', stopWhileWaiting, { once: true });
 
   try {
-    const lineStateAtSend = contextLine.state();
     const read = await capturePageContext(userMessage);
     sentCapture = read.capture;
-    // Lexi was told only now that the tab can't be read: the turn ends with
-    // the permission card. When the line already said so, the caption is
-    // enough (one surface).
-    permissionSurprise = sentCapture.reason === 'no_access' && lineStateAtSend !== 'blocked';
-    setUserCaption(opts.userBubble, captionFor(sentCapture, { shot: !!(opts.inlineImages && opts.inlineImages.length) }));
     await streamProductChat({
       baseUrl: channelConfig.api_base,
       token: settings.extensionToken,
       conversationId: productConversationId,
       userMessage: withSelection(userMessage, sentCapture),
-      pageContext: read.context,
+      pageContext: withPageNote(read.context, opts.pageNote),
       inlineImages: opts.inlineImages || [],
       sources: [],
       mode: 'chat',
@@ -2144,8 +1873,6 @@ async function runProductChat(userMessage, opts = {}) {
     } else if (streamError) {
       outcome = 'failed';
       appendFailureNote(noteFor(null, { streamMessage: streamError }), handle, userMessage, opts);
-    } else if (permissionSurprise) {
-      appendPagePermissionNote(sentCapture);
     }
   } catch (err) {
     handle.finalize();
@@ -2303,42 +2030,6 @@ function withdrawTurn(handle, opts) {
   return 'withdrawn';
 }
 
-/** The turn went without the page because Chrome would not let Lexi read the
- * tab: offer to allow this site. On the store build Chrome hides a blocked
- * tab's URL, so a per-site ask is only possible when the URL is known;
- * otherwise the card says to click the Lexi icon on the tab. */
-function appendPagePermissionNote(capture) {
-  const canAsk = !!(capture.access && capture.access.canRequest && capture.access.scope === 'site');
-  const actions = canAsk
-    ? [
-        {
-          label: 'Allow on this site',
-          onClick: () => {
-            // Straight from the click: Chrome needs the user gesture.
-            requestSiteAccess(capture).then(async (granted) => {
-              if (!granted) return;
-              card.remove();
-              if (currentTab && currentTab.id === capture.tabId) {
-                await refreshCurrentTab();
-                captureCurrentTab().catch(() => {});
-              }
-            });
-          },
-        },
-      ]
-    : [];
-  const card = appendNoteCard({
-    dot: 'warn',
-    title: 'Lexi couldn’t read this tab.',
-    sub: canAsk
-      ? 'Your message was sent without the page.'
-      : 'Your message was sent without the page. Click the Lexi icon in the toolbar on that tab, then ask again.',
-    actions,
-  });
-  card.dataset.state = 'page-permission';
-  card.dataset.captureNote = 'no_access';
-}
-
 /** Tells Lexi to stop the turn. Closing the stream alone leaves the server's
  * agent working in the browser tab; this ends it. Best effort. */
 function cancelProductTurn() {
@@ -2415,8 +2106,6 @@ async function boot() {
   // A switch made while boot was still resolving fired before the listeners
   // existed; look once more now that they do.
   refreshCurrentTab();
-  updateContextLineVisibility();
-  probeContext({ force: true });
 }
 
 // Keep this already-open panel's cached channel config LIVE across a server-
@@ -2430,8 +2119,8 @@ async function boot() {
 if (chrome.storage && chrome.storage.onChanged) {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
-    // The browser-use switch and its mode also live in Lexi's settings page.
-    if (changes[STORAGE_KEYS.BRIDGE_ENABLED] || changes[STORAGE_KEYS.BRIDGE_MODE]) refreshBrowserEnableRow();
+    // The approval mode also lives in Lexi's settings page.
+    if (changes[STORAGE_KEYS.BRIDGE_MODE]) refreshBrowserMode();
     if (!changes[LEXI_CHANNEL_CONFIG]) return;
     getActiveConfig()
       .then((cfg) => {

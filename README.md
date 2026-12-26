@@ -42,9 +42,8 @@ in the panel is a thread you can keep going from app.getlexi.io, and vice
 versa.
 
 There is one mode. Ask about the page, or tell Lexi to do something in your
-browser (open a tab, search a site, read a judgment): once you switch on
-**Let Lexi use this browser**, the same chat agent does it in a tab of its
-own — see [Lexi acting in the browser](#lexi-acting-in-the-browser) below.
+browser (open a tab, search a site, read a judgment): the same chat agent
+does it, in your tab when it is empty and otherwise in a tab of its own — see [Lexi acting in the browser](#lexi-acting-in-the-browser) below.
 
 ---
 
@@ -120,9 +119,9 @@ See [PRIVACY.md](./PRIVACY.md) for the full plain-language policy. In short:
 - **Your conversations sync, nothing else does.** Chats you start here join
   your normal Lexi chat history. There is no separate analytics or tracking
   layer beyond the usage metering your plan already has.
-- **Lexi acting in your browser is opt-in and reversible.** It is off until
-  you switch it on, it asks you once for each site (unless you turn on Auto,
-  which never asks), and it never touches password or payment fields.
+- **Lexi acts in your browser only when you ask it to.** It asks you once for
+  each site (unless you turn on Auto, which never asks), and it never touches
+  password or payment fields.
 
 ---
 
@@ -141,10 +140,9 @@ own:
   when a task needs the browser and does it in a tab (the tab you are on when
   it shows nothing you would miss, a tab Lexi opened earlier, or a new
   background tab in the "Lexi" tab group), through the browser bridge
-  ([docs/browser-bridge.md](./docs/browser-bridge.md)). It needs "Let Lexi
-  use this browser" (the panel offers it; the same switch is in Options),
-  and Chrome asks the user before a new site and before anything that
-  changes a page. Stop also cancels the turn on the server.
+  ([docs/browser-bridge.md](./docs/browser-bridge.md)). It is there
+  whenever the user is signed in, and Lexi asks before it uses a new site,
+  unless Auto is on. Stop also cancels the turn on the server.
 - **Own Anthropic key** (a UI-less escape hatch, used by the e2e suite) →
   `anthropic-client.js` answers from the page with read-only tools. It
   cannot click or type.
@@ -160,8 +158,8 @@ own:
 │  - product-chat-client (chat)│  CHECK_SITE_POLICY /                │   - permission-manager + bridge  │
 │  - Anthropic client (own-key  │    SITE_POLICY_RESULT               │   - alarms keepalive (30s)       │
 │    chat, read-only tools)     │                                      │   - sign-in handoff              │
-│  - offer: let Lexi use this   │                                      │     (onMessageExternal)          │
-│    browser                    │  GET_SETTINGS / SETTINGS             │                                  │
+│                              │                                      │     (onMessageExternal)          │
+│                              │  GET_SETTINGS / SETTINGS             │                                  │
 │  - streams the chat answer    │  SIGN_IN_START / GET_SESSION / …     │                                  │
 └─────────────────────────────┘                                      └───────────────┬─────────────────┘
                                                                       tabs.sendMessage │  chrome.debugger
@@ -237,12 +235,12 @@ else actions are synthetic DOM events.
 
 ### Lexi chat in this browser (browser bridge)
 
-Lexi's chat agent runs on the server, but once the user turns on Options →
-**Lexi chat in this browser** it can use a tab in the user's own Chrome, on
+Lexi's chat agent runs on the server, but while the user is signed in
+it can use a tab in the user's own Chrome, on
 any website. That's how chat gets a judgment's reporter citation, page and
 paragraph through the user's own SCC Online or Manupatra subscription.
-Turning it on requests host access to all sites; while the user is signed in
-and it's on, the service worker keeps a WebSocket open to Lexi
+Access to all sites is granted at install; while the user is signed in, the
+service worker keeps a WebSocket open to Lexi
 (`src/background/bridge-client.js`). Before chat uses a site that isn't on
 the user's "use without asking" list, Lexi asks the user in the side panel's
 chat, or in a small Lexi window when no panel is open
@@ -281,19 +279,16 @@ version of the same disclosures.
 | Permission | Why |
 |---|---|
 | `sidePanel` | Hosts the entire UI — a side panel page. |
-| `activeTab` | Temporary, user-gesture-scoped read access to only the tab you're actively viewing — no persistent all-sites access. Keeps the base install in the CWS fast-review lane. |
+| `activeTab` | Temporary, user-gesture-scoped read access to only the tab you're actively viewing — the lite build's only way to read a page. |
 | `scripting` | Injects the read-only text/element extraction content scripts into the active tab on user action only — never in the background. |
 | `storage` | Your Lexi session token, preferences, and the sites you let Lexi use — `chrome.storage.local` only, never `sync`. |
 | `alarms` | A 30s keepalive ping so the service worker survives a multi-step task. No background network activity. |
 | `host_permissions: https://api.getlexi.io/*` | Sends the page content you asked about (plus your session token) to Lexi's own backend, which runs the same pipeline as the web app to generate your answer. |
-| `debugger` | Declared at install (Chrome does not allow it as optional). Attached only to a tab on a site where you turned on agent actions in an earlier version, for trusted CDP click/type/scroll. Off everywhere else; Options lists those sites and can remove them. |
+| `host_permissions: <all_urls>` | Reads the tab you have open, and lets Lexi chat work in a tab you did not click on, which `activeTab` does not cover. Which sites chat may use is still asked site by site, unless Auto is on. |
+| `tabs` | Shows Lexi that the tab you are on is an empty new tab, so a task runs there instead of in another tab. |
+| `debugger` | Attached only to a tab Lexi is working in, for trusted CDP click/type/scroll. |
 
-### Optional permissions (requested just-in-time)
-
-| Permission | Why |
-|---|---|
-| `tabs` | Optional, not requested today ("Compare with the other tab" is hidden until the panel can send a second tab). |
-| `host_permissions: <all_urls>` (optional) | Only requested when you switch on "Let Lexi use this browser": Lexi works in a tab you did not click on, so `activeTab` does not cover it. Which sites it may use is still asked site by site. |
+There are no optional permissions: everything is granted at install. The lite build drops `<all_urls>`, `tabs` and `debugger`.
 
 ---
 
@@ -336,13 +331,12 @@ scripts/package.sh          # FULL build  → dist/lexi-for-chrome-1.0.0.zip
 node scripts/build-lite.mjs # LITE build  → dist/lexi-for-chrome-lite-1.0.0.zip
 ```
 
-- **`scripts/package.sh` — full build.** Chat + off-by-default, per-site Agent
-  Mode. Declares `debugger` at install plus the optional `tabs` /
-  `<all_urls>` permissions (requested just-in-time), so CWS reviews it
-  manually.
+- **`scripts/package.sh` — full build.** Chat + browser use, asked once per
+  site. Declares `debugger`, `tabs` and `<all_urls>` at install, so CWS
+  reviews it manually.
 - **`node scripts/build-lite.mjs` — chat-only lite build.** Stages the source
   with `AGENT_MODE_AVAILABLE` rewritten to `false` (removing every agent-mode
-  entry point) and strips `debugger` and the optional permissions from the
+  entry point) and strips `debugger`, `tabs` and `<all_urls>` from the
   manifest. No
   `debugger` permission means the fast automated-review lane.
 
