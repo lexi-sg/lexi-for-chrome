@@ -25,6 +25,7 @@ import {
   urlFileName,
 } from './download-policy.js';
 import { findInPdf, looksLikePdf, readTabPdf } from './pdf-reader.js';
+import { keepInTab } from './same-tab.js';
 
 /** Thrown internally when CDP is unavailable for this tab/origin and we must
  * fall back to the content-script synthetic-event path. Never leaks out of
@@ -525,6 +526,7 @@ async function execClick(input, tabId) {
     if (originBefore && originNow && originBefore !== originNow) {
       return { ok: false, error: 'tab navigated mid-action, aborted' };
     }
+    await keepInTab(tabId);
     await cdp.clickAt(tabId, cx, cy, input.button || 'left');
     return { ok: true, result: { clicked: input.ref } };
   } catch (err) {
@@ -533,6 +535,7 @@ async function execClick(input, tabId) {
       if (originBefore && originNow && originBefore !== originNow) {
         return { ok: false, error: 'tab navigated mid-action, aborted' };
       }
+      await keepInTab(tabId);
       const res = await chrome.tabs.sendMessage(tabId, {
         type: MSG.CS_SYNTHETIC_ACTION, action: 'click', ref: input.ref,
       });
@@ -574,6 +577,7 @@ async function execTypeText(input, tabId) {
     if (text) await cdp.typeText(tabId, text);
     else await cdp.pressKeys(tabId, 'Backspace');
     if (input.submit) {
+      await keepInTab(tabId);
       await cdp.pressKeys(tabId, 'Enter');
     }
     return { ok: true, result: { typed: input.ref, submitted: !!input.submit } };
@@ -590,6 +594,7 @@ async function execTypeText(input, tabId) {
         return { ok: false, error: typeRes?.error || 'Synthetic type fallback failed.' };
       }
       if (input.submit) {
+        await keepInTab(tabId);
         await chrome.tabs.sendMessage(tabId, {
           type: MSG.CS_SYNTHETIC_ACTION, action: 'keys', ref: input.ref, keys: 'Enter',
         }).catch(() => {});
@@ -685,12 +690,14 @@ async function execPressKey(input, tabId) {
     // the trusted key event goes out.
     const late = await pressKeyRefusal(input.keys, tabId);
     if (late) return late;
+    await keepInTab(tabId);
     await cdp.pressKeys(tabId, input.keys);
     return { ok: true, result: { pressed: input.keys } };
   } catch (err) {
     if (isDebuggerUnavailable(err)) {
       const late = await pressKeyRefusal(input.keys, tabId);
       if (late) return late;
+      await keepInTab(tabId);
       const res = await chrome.tabs.sendMessage(tabId, {
         type: MSG.CS_SYNTHETIC_ACTION, action: 'keys', keys: input.keys,
       });

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Lexi no longer gets stuck on a page whose button opens the next one in a new tab (`target="_blank"`, `window.open`), such as a home page with a CAPTCHA you can go past. Chrome blocked that new tab or Lexi stayed behind on the old one; now the page opens in the tab Lexi is in.
+- Lexi sees buttons that are plain page elements with a click listener, and picture links by the picture's label.
+- When a click brings up a dialog box ("You are leaving this site"), Lexi brings the tab to the front for you to answer it and then goes on, instead of hanging.
+- While Lexi waits for you on a CAPTCHA, a link you open from that page in a new tab is where it goes on. A sign-in pop-up of another site stays yours, and Lexi goes on in the page behind it.
+- In Auto mode, a click's reply names the page it led to, not the one it left.
+
 ## 1.4.3
 
 - When Chrome has downloaded a new version of Lexi, the toolbar icon shows a dot and the side panel shows "Update ready" with a Restart Lexi button. Lexi does not restart while it is working, and the text in your message box is still there when you open the panel again. Left alone, the update installs once no Lexi page is open and no browser session is held.
