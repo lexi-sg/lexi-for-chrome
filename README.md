@@ -306,7 +306,7 @@ something.
 | Build group | Files | What it covers |
 |---|---|---|
 | `foundation` | `manifest.json`, `src/config.js` | Manifest + the `MSG`/`MODELS`/`LIMITS`/`STORAGE_KEYS`/`DENYLIST`/`CSS_TOKENS` single source of truth. |
-| `service-worker` | `src/background/service-worker.js`, `permission-manager.js` | Port registry, message router, site-policy gate, sign-in handoff (`onMessageExternal`). |
+| `service-worker` | `src/background/service-worker.js`, `permission-manager.js`, `update-ready.js` | Port registry, message router, site-policy gate, sign-in handoff (`onMessageExternal`), the "Update ready" cue and restart. |
 | `cdp-tools` | `src/background/cdp-driver.js`, `action-executor.js` | Chrome DevTools Protocol driver + tool→CDP/fallback mapping with TOCTOU origin re-checks. |
 | `bridge` | `src/background/bridge-client.js`, `bridge-ask.js`, `src/bridge/ask.html`, `docs/browser-bridge.md` | The browser bridge: Lexi's server-side chat driving a tab in the user's Chrome over a WebSocket, asking the user in Chrome before a new site or a risky action. |
 | `own-key-chat` | `src/agent/anthropic-client.js`, `tools.js`, `host-scope.js` | Own-key chat's Anthropic client and read-only tool schemas, and a run's host allowlist helpers (shared with the SW). |
@@ -391,6 +391,9 @@ ANTHROPIC_API_KEY=sk-ant-...  npx playwright test
   site: only this task, always allow, don't allow, closing the window), that
   nothing is asked on an allowed site or in Auto,
   the password-field refusal and the connection lifecycle.
+- `LEXI_UPDATE=1 npx playwright test` runs `test/update-ready.spec.js`: a
+  downloaded update shows the dot and the side panel's bar, and the restart
+  installs it, never while Lexi works.
 - Where Playwright's own Chromium can't start (managed Windows machines that
   block unsigned binaries), `LEXI_BROWSER_CHANNEL=msedge` runs the bridge
   suite in the installed Edge instead.

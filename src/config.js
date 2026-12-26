@@ -65,6 +65,10 @@ export const MSG = {
   BRIDGE_STOP_TURN: 'BRIDGE_STOP_TURN', // side panel -> SW: {since} Stop: end the bridge sessions this turn used
   BRIDGE_TURN_END: 'BRIDGE_TURN_END', // side panel -> SW: the answer ended (done, stopped or failed)
 
+  // A new version of Lexi is downloaded (background/update-ready.js)
+  UPDATE_READY: 'UPDATE_READY', // SW -> side panel: {version}
+  UPDATE_RESTART: 'UPDATE_RESTART', // side panel -> SW: install it now; reply only on a refusal, {ok: false, reason}
+
   // Content-script channel (SW <-> Content script, via tabs.sendMessage)
   CS_EXTRACT: 'CS_EXTRACT',
   CS_PAGE: 'CS_PAGE',
@@ -325,6 +329,11 @@ export const STORAGE_KEYS = {
 // in session storage (TRUSTED_CONTEXTS), never in local, so it clears on browser
 // restart and is unreadable by content scripts.
 export const CONNECT_NONCE_KEY = 'lexi_connect_nonce';
+
+// chrome.storage.session key holding the version Chrome has downloaded but not
+// installed yet (background/update-ready.js). The reload that installs it
+// clears session storage, and this with it.
+export const UPDATE_READY_KEY = 'lexi_update_ready';
 
 // chrome.storage.session key holding each tab's run scope ({[tabId]:
 // {allowedHosts}}) for the run on it. Set by the browser bridge (or

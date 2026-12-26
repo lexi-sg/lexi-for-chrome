@@ -230,7 +230,7 @@ function cleanInput(input) {
 
 /**
  * createBridge(deps) -> {sync, status, onModeChanged, onTabRemoved, onTabStopped,
- *                        turnStarted, turnEnded, stopTurn}
+ *                        turnStarted, turnEnded, stopTurn, working, settled}
  *
  * deps (service-worker helpers):
  *   execTool(message, tabId, {remote, approved, anySite})  -> {ok, result, error, code}
@@ -287,6 +287,8 @@ export function createBridge({
   // of the answer, else null. While it runs, a new session is not opened on
   // the site of a tab the user closed during it.
   let panelTurn = null;
+  // Commands being run right now.
+  let running = 0;
   // `ended` frames sent while the socket was down: they go after the next hello.
   const unsentEnded = [];
   let sessionsLoaded = false;
@@ -595,6 +597,7 @@ export function createBridge({
   // -- commands -------------------------------------------------------------
 
   async function runCommand({ id, op, session, args }) {
+    running += 1;
     try {
       if (typeof session !== 'string' || !session) throw new BridgeError('bad_request', 'A command needs a session.');
       const a = args && typeof args === 'object' ? args : {};
@@ -617,6 +620,8 @@ export function createBridge({
         code: (err && err.code) || 'tool_failed',
         error: (err && err.message) || String(err),
       };
+    } finally {
+      running -= 1;
     }
   }
 
@@ -1178,6 +1183,18 @@ export function createBridge({
     return { stopped: [...ids] };
   }
 
+  /** Whether a command is running, a question or a wait for the user included. */
+  function working() {
+    return running > 0;
+  }
+
+  /** Whether a restart of the extension would lose nothing: no command runs,
+   * no session holds a tab, and none the user ended is still refused. */
+  async function settled() {
+    await loadSessions();
+    return !working() && !sessions.size && ![...userEnded.keys()].some((id) => endedEntry(id));
+  }
+
   function status() {
     return {
       connected: !!ws && ws.readyState === WebSocket.OPEN,
@@ -1187,5 +1204,5 @@ export function createBridge({
     };
   }
 
-  return { sync, status, onModeChanged, onTabRemoved, onTabStopped, turnStarted, turnEnded, stopTurn };
+  return { sync, status, onModeChanged, onTabRemoved, onTabStopped, turnStarted, turnEnded, stopTurn, working, settled };
 }

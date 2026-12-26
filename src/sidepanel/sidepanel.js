@@ -74,6 +74,11 @@ const el = {
   keyBanner: document.getElementById('key-banner'),
   keyBannerText: document.getElementById('key-banner-text'),
   keyBannerBtn: document.getElementById('key-banner-btn'),
+  // A new version is downloaded
+  updateBar: document.getElementById('update-bar'),
+  updateBarSub: document.getElementById('update-bar-sub'),
+  updateRestartBtn: document.getElementById('update-restart-btn'),
+  updateLaterBtn: document.getElementById('update-later-btn'),
   // Sign-in screen
   signinScreen: document.getElementById('signin-screen'),
   signinBtn: document.getElementById('signin-btn'),
@@ -331,6 +336,44 @@ function settleAskCard(id, answer) {
   card.classList.add('lexi-ask-settled');
 }
 
+// ---------------------------------------------------------------------------
+// A new version of Lexi is downloaded: the bar that installs it
+// (background/update-ready.js)
+// ---------------------------------------------------------------------------
+
+const UPDATE_SUB = 'Restarting closes this panel. Your chats are kept.';
+const UPDATE_WAIT_SUB = 'Lexi is still working. Restart when it’s done.';
+/** The version the user put off with ✕: its bar stays away in this panel. */
+let updatePutOff = null;
+let updateSubTimer = null;
+
+function showUpdateBar(version) {
+  if (!version || version === updatePutOff) return;
+  el.updateBar.dataset.version = version;
+  el.updateBarSub.textContent = UPDATE_SUB;
+  el.updateBar.hidden = false;
+}
+
+/** Restart was pressed while Lexi works: says so for a few seconds. */
+function refuseUpdateRestart() {
+  el.updateBarSub.textContent = UPDATE_WAIT_SUB;
+  clearTimeout(updateSubTimer);
+  updateSubTimer = setTimeout(() => {
+    el.updateBarSub.textContent = UPDATE_SUB;
+  }, 6000);
+}
+
+el.updateRestartBtn.addEventListener('click', () => {
+  // An answer being written would be cut off.
+  if (chatBusy()) refuseUpdateRestart();
+  else port?.postMessage({ type: MSG.UPDATE_RESTART });
+});
+
+el.updateLaterBtn.addEventListener('click', () => {
+  updatePutOff = el.updateBar.dataset.version;
+  el.updateBar.hidden = true;
+});
+
 function handlePortMessage(msg) {
   if (!msg || !msg.type) return;
   // Any inbound message means the port is live — reset the backoff.
@@ -351,6 +394,17 @@ function handlePortMessage(msg) {
   }
   if (msg.type === MSG.BRIDGE_ASK_DONE) {
     settleAskCard(msg.id, msg.answer);
+    return;
+  }
+  if (msg.type === MSG.UPDATE_READY) {
+    showUpdateBar(msg.version);
+    return;
+  }
+  if (msg.type === MSG.UPDATE_RESTART) {
+    // Not restarted: Lexi is working (in another window, or in the browser),
+    // or no update is waiting any more.
+    if (msg.reason === 'none') el.updateBar.hidden = true;
+    else refuseUpdateRestart();
     return;
   }
 

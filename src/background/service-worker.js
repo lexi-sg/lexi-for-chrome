@@ -40,6 +40,7 @@ import {
 } from './cdp-driver.js';
 import { execute as executeTool } from './action-executor.js';
 import { createBridge, offerTab } from './bridge-client.js';
+import { createUpdateReady } from './update-ready.js';
 import { answerAsk, setPanelSurface, panelsGone, panelQuestions } from './bridge-ask.js';
 
 // Read-only observability of the CDP attach state, for the test harness
@@ -107,7 +108,7 @@ async function sendToContentScript(tabId, message) {
 // ---------------------------------------------------------------------------
 // Port registry — one entry per connected side panel.
 // ---------------------------------------------------------------------------
-// portId -> {port, tabId}
+// portId -> {port, tabId, inTurn}; inTurn: Lexi is answering in that panel.
 const ports = new Map();
 
 function originOf(url) {
@@ -594,6 +595,13 @@ const bridge = createBridge({
   },
 });
 
+// A downloaded update: the cue, and installing it when nothing is running.
+const updates = createUpdateReady({
+  broadcast,
+  working: () => bridge.working() || [...ports.values()].some((entry) => entry.inTurn),
+  settled: () => bridge.settled(),
+});
+
 // ---------------------------------------------------------------------------
 // Central message handler — shared by the Port channel (side panel) and the
 // one-off chrome.runtime.onMessage channel (options page).
@@ -715,6 +723,10 @@ async function handleMessage(message, senderTabIdHint, { fromPort = false } = {}
       return { type: MSG.BRIDGE_STOP_TURN, ok: true, stopped };
     }
 
+    case MSG.UPDATE_RESTART:
+      // "Restart Lexi" in the side panel's update bar (only its own port).
+      return fromPort ? updates.restart() : null;
+
     case MSG.OFFER_PANEL_TAB:
       // Only the side panel's own port can offer a tab of the user's: a
       // runtime message could come from a content script.
@@ -766,8 +778,9 @@ chrome.runtime.onConnect.addListener((port) => {
   }
 
   const portId = (crypto.randomUUID && crypto.randomUUID()) || `${Date.now()}-${Math.random()}`;
-  const entry = { port, tabId: null };
+  const entry = { port, tabId: null, inTurn: false };
   ports.set(portId, entry);
+  updates.show(port).catch(() => {});
   // A panel opened while Lexi is asking shows the question too.
   for (const { id, view } of panelQuestions()) {
     try {
@@ -782,6 +795,8 @@ chrome.runtime.onConnect.addListener((port) => {
       entry.tabId = message.tabId;
       return;
     }
+    if (message && message.type === MSG.BRIDGE_TURN_START) entry.inTurn = true;
+    if (message && message.type === MSG.BRIDGE_TURN_END) entry.inTurn = false;
 
     const tabId = message && message.tabId !== undefined ? message.tabId : entry.tabId;
     handleMessage(message, tabId, { fromPort: true })
@@ -941,6 +956,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== KEEPALIVE_ALARM) return;
   // Also revives the bridge socket after Chrome stopped an idle worker.
   bridge.sync().catch(() => {});
+  updates.installIfIdle().catch(() => {});
 });
 
 // The bridge follows sign-in, its switch, the user's sites, the host access
